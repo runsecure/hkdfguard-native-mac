@@ -201,6 +201,43 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
     /// codes above — e.g. no keychain available at all, or an unexpected
     /// item shape.
     case keychainReadFailed = -100
+
+    // MARK: Encrypt and decrypt (-112..-127) — common to all platforms;
+    // returned only by `hkdfguard_encrypt` and `hkdfguard_decrypt`.
+
+    /// HKDFGUARD_ERR_SESSION_SUSPENDED: the key file's cached keys are
+    /// wiped because `SessionMaxRefreshFailures` refreshes in a row failed,
+    /// or no refresh has succeeded for R × (F + 1) (hard expiry). Calls fail
+    /// until the refresher reveals the same DEK again.
+    case sessionSuspended = -112
+
+    /// HKDFGUARD_ERR_SESSION_LIMIT_REACHED: this process already holds
+    /// `SessionMaxSessions` sessions that aren't idle.
+    case sessionLimitReached = -113
+
+    /// HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED: this key has been used for
+    /// 2^31 encryptions in this process (random nonces); rotate the DEK.
+    /// Decryption still works.
+    case encryptionLimitReached = -114
+
+    /// HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED: `algorithm` is neither
+    /// HKDFGUARD_AEAD_AES_256_GCM nor HKDFGUARD_AEAD_CHACHA20_POLY1305.
+    case algorithmUnsupported = -115
+
+    /// HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: the value is not strict, padded,
+    /// standard base64, or decodes to fewer than 28 bytes. Reported before
+    /// any key file is read.
+    case ciphertextMalformed = -116
+
+    /// HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: the tag didn't verify: the
+    /// value was altered or truncated, or the AAD, algorithm or DEK differs
+    /// from the ones it was sealed with.
+    case ciphertextAuthFailed = -117
+
+    /// HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: the session's key memory
+    /// could not be mapped, or locked into RAM while
+    /// `SessionRequireLockedMemory` is true (the default).
+    case memoryProtectionFailed = -118
 }
 
 extension HKDFGuardStatus {
@@ -238,6 +275,13 @@ extension HKDFGuardStatus {
         case .keychainWriteFailed: return "ERR_MAC_KEYCHAIN_WRITE_FAILED"
         case .kekVerificationFailed: return "ERR_MAC_KEK_VERIFICATION_FAILED"
         case .keychainReadFailed: return "ERR_MAC_KEYCHAIN_READ_FAILED"
+        case .sessionSuspended: return "ERR_SESSION_SUSPENDED"
+        case .sessionLimitReached: return "ERR_SESSION_LIMIT_REACHED"
+        case .encryptionLimitReached: return "ERR_ENCRYPTION_LIMIT_REACHED"
+        case .algorithmUnsupported: return "ERR_ALGORITHM_UNSUPPORTED"
+        case .ciphertextMalformed: return "ERR_CIPHERTEXT_MALFORMED"
+        case .ciphertextAuthFailed: return "ERR_CIPHERTEXT_AUTH_FAILED"
+        case .memoryProtectionFailed: return "ERR_MEMORY_PROTECTION_FAILED"
         }
     }
 

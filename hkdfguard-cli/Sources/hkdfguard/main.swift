@@ -1,4 +1,4 @@
-// CLI tool with four commands:
+// CLI tool with five commands:
 //
 //   provision  creates the persistent Secure Enclave KEK for a service if it
 //              does not exist yet. The ONLY command that creates keys.
@@ -22,6 +22,10 @@
 //              revives every payload under it.
 //   status     reports the keychain mode, whether a service's KEK exists, and
 //              its fingerprint. Read-only: never creates or deletes a key.
+//   decrypt    decrypts one value written by hkdfguard_encrypt or by a .NET,
+//              Go, Java, Node or Python port, with a key file's DEK, through
+//              hkdfguard_decrypt (docs/specs/aead-sessions-v1.md section 15).
+//              It never handles the DEK itself.
 //
 // Calls into the HkdfGuard library through its stable C ABI (`provision`:
 // `hkdfguard_kek_exists`, then `hkdfguard_create_kek`; `wrap`:
@@ -44,6 +48,12 @@
 //       ( --fingerprint|-fp <64 hex chars> | --corrupt )
 //
 //   hkdfguard status --service-name|-sn <name>
+//
+//   hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
+//       --algorithm|-alg <aesgcm256|chachapoly> \
+//       ( --value|-v <base64> | --value-stdin | --value-file <path> ) \
+//       ( --secret-name|-sid <name> [--purpose configuration|cache] |
+//         --purpose none | --aad-hex <hex> ) [--raw | --base64]
 //
 //   hkdfguard wrap \
 //       --key-file-path|-kf <key-file-path> \
@@ -142,6 +152,21 @@ func hkdfguard_wrap_dek(
     _ outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32
 
+// `decrypt`'s only library call: the plaintext of one encrypted value,
+// through the key file's session (docs/specs/aead-sessions-v1.md section 4).
+@_silgen_name("hkdfguard_decrypt")
+func hkdfguard_decrypt(
+    _ service: UnsafePointer<CChar>?,
+    _ keyFilePath: UnsafePointer<CChar>?,
+    _ algorithm: Int32,
+    _ aad: UnsafePointer<UInt8>?,
+    _ aadLen: Int32,
+    _ value: UnsafePointer<CChar>?,
+    _ valueLen: Int32,
+    _ out: UnsafeMutablePointer<UInt8>?,
+    _ outLen: UnsafeMutablePointer<Int32>?
+) -> Int32
+
 // The library's wrap calls never create a KEK. `provision` is the only
 // command that calls hkdfguard_create_kek (see `provisionKEK` below);
 // hkdfguard_kek_exists also answers `retire` and `status`.
@@ -234,8 +259,10 @@ let programName = "hkdfguard"
 enum HKDFGuardStatus: Int32 {
     case success = 0                // OK
     case outputBufferTooSmall = -2  // ERR_BUFFER_TOO_SMALL
+    case internalError = -6         // ERR_INTERNAL_ERROR
     case kekNotFound = -17          // ERR_KEK_NOT_FOUND
     case kekCorrupted = -19         // ERR_KEK_INVALID
+    case ciphertextMalformed = -116 // ERR_CIPHERTEXT_MALFORMED
 }
 
 let statusDescriptions: [Int32: String] = [
@@ -268,6 +295,56 @@ let statusDescriptions: [Int32: String] = [
     -98:  "failed to persist the newly generated key to the keychain", // ERR_MAC_KEYCHAIN_WRITE_FAILED
     -99:  "the newly created key could not be verified after being stored", // ERR_MAC_KEK_VERIFICATION_FAILED
     -100: "reading the keychain failed", // ERR_MAC_KEYCHAIN_READ_FAILED
+    -112: "the key file's session is suspended: its DEK could not be revealed again from the key file and KEK (see the audit log); retry later", // ERR_SESSION_SUSPENDED
+    -113: "this process already holds the policy's maximum number of key files (SessionMaxSessions)", // ERR_SESSION_LIMIT_REACHED
+    -114: "this key has reached its encryption limit in this process; rotate the DEK", // ERR_ENCRYPTION_LIMIT_REACHED
+    -115: "the algorithm is not one this library supports", // ERR_ALGORITHM_UNSUPPORTED
+    -116: "value is not a valid encrypted value", // ERR_CIPHERTEXT_MALFORMED
+    -117: "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value was altered", // ERR_CIPHERTEXT_AUTH_FAILED
+    -118: "the session's key memory could not be locked into RAM as the policy requires (see SessionRequireLockedMemory)", // ERR_MEMORY_PROTECTION_FAILED
+]
+
+// Each code's HKDFGUARD_ERR_* name without the HKDFGUARD_ prefix, for
+// `decrypt`'s messages (section 15.6 of the spec: a library failure names
+// its code). The tests check every entry against hkdfguard.h, and that it
+// names every code statusDescriptions explains.
+let statusNames: [Int32: String] = [
+    0:    "OK",
+    -1:   "ERR_INVALID_ARGUMENT",
+    -2:   "ERR_BUFFER_TOO_SMALL",
+    -3:   "ERR_PROVIDER_UNAVAILABLE",
+    -5:   "ERR_CRYPTO_ERROR",
+    -6:   "ERR_INTERNAL_ERROR",
+    -8:   "ERR_INVALID_SERVICE_NAME",
+    -9:   "ERR_POLICY_INVALID",
+    -10:  "ERR_PAYLOAD_MALFORMED",
+    -11:  "ERR_PAYLOAD_AUTH_FAILED",
+    -12:  "ERR_PAYLOAD_UNSUPPORTED",
+    -16:  "ERR_KEK_FINGERPRINT_MISMATCH",
+    -17:  "ERR_KEK_NOT_FOUND",
+    -18:  "ERR_KEK_ACCESS_DENIED",
+    -19:  "ERR_KEK_INVALID",
+    -20:  "ERR_PROCESS_HARDENING_FAILED",
+    -32:  "ERR_FILE_NOT_FOUND",
+    -33:  "ERR_FILE_ACCESS_DENIED",
+    -34:  "ERR_FILE_IO",
+    -35:  "ERR_FILE_TOO_SHORT",
+    -36:  "ERR_FILE_TOO_LONG",
+    -37:  "ERR_FILE_PLAINTEXT_KEY",
+    -38:  "ERR_FILE_MALFORMED",
+    -39:  "ERR_FILE_UNTRUSTED",
+    -96:  "ERR_MAC_ACCESS_CONTROL_CREATION_FAILED",
+    -97:  "ERR_MAC_KEY_GENERATION_FAILED",
+    -98:  "ERR_MAC_KEYCHAIN_WRITE_FAILED",
+    -99:  "ERR_MAC_KEK_VERIFICATION_FAILED",
+    -100: "ERR_MAC_KEYCHAIN_READ_FAILED",
+    -112: "ERR_SESSION_SUSPENDED",
+    -113: "ERR_SESSION_LIMIT_REACHED",
+    -114: "ERR_ENCRYPTION_LIMIT_REACHED",
+    -115: "ERR_ALGORITHM_UNSUPPORTED",
+    -116: "ERR_CIPHERTEXT_MALFORMED",
+    -117: "ERR_CIPHERTEXT_AUTH_FAILED",
+    -118: "ERR_MEMORY_PROTECTION_FAILED",
 ]
 
 func describeStatus(_ code: Int32) -> String {
@@ -328,6 +405,7 @@ enum Command {
     case wrap(WrapArgs)
     case retire(RetireArgs)
     case status(serviceName: String)
+    case decrypt(DecryptArgs)
     case systemJob(folder: String) // internal: see MachineScope.swift
     case help
 }
@@ -359,6 +437,11 @@ func printUsage() {
                                     [--fingerprint|-fp <hex>] [--force|-f]
           \(programName) retire --service-name|-sn <name> ( --fingerprint|-fp <hex> | --corrupt )
           \(programName) status --service-name|-sn <name>
+          \(programName) decrypt --key-file-path|-kf <path> --service-name|-sn <name> \\
+                                    --algorithm|-alg <aesgcm256|chachapoly> \\
+                                    ( --value|-v <base64> | --value-stdin | --value-file <path> ) \\
+                                    ( --secret-name|-sid <name> [--purpose configuration|cache]
+                                      | --purpose none | --aad-hex <hex> ) [--raw | --base64]
 
         Commands:
           provision   create the Secure Enclave KEK for <name> if it does not exist yet.
@@ -382,6 +465,9 @@ func printUsage() {
                       one the library refuses for its ownership or permissions is not.
           status     report the KEK's scope (and keychain mode), whether it exists,
                       and its fingerprint. Read-only: never creates or deletes anything.
+          decrypt    decrypt one value written by hkdfguard_encrypt or by a .NET, Go, Java,
+                      Node or Python port, with the DEK wrapped in <path>, and print the
+                      plaintext. Never handles the DEK itself: the library reveals it.
 
         Production mode: when a com.hkdfguard policy (an MDM profile, or
         /Library/Application Support/HkdfGuard/policy.plist) lists <name> in
@@ -407,6 +493,30 @@ func printUsage() {
 
         The DEK is never accepted as a command-line argument (it would be visible
         to other processes via ps and recorded in shell history).
+
+        decrypt options:
+          --key-file-path|-kf <path>  the wrapped DEK (key file)
+          --service-name|-sn <name>   the service the DEK was wrapped for
+          --algorithm|-alg <name>     aesgcm256 or chachapoly
+          --value|-v <base64>         the encrypted value, bare base64 (strip an enc::v<n>::
+                      prefix first); or --value-stdin, or --value-file <path>, where one
+                      trailing newline is ignored
+          --secret-name|-sid <name>   the secret's name, bound as associated data the way
+                      the ports bind it (ASCII a-z upper-cased)
+          --purpose configuration|cache|none  which ports' binding (default configuration);
+                      none binds no associated data and takes no --secret-name
+          --aad-hex <hex>     the associated data itself, instead of --secret-name and --purpose
+          --raw               write the exact plaintext bytes, nothing added
+          --base64            write the plaintext as base64, then a newline
+                      (default: the plaintext as text, then a newline; refused if it is not
+                      UTF-8, or if stdout is a terminal and it holds control characters)
+
+        decrypt examples:
+          \(programName) decrypt -kf key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db -v "${VALUE#enc::v*::}"
+          printf '%s' "$VALUE" | \(programName) decrypt -kf key.bin -sn svc -alg chachapoly --purpose none --value-stdin --raw | consumer
+
+        Prefer piping --raw into the program that needs the secret: a shell variable,
+        and above all an exported one, hands it to every child process.
 
         """
     )
@@ -458,7 +568,7 @@ func setOnce(_ flag: inout Bool, _ name: String) throws {
     flag = true
 }
 
-let subcommandList = "`provision`, `wrap`, `retire` or `status`"
+let subcommandList = "`provision`, `wrap`, `retire`, `status` or `decrypt`"
 
 func parseArgs(_ arguments: [String]) throws -> Command {
     var rest = Array(arguments.dropFirst()) // skip argv[0]
@@ -484,6 +594,9 @@ func parseArgs(_ arguments: [String]) throws -> Command {
         return try parseRetire(rest)
     case "status":
         return try parseStatus(rest)
+    case "decrypt":
+        // argv[0] and the subcommand precede `rest`.
+        return try parseDecrypt(rest, rawArgumentOffset: 2)
     default:
         throw CLIError("unknown subcommand \"\(command)\": expected \(subcommandList)")
     }
@@ -670,6 +783,196 @@ func parseWrap(_ arguments: [String]) throws -> Command {
             groupName: groupName
         )
     )
+}
+
+// MARK: - decrypt's arguments (docs/specs/aead-sessions-v1.md section 15.1)
+
+// Where the encrypted value comes from. Unlike a DEK, it may be an
+// argument: it is ciphertext.
+enum ValueSource {
+    case argument(String) // --value
+    case stdin            // --value-stdin
+    case file(String)     // --value-file <path>
+}
+
+// The associated data: the ports' binding of a secret name (section 15.3),
+// none, or given outright.
+enum DecryptAad {
+    case purpose(prefix: String, secretName: String)
+    case empty
+    case hex([UInt8])
+}
+
+enum DecryptOutput {
+    case text
+    case raw
+    case base64
+}
+
+struct DecryptArgs {
+    var keyFilePath: String
+    var serviceName: String
+    var algorithm: Int32
+    var value: ValueSource
+    var aad: DecryptAad
+    var output: DecryptOutput
+}
+
+// Even-length hex, either case (or empty), or nil.
+func parseHex(_ text: String) -> [UInt8]? {
+    let digits = Array(text.utf8)
+    guard digits.count % 2 == 0 else { return nil }
+    func nibble(_ c: UInt8) -> UInt8? {
+        switch c {
+        case 0x30...0x39: return c - 0x30
+        case 0x41...0x46: return c - 0x41 + 10
+        case 0x61...0x66: return c - 0x61 + 10
+        default: return nil
+        }
+    }
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(digits.count / 2)
+    for i in stride(from: 0, to: digits.count, by: 2) {
+        guard let hi = nibble(digits[i]), let lo = nibble(digits[i + 1]) else { return nil }
+        bytes.append(hi << 4 | lo)
+    }
+    return bytes
+}
+
+// Whether argv[index] is valid UTF-8 as it arrived. CommandLine.arguments
+// repairs invalid bytes to U+FFFD, which would bind an AAD the operator
+// never typed, so a secret name is checked against the raw argument.
+func rawArgumentIsValidUTF8(_ index: Int) -> Bool {
+    guard index >= 0, index < Int(CommandLine.argc), let pointer = CommandLine.unsafeArgv[index] else {
+        return true // not from this process's argv: nothing to check against
+    }
+    return isValidUTF8(UnsafeRawBufferPointer(start: pointer, count: strlen(pointer)))
+}
+
+// `arguments` are argv[rawArgumentOffset...].
+func parseDecrypt(_ arguments: [String], rawArgumentOffset: Int) throws -> Command {
+    var keyFilePath: String?
+    var serviceName: String?
+    var secretName: String?
+    var algorithm: Int32?
+    var value: ValueSource?
+    var purpose: String?
+    var aadHex: [UInt8]?
+    var output: DecryptOutput?
+
+    func setValue(_ source: ValueSource) throws {
+        guard value == nil else {
+            throw CLIError("give exactly one of --value, --value-stdin or --value-file")
+        }
+        value = source
+    }
+    func setOutput(_ mode: DecryptOutput) throws {
+        guard output == nil else {
+            throw CLIError("give at most one of --raw or --base64")
+        }
+        output = mode
+    }
+
+    var iterator = arguments.makeIterator()
+    var consumed = 0 // how many of `arguments` the iterator has handed out
+    func nextIndex() -> Int { rawArgumentOffset + consumed - 1 }
+    while let arg = iterator.next() {
+        consumed += 1
+        // flagValue takes one more argument for every flag that has a value.
+        func takeValue(_ longName: String) throws -> String {
+            let v = try flagValue(arg, longName, &iterator)
+            consumed += 1
+            return v
+        }
+        switch arg {
+        case "--help", "-h":
+            return .help
+        case "--key-file-path", "-kf":
+            try setOnce(&keyFilePath, "--key-file-path", takeValue("--key-file-path"))
+        case "--service-name", "-sn":
+            try setOnce(&serviceName, "--service-name", takeValue("--service-name"))
+        case "--secret-name", "-sid":
+            let name = try takeValue("--secret-name")
+            guard rawArgumentIsValidUTF8(nextIndex()) else {
+                throw CLIError("--secret-name must be valid UTF-8")
+            }
+            try setOnce(&secretName, "--secret-name", name)
+        case "--algorithm", "-alg":
+            let name = try takeValue("--algorithm")
+            let code: Int32
+            switch name {
+            case "aesgcm256": code = 1  // HKDFGUARD_AEAD_AES_256_GCM
+            case "chachapoly": code = 2 // HKDFGUARD_AEAD_CHACHA20_POLY1305
+            default: throw CLIError("--algorithm must be aesgcm256 or chachapoly, not \"\(name)\"")
+            }
+            try setOnce(&algorithm, "--algorithm", code)
+        case "--value", "-v":
+            try setValue(.argument(takeValue("--value")))
+        case "--value-stdin":
+            try setValue(.stdin)
+        case "--value-file":
+            try setValue(.file(takeValue("--value-file")))
+        case "--purpose":
+            let name = try takeValue("--purpose")
+            guard ["configuration", "cache", "none"].contains(name) else {
+                throw CLIError("--purpose must be configuration, cache or none, not \"\(name)\"")
+            }
+            try setOnce(&purpose, "--purpose", name)
+        case "--aad-hex":
+            // May be empty (--aad-hex ""), unlike every other value.
+            guard let hex = iterator.next() else {
+                throw CLIError("--aad-hex requires a value (\"\" for none)")
+            }
+            consumed += 1
+            guard !hex.hasPrefix("-") else {
+                throw CLIError("--aad-hex requires a value, but the next argument is \"\(hex)\"")
+            }
+            guard let bytes = parseHex(hex) else {
+                throw CLIError("--aad-hex must be an even number of hex digits")
+            }
+            try setOnce(&aadHex, "--aad-hex", bytes)
+        case "--raw":
+            try setOutput(.raw)
+        case "--base64":
+            try setOutput(.base64)
+        case "--dek-stdin", "--dek-file", "--dek", "-d", "--force", "-f", "--group", "-g",
+             "--fingerprint", "-fp", "--corrupt":
+            throw CLIError("\(arg) is not valid for `decrypt`")
+        default:
+            throw CLIError("unrecognized argument for `decrypt`: \(arg)")
+        }
+    }
+
+    guard let keyFilePath else { throw CLIError("decrypt: missing required --key-file-path|-kf") }
+    guard let serviceName else { throw CLIError("decrypt: missing required --service-name|-sn") }
+    guard let algorithm else { throw CLIError("decrypt: missing required --algorithm|-alg <aesgcm256|chachapoly>") }
+    guard let value else { throw CLIError("decrypt: missing required --value, --value-stdin or --value-file <path>") }
+    let aad: DecryptAad
+    switch (aadHex, purpose, secretName) {
+    case (_?, _?, _), (_?, _, _?):
+        throw CLIError("decrypt: --aad-hex can't be combined with --secret-name or --purpose")
+    case (let hex?, nil, nil):
+        aad = .hex(hex)
+    case (nil, "none", _?):
+        throw CLIError("decrypt: --purpose none takes no --secret-name")
+    case (nil, "none", nil):
+        aad = .empty
+    case (nil, _, nil):
+        throw CLIError("decrypt: missing required --secret-name|-sid (or --purpose none, or --aad-hex)")
+    case (nil, let purpose, let secretName?):
+        aad = .purpose(
+            prefix: purpose == "cache" ? "HkdfGuard.Cache:" : "HkdfGuard.EncryptedConfiguration:",
+            secretName: secretName
+        )
+    }
+    return .decrypt(DecryptArgs(
+        keyFilePath: keyFilePath,
+        serviceName: serviceName,
+        algorithm: algorithm,
+        value: value,
+        aad: aad,
+        output: output ?? .text
+    ))
 }
 
 struct CLIError: Error, CustomStringConvertible {
@@ -2571,6 +2874,284 @@ func wrapDekInSystemContext(service: String, dek: UnsafeRawBufferPointer) throws
     return result.payload
 }
 
+// MARK: - decrypt (docs/specs/aead-sessions-v1.md section 15)
+
+// The CLI's own failure categories (section 15.6): stable stems the tests
+// match on every platform.
+let valueMalformedMessage = "value is not a valid encrypted value"
+let plaintextNotTextMessage = "plaintext is not printable text; use --raw or --base64"
+// The most text a value may be, from any source.
+let maxValueInputLength = 1 << 20
+// What hkdfguard_encrypt adds to a plaintext: a 12-byte nonce and a
+// 16-byte tag (HKDFGUARD_AEAD_OVERHEAD).
+let aeadOverhead = 28
+
+// A page-aligned buffer, locked into RAM where the system allows it, and
+// zeroed before it is unlocked and freed. Everything `decrypt` holds -- the
+// value, the associated data, the plaintext and its rendering -- lives in
+// one of these and is never turned into a String or Data, whose copies
+// nothing could zero. Never grown: its size is fixed when it is made.
+final class LockedScratch {
+    let bytes: UnsafeMutableRawBufferPointer
+    private let locked: Bool
+
+    init(byteCount: Int, what: String) {
+        let pageSize = Int(getpagesize())
+        let size = max(pageSize, (byteCount + pageSize - 1) / pageSize * pageSize)
+        bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: pageSize)
+        bytes.initializeMemory(as: UInt8.self, repeating: 0)
+        locked = mlock(bytes.baseAddress!, size) == 0
+        if !locked {
+            writeStderr("warning: could not lock \(what) into memory (mlock: \(String(cString: strerror(errno)))); it could be written to swap\n")
+        }
+    }
+
+    deinit {
+        _ = memset_s(bytes.baseAddress!, bytes.count, 0, bytes.count)
+        if locked { munlock(bytes.baseAddress!, bytes.count) }
+        bytes.deallocate()
+    }
+}
+
+// Strict UTF-8 (RFC 3629): no overlong forms, no surrogates, nothing past
+// U+10FFFF. Reads the bytes in place.
+func isValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    var i = 0
+    let n = bytes.count
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80 { i += 1; continue }
+        let length: Int
+        var lo: UInt8 = 0x80, hi: UInt8 = 0xBF // the second byte's range
+        switch b0 {
+        case 0xC2...0xDF: length = 2
+        case 0xE0: length = 3; lo = 0xA0
+        case 0xE1...0xEC, 0xEE...0xEF: length = 3
+        case 0xED: length = 3; hi = 0x9F
+        case 0xF0: length = 4; lo = 0x90
+        case 0xF1...0xF3: length = 4
+        case 0xF4: length = 4; hi = 0x8F
+        default: return false
+        }
+        guard i + length <= n, bytes[i + 1] >= lo, bytes[i + 1] <= hi else { return false }
+        for k in 2..<max(2, length) where bytes[i + k] < 0x80 || bytes[i + k] > 0xBF {
+            return false
+        }
+        i += length
+    }
+    return true
+}
+
+// Whether valid UTF-8 `text` holds a character that could rewrite a
+// terminal: a C0 control other than TAB or LF, DEL, or a C1 control
+// (U+0080-U+009F, encoded C2 80 - C2 9F).
+func hasTerminalControls(_ text: UnsafeRawBufferPointer) -> Bool {
+    for i in 0..<text.count {
+        let b = text[i]
+        if (b < 0x20 && b != 0x09 && b != 0x0A) || b == 0x7F {
+            return true
+        }
+        if b == 0xC2, i + 1 < text.count, text[i + 1] >= 0x80, text[i + 1] <= 0x9F {
+            return true
+        }
+    }
+    return false
+}
+
+// Standard, padded base64 of `input`, written into `out` (at least
+// 4 * ceil(count / 3) bytes); returns how many bytes it wrote. Straight
+// into the caller's locked buffer: base64 of the plaintext is the
+// plaintext, and gets no copy of its own.
+func encodeBase64(_ input: UnsafeRawBufferPointer, into out: UnsafeMutableRawBufferPointer) -> Int {
+    let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+    var o = 0
+    var i = 0
+    while i < input.count {
+        let remaining = input.count - i
+        let b0 = UInt32(input[i])
+        let b1 = remaining > 1 ? UInt32(input[i + 1]) : 0
+        let b2 = remaining > 2 ? UInt32(input[i + 2]) : 0
+        let triple = b0 << 16 | b1 << 8 | b2
+        out[o] = alphabet[Int(triple >> 18 & 0x3F)]
+        out[o + 1] = alphabet[Int(triple >> 12 & 0x3F)]
+        out[o + 2] = remaining > 1 ? alphabet[Int(triple >> 6 & 0x3F)] : 0x3D
+        out[o + 3] = remaining > 2 ? alphabet[Int(triple & 0x3F)] : 0x3D
+        o += 4
+        i += 3
+    }
+    return o
+}
+
+// Reads the value into `buffer` (maxValueInputLength + 1 bytes) and returns
+// its length. From stdin or a file, one trailing LF or CRLF is dropped
+// (section 15.2); an argument is taken exactly as given. Empty or oversized
+// input is VALUE_MALFORMED.
+func readValue(_ source: ValueSource, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+    let fd: Int32
+    switch source {
+    case .argument(let text):
+        let count = text.utf8.count
+        guard count > 0, count <= maxValueInputLength else { throw CLIError(valueMalformedMessage) }
+        var mutableText = text
+        mutableText.withUTF8 { utf8 in
+            buffer.copyMemory(from: UnsafeRawBufferPointer(utf8))
+        }
+        return count
+    case .stdin:
+        fd = STDIN_FILENO
+    case .file(let path):
+        // Ciphertext: no owner or mode rule, unlike --dek-file. But never
+        // through a symlink at the final component, only a regular file
+        // (O_NONBLOCK so a FIFO can't block the open), and a bounded read.
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw CLIError("--value-file \(path): \(String(cString: strerror(errno)))")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let message = String(cString: strerror(errno))
+            close(fd)
+            throw CLIError("--value-file \(path): \(message)")
+        }
+        guard st.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            throw CLIError("--value-file \(path): not a regular file")
+        }
+    }
+    defer {
+        if case .file = source { close(fd) }
+    }
+    // Until EOF, or one byte past the limit: enough to know it is too long.
+    var total = 0
+    while total < buffer.count {
+        let n = read(fd, buffer.baseAddress! + total, buffer.count - total)
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw CLIError(valueMalformedMessage)
+        }
+        if n == 0 { break }
+        total += n
+    }
+    guard total <= maxValueInputLength else { throw CLIError(valueMalformedMessage) }
+    if total >= 2 && buffer[total - 2] == 0x0D && buffer[total - 1] == 0x0A {
+        total -= 2
+    } else if total >= 1 && buffer[total - 1] == 0x0A {
+        total -= 1
+    }
+    guard total > 0 else { throw CLIError(valueMalformedMessage) }
+    return total
+}
+
+// The plaintext capacity a value needs: its decoded length less the nonce
+// and tag, or 0 for text too malformed to size (the library then refuses it
+// as CIPHERTEXT_MALFORMED before anything else).
+func plaintextCapacity(_ value: UnsafeRawBufferPointer) -> Int {
+    guard value.count > 0, value.count % 4 == 0 else { return 0 }
+    var padding = 0
+    if value[value.count - 1] == 0x3D {
+        padding = value[value.count - 2] == 0x3D ? 2 : 1
+    }
+    return max(0, value.count / 4 * 3 - padding - aeadOverhead)
+}
+
+// "HKDFGUARD_ERR_<NAME>: <description>" for a library failure (section 15.6).
+func describeLibraryFailure(_ code: Int32) -> String {
+    "HKDFGUARD_\(statusNames[code] ?? "ERR_\(code)"): \(describeStatus(code))"
+}
+
+func runDecrypt(_ args: DecryptArgs) throws {
+    try validateServiceCharset(args.serviceName)
+    guard !args.keyFilePath.utf8.contains(0) else {
+        throw CLIError("--key-file-path must not contain a NUL byte")
+    }
+
+    let valueScratch = LockedScratch(byteCount: maxValueInputLength + 1, what: "the encrypted value")
+    let valueLength = try readValue(args.value, into: valueScratch.bytes)
+    let value = UnsafeRawBufferPointer(rebasing: valueScratch.bytes[0..<valueLength])
+
+    // The ports' associated data: the prefix and the secret name, with ASCII
+    // a-z upper-cased and every other character unchanged, as UTF-8.
+    let aadLength: Int
+    switch args.aad {
+    case .empty: aadLength = 0
+    case .hex(let bytes): aadLength = bytes.count
+    case .purpose(let prefix, let secretName): aadLength = prefix.utf8.count + secretName.utf8.count
+    }
+    let aadScratch = LockedScratch(byteCount: aadLength, what: "the associated data")
+    switch args.aad {
+    case .empty:
+        break
+    case .hex(let bytes):
+        aadScratch.bytes.copyBytes(from: bytes)
+    case .purpose(let prefix, let secretName):
+        var o = 0
+        for byte in prefix.utf8 {
+            aadScratch.bytes[o] = byte
+            o += 1
+        }
+        for byte in secretName.utf8 {
+            aadScratch.bytes[o] = (0x61...0x7A).contains(byte) ? byte - 0x20 : byte
+            o += 1
+        }
+    }
+
+    let capacity = plaintextCapacity(value)
+    let plaintextScratch = LockedScratch(byteCount: capacity, what: "the plaintext")
+    var outLength = Int32(capacity) // at most 3/4 of 1 MiB
+    let status = args.serviceName.withCString { service in
+        args.keyFilePath.withCString { path in
+            hkdfguard_decrypt(
+                service, path, args.algorithm,
+                aadLength == 0 ? nil : aadScratch.bytes.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                Int32(aadLength),
+                value.baseAddress!.assumingMemoryBound(to: CChar.self), Int32(valueLength),
+                capacity == 0 ? nil : plaintextScratch.bytes.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                &outLength
+            )
+        }
+    }
+    switch status {
+    case HKDFGuardStatus.success.rawValue:
+        break
+    case HKDFGuardStatus.ciphertextMalformed.rawValue, HKDFGuardStatus.outputBufferTooSmall.rawValue: // or a value the sizing misread
+        throw CLIError(valueMalformedMessage)
+    default:
+        throw CLIError(describeLibraryFailure(status))
+    }
+    guard outLength >= 0, Int(outLength) <= capacity else {
+        throw CLIError(describeLibraryFailure(HKDFGuardStatus.internalError.rawValue))
+    }
+    let plaintext = UnsafeRawBufferPointer(rebasing: plaintextScratch.bytes[0..<Int(outLength)])
+
+    // Rendered into its own locked buffer, sized once.
+    let rendered = LockedScratch(byteCount: (plaintext.count + 2) / 3 * 4 + 1, what: "the plaintext")
+    var renderedLength = 0
+    switch args.output {
+    case .raw:
+        rendered.bytes.copyMemory(from: plaintext)
+        renderedLength = plaintext.count
+    case .base64:
+        renderedLength = encodeBase64(plaintext, into: rendered.bytes)
+        rendered.bytes[renderedLength] = 0x0A
+        renderedLength += 1
+    case .text:
+        guard isValidUTF8(plaintext) else { throw CLIError(plaintextNotTextMessage) }
+        if isatty(STDOUT_FILENO) == 1 && hasTerminalControls(plaintext) {
+            throw CLIError(plaintextNotTextMessage)
+        }
+        rendered.bytes.copyMemory(from: plaintext)
+        rendered.bytes[plaintext.count] = 0x0A
+        renderedLength = plaintext.count + 1
+    }
+    // A closed pipe is a failed write (EPIPE, exit 1), not a silent SIGPIPE.
+    signal(SIGPIPE, SIG_IGN)
+    try writeAll(
+        fd: STDOUT_FILENO,
+        bytes: UnsafeBufferPointer(rebasing: rendered.bytes.bindMemory(to: UInt8.self)[0..<renderedLength]),
+        context: "the plaintext to stdout"
+    )
+}
+
 // MARK: - Entry point
 
 // Runs a command body; a runtime failure prints the error and exits 1 --
@@ -2617,6 +3198,8 @@ do {
         runOrExit { try runRetire(args) }
     case .status(let serviceName):
         runOrExit { try runStatus(serviceName: serviceName) }
+    case .decrypt(let args):
+        runOrExit { try runDecrypt(args) }
     case .systemJob(let folder):
         runOrExit { try runSystemJobSide(folder: folder) }
     }

@@ -143,7 +143,12 @@ private func isValidServiceByte(_ byte: UInt8) -> Bool {
 /// has an empty label between dots -- the same names are valid on every
 /// platform.
 func validServiceName(service: String) -> Bool {
-    let bytes = service.utf8
+    validServiceNameBytes(service.utf8)
+}
+
+/// `validServiceName` over the name's bytes, as `normalizedService` reads
+/// them from the caller: no `String` is built from a name that fails.
+private func validServiceNameBytes<Bytes: Collection<UInt8>>(_ bytes: Bytes) -> Bool {
     guard !bytes.isEmpty, bytes.count <= hkdfguardMaxServiceLength else {
         return false
     }
@@ -177,12 +182,16 @@ func validServiceName(service: String) -> Bool {
 func normalizedService(from servicePtr: UnsafePointer<CChar>) -> String? {
     let length = strnlen(servicePtr, hkdfguardMaxServiceLength + 1)
     guard length <= hkdfguardMaxServiceLength else { return nil }
-    let raw = String(decoding: UnsafeRawBufferPointer(start: servicePtr, count: length), as: UTF8.self)
-    guard validServiceName(service: raw) else { return nil }
-    let lowered = raw.utf8.map { byte in
-        (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+    // Validated as the caller's bytes, then lowered into the one `String`
+    // built: every encrypt and decrypt comes through here (spec §11.6).
+    let raw = UnsafeRawBufferPointer(start: servicePtr, count: length)
+    guard validServiceNameBytes(raw) else { return nil }
+    return String(unsafeUninitializedCapacity: length) { lowered in
+        for (index, byte) in raw.enumerated() {
+            lowered[index] = (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+        }
+        return length
     }
-    return String(decoding: lowered, as: UTF8.self)
 }
 
 /// Outcome of looking up a service's keychain item. `notFound` is the only
@@ -489,13 +498,16 @@ private func storeKEKDataRepresentation(_ data: Data, service: String, mode: Key
 /// Whether this Mac has a Secure Enclave to hold user-scoped KEKs.
 ///
 /// `HKDFGUARD_FUZZING` is defined only by the fuzz build (fuzz/build.sh),
-/// never by a build that ships. There, user-scoped KEKs are software keys
-/// held in memory (`FuzzKEKStore`, fuzz/Sources/Support): the three
-/// `#if HKDFGUARD_FUZZING` branches below are the whole of it, and with
-/// them the fuzz build never reads or writes a keychain and never asks the
-/// Secure Enclave for anything, so it runs on a VM with neither.
+/// and `HKDFGUARD_BENCH` only by the benchmark (bench/build.sh); never by a
+/// build that ships. There, user-scoped KEKs are software keys held in
+/// memory (`FuzzKEKStore`, fuzz/Sources/Support): the four
+/// `#if HKDFGUARD_FUZZING || HKDFGUARD_BENCH` branches in this file are the
+/// whole of it, and with them those builds never read or write a keychain
+/// and never ask the Secure Enclave for anything, so they run on a VM with
+/// neither. `HKDFGUARD_BENCH` brings in nothing else: unlike the fuzz build,
+/// the benchmark has no test seams, so it times the code that ships.
 private var secureEnclaveAvailable: Bool {
-    #if HKDFGUARD_FUZZING
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return true
     #else
     return SecureEnclave.isAvailable
@@ -525,7 +537,7 @@ func kekExists(service: String, mode: KeychainMode = hkdfguardKeychainMode) -> (
         break
     }
 
-    #if HKDFGUARD_FUZZING
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return FuzzKEKStore.exists(service: service)
     #else
     switch loadKEKDataRepresentation(service: service, mode: mode) {
@@ -628,7 +640,7 @@ private func createKEKUnderPolicy(service: String, mode: KeychainMode) -> Int32 
         break
     }
 
-    #if HKDFGUARD_FUZZING
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return FuzzKEKStore.create(service: service, suites: suites)
     #else
     // Existing key? Only a definite "not found" may proceed to create one:
@@ -749,7 +761,15 @@ func getKEK(service: String, mode: KeychainMode = hkdfguardKeychainMode) -> (sta
         return (HKDFGuardStatus.invalidServiceIdentifier.rawValue, nil)
     }
 
-    guard secureEnclaveAvailable else {
+    #if DEBUG && !HKDFGUARD_FUZZING
+    // A test's planted software KEK (SessionTestSeams.plantKEK), for a
+    // user-scoped service only: Debug builds only, never in a Release build.
+    let planted = SessionTestSeams.plantedKEK(service: service)
+    #else
+    let planted: KEK? = nil
+    #endif
+
+    guard planted != nil || secureEnclaveAvailable else {
         return (HKDFGuardStatus.enclaveUnavailable.rawValue, nil)
     }
 
@@ -762,7 +782,11 @@ func getKEK(service: String, mode: KeychainMode = hkdfguardKeychainMode) -> (sta
         break
     }
 
-    #if HKDFGUARD_FUZZING
+    if let planted {
+        return (HKDFGuardStatus.success.rawValue, planted)
+    }
+
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return FuzzKEKStore.get(service: service)
     #else
     switch loadKEKDataRepresentation(service: service, mode: mode) {

@@ -192,6 +192,14 @@ struct HkdfGuardCommandLineToolTests {
     /// can ever block waiting on this test host's inherited stdin.
     @discardableResult
     private static func run(_ executableURL: URL, _ arguments: [String], currentDirectory: URL? = nil, stdin: Data? = nil) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let result = try runData(executableURL, arguments, currentDirectory: currentDirectory, stdin: stdin)
+        let stdout = String(data: result.stdout, encoding: .utf8) ?? ""
+        let stderr = String(data: result.stderr, encoding: .utf8) ?? ""
+        return (result.exitCode, stdout, stderr)
+    }
+
+    /// `run`, with stdout and stderr as the exact bytes the child wrote.
+    private static func runData(_ executableURL: URL, _ arguments: [String], currentDirectory: URL? = nil, stdin: Data? = nil) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
@@ -240,10 +248,7 @@ struct HkdfGuardCommandLineToolTests {
             try? stdinPipe.fileHandleForWriting.close()
         }
         process.waitUntilExit()
-
-        let stdout = String(data: stdoutBytes(), encoding: .utf8) ?? ""
-        let stderr = String(data: stderrBytes(), encoding: .utf8) ?? ""
-        return (process.terminationStatus, stdout, stderr)
+        return (process.terminationStatus, stdoutBytes(), stderrBytes())
     }
 
     /// Builds the Release dylib and the CLI once per test run. Always
@@ -1686,7 +1691,7 @@ struct HkdfGuardCommandLineToolTests {
     @Test func cliRejectsMissingCommand() throws {
         let result = try Self.runCLI([])
         #expect(result.exitCode == 2)
-        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `retire` or `status`"), "\(result.stderr)")
+        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `retire`, `status` or `decrypt`"), "\(result.stderr)")
     }
 
     @Test func cliRejectsUnknownCommand() throws {
@@ -2193,5 +2198,340 @@ struct HkdfGuardCommandLineToolTests {
             #expect(result.exitCode == 2, "\(testCase.args): exit \(result.exitCode)")
             #expect(result.stderr.contains(testCase.message), "\(testCase.args): stderr: \(result.stderr)")
         }
+    }
+
+    // MARK: - decrypt (docs/specs/aead-sessions-v1.md section 15.8)
+
+    /// The shared vectors' `cli` section, and the DEK their values are
+    /// sealed under.
+    private struct DecryptVectors {
+        struct Valid {
+            let id: String, algorithm: String, purpose: String, secretName: String
+            let value: String, plaintext: [UInt8], plaintextIsText: Bool
+        }
+        let dek: [UInt8]
+        let valid: [Valid]
+        let equivalentNames: [[String: Any]]
+        let invalid: [[String: Any]]
+
+        func valid(_ id: String) -> Valid? { valid.first { $0.id == id } }
+    }
+
+    private static func hexBytes(_ hex: String) -> [UInt8] {
+        let digits = Array(hex.utf8)
+        return stride(from: 0, to: digits.count, by: 2).compactMap {
+            UInt8(String(decoding: digits[$0 ..< $0 + 2], as: UTF8.self), radix: 16)
+        }
+    }
+
+    private static func decryptVectors() throws -> DecryptVectors {
+        let url = repoRoot.appendingPathComponent("docs/specs/aead-sessions-v1-vectors.json")
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cli = try #require(root["cli"] as? [String: Any])
+        let dekHex = try #require(root["dek"] as? String)
+        let valid = try #require(cli["valid"] as? [[String: Any]]).map { entry in
+            DecryptVectors.Valid(
+                id: entry["id"] as? String ?? "",
+                algorithm: entry["algorithm"] as? String ?? "",
+                purpose: entry["purpose"] as? String ?? "",
+                secretName: entry["secret_name"] as? String ?? "",
+                value: entry["value"] as? String ?? "",
+                plaintext: hexBytes(entry["plaintext"] as? String ?? ""),
+                plaintextIsText: entry["plaintext_is_text"] as? Bool ?? false
+            )
+        }
+        return DecryptVectors(
+            dek: hexBytes(dekHex),
+            valid: valid,
+            equivalentNames: try #require(cli["equivalent_names"] as? [[String: Any]]),
+            invalid: try #require(cli["invalid"] as? [[String: Any]])
+        )
+    }
+
+    /// Provisions `service`, wraps the vectors' DEK into a fresh key file
+    /// with the CLI's own `wrap`, and returns the file's path.
+    private static func wrapVectorDek(service: String, dek: [UInt8]) throws -> String {
+        try provision(service: service)
+        let path = makeTempFilePath()
+        let wrapped = try runCLI(["wrap", "-kf", path, "-sn", service, "--dek-stdin"], stdin: base64Stdin(dek))
+        try #require(wrapped.exitCode == 0, "wrap failed: \(wrapped.stderr)")
+        return path
+    }
+
+    private enum ValueVia: CaseIterable { case argument, stdin, file }
+
+    /// Runs the CLI with exactly these argv bytes, through posix_spawn.
+    /// Foundation's Process rewrites arguments into decomposed Unicode
+    /// (NFD): "Caf\u{e9}" would arrive as "Cafe\u{301}", another AAD. stdin
+    /// comes from a file, stdout and stderr go to files, so nothing blocks.
+    private static func spawnCLI(_ arguments: [String], stdin: Data? = nil) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+        try toolsBuilt.get()
+        let folder = try makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let inPath = folder + "/stdin", outPath = folder + "/stdout", errPath = folder + "/stderr"
+        try (stdin ?? Data()).write(to: URL(fileURLWithPath: inPath))
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, stdin == nil ? "/dev/null" : inPath, O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 1, outPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addopen(&actions, 2, errPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        let argv = ([cliExecutablePath] + arguments).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        let environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+            .map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { environment.forEach { free($0) } }
+        var pid: pid_t = 0
+        let spawned = posix_spawn(&pid, cliExecutablePath, &actions, nil, argv, environment)
+        try #require(spawned == 0, "posix_spawn: \(spawned)")
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+        let exitCode = status & 0x7F == 0 ? (status >> 8) & 0xFF : 128 + (status & 0x7F)
+        return (exitCode, try Data(contentsOf: URL(fileURLWithPath: outPath)), try Data(contentsOf: URL(fileURLWithPath: errPath)))
+    }
+
+    /// Runs `decrypt` with `value` passed `via` one of the three sources.
+    private static func decrypt(_ arguments: [String], value: String, via: ValueVia) throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+        try toolsBuilt.get()
+        var full = ["decrypt"] + arguments
+        var stdin: Data?
+        switch via {
+        case .argument:
+            full += ["--value", value]
+        case .stdin:
+            full += ["--value-stdin"]
+            stdin = Data((value + "\n").utf8)
+        case .file:
+            let path = makeTempFilePath()
+            try Data((value + "\r\n").utf8).write(to: URL(fileURLWithPath: path))
+            full += ["--value-file", path]
+        }
+        let result = try spawnCLI(full, stdin: stdin)
+        return (result.exitCode, result.stdout, String(decoding: result.stderr, as: UTF8.self))
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliDecryptRevealsEveryVectorFromEverySource() throws {
+        let vectors = try Self.decryptVectors()
+        let service = "com.hkdfguard.tests.cli.decrypt.vectors"
+        defer { Self.deleteKEK(service: service) }
+        let keyFile = try Self.wrapVectorDek(service: service, dek: vectors.dek)
+        defer { unlink(keyFile) }
+
+        for vector in vectors.valid {
+            let common = ["-kf", keyFile, "-sn", service, "-alg", vector.algorithm,
+                          "--purpose", vector.purpose, "-sid", vector.secretName]
+            for via in ValueVia.allCases {
+                let text = try Self.decrypt(common, value: vector.value, via: via)
+                if vector.plaintextIsText {
+                    #expect(text.exitCode == 0, "\(vector.id) \(via): \(text.stderr)")
+                    #expect(text.stdout == Data(vector.plaintext + [0x0A]), "\(vector.id) \(via)")
+                } else {
+                    #expect(text.exitCode == 1, "\(vector.id) \(via)")
+                    #expect(text.stdout.isEmpty, "\(vector.id) \(via)")
+                    #expect(text.stderr.contains("plaintext is not printable text; use --raw or --base64"), "\(vector.id) \(via): \(text.stderr)")
+                }
+                let raw = try Self.decrypt(common + ["--raw"], value: vector.value, via: via)
+                #expect(raw.exitCode == 0, "\(vector.id) \(via) --raw: \(raw.stderr)")
+                #expect(raw.stdout == Data(vector.plaintext), "\(vector.id) \(via) --raw")
+                let base64 = try Self.decrypt(common + ["--base64"], value: vector.value, via: via)
+                #expect(base64.exitCode == 0, "\(vector.id) \(via) --base64: \(base64.stderr)")
+                #expect(base64.stdout == Data((Data(vector.plaintext).base64EncodedString() + "\n").utf8), "\(vector.id) \(via) --base64")
+                // Hygiene: no message carries the plaintext.
+                for stderr in [text.stderr, raw.stderr, base64.stderr] where vector.plaintextIsText {
+                    #expect(!stderr.contains(String(decoding: vector.plaintext, as: UTF8.self)), "\(vector.id): plaintext on stderr")
+                }
+            }
+        }
+
+        for equivalent in vectors.equivalentNames {
+            let ofID = try #require(equivalent["of"] as? String)
+            let of = try #require(vectors.valid(ofID))
+            let name = try #require(equivalent["secret_name"] as? String)
+            let result = try Self.decrypt(["-kf", keyFile, "-sn", service, "-alg", of.algorithm, "--purpose", of.purpose, "-sid", name, "--raw"],
+                                          value: of.value, via: .argument)
+            #expect(result.exitCode == 0, "\(equivalent["id"] ?? ""): \(result.stderr)")
+            #expect(result.stdout == Data(of.plaintext), "\(equivalent["id"] ?? "")")
+        }
+
+        for invalid in vectors.invalid {
+            let id = invalid["id"] as? String ?? "?"
+            let expect = try #require(invalid["expect"] as? String)
+            let of = (invalid["of"] as? String).flatMap { vectors.valid($0) }
+            var value = invalid["value"] as? String ?? of?.value ?? ""
+            if let prefix = invalid["value_prefix"] as? String { value = prefix + value }
+            var arguments = ["-kf", keyFile, "-sn", service,
+                             "-alg", invalid["algorithm"] as? String ?? of?.algorithm ?? "aesgcm256",
+                             "--purpose", invalid["purpose"] as? String ?? of?.purpose ?? "configuration",
+                             "-sid", invalid["secret_name"] as? String ?? of?.secretName ?? "Name"]
+            if let output = invalid["output"] as? String, output != "text" { arguments.append("--\(output)") }
+            let result = try Self.decrypt(arguments, value: value, via: .argument)
+            let stem = switch expect {
+            case "VALUE_MALFORMED": "value is not a valid encrypted value"
+            case "PLAINTEXT_NOT_TEXT": "plaintext is not printable text; use --raw or --base64"
+            default: "HKDFGUARD_ERR_" + expect
+            }
+            #expect(result.exitCode == 1, "\(id): exit \(result.exitCode)")
+            #expect(result.stdout.isEmpty, "\(id): stdout must be empty")
+            #expect(result.stderr.contains(stem), "\(id): \(result.stderr)")
+            #expect(!result.stderr.contains(value), "\(id): the value is echoed")
+            if expect == "CIPHERTEXT_AUTH_FAILED" {
+                #expect(result.stderr.contains("wrong key file, service, secret name, purpose or algorithm, or the value was altered"), "\(id)")
+            }
+        }
+    }
+
+    /// A value sealed here, with the vectors' DEK, for a plaintext no vector
+    /// has: AES-256-GCM, the ports' configuration AAD.
+    private static func sealForDecrypt(_ plaintext: [UInt8], dek: [UInt8], secretName: String) throws -> String {
+        let aad = Data(("HkdfGuard.EncryptedConfiguration:" + secretName.uppercased()).utf8)
+        let box = try AES.GCM.seal(plaintext, using: SymmetricKey(data: dek), authenticating: aad)
+        return try #require(box.combined).base64EncodedString()
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliDecryptRefusesTerminalControlsOnATerminalButNotThroughAPipe() throws {
+        let vectors = try Self.decryptVectors()
+        let service = "com.hkdfguard.tests.cli.decrypt.tty"
+        defer { Self.deleteKEK(service: service) }
+        let keyFile = try Self.wrapVectorDek(service: service, dek: vectors.dek)
+        defer { unlink(keyFile) }
+        let plaintext = Array("clear\u{1B}[2Jscreen".utf8)
+        let value = try Self.sealForDecrypt(plaintext, dek: vectors.dek, secretName: "TTY")
+        let arguments = ["decrypt", "-kf", keyFile, "-sn", service, "-alg", "aesgcm256", "-sid", "TTY", "-v", value]
+
+        // Through a pipe: text mode lets it through.
+        let piped = try Self.runData(URL(fileURLWithPath: Self.cliExecutablePath), arguments)
+        #expect(piped.exitCode == 0, "\(String(decoding: piped.stderr, as: UTF8.self))")
+        #expect(piped.stdout == Data(plaintext + [0x0A]))
+
+        // stdout a pseudo-terminal: refused, and nothing reaches it.
+        let master = posix_openpt(O_RDWR | O_NOCTTY)
+        try #require(master >= 0)
+        defer { close(master) }
+        try #require(grantpt(master) == 0 && unlockpt(master) == 0)
+        let slaveName = try #require(ptsname(master).map { String(cString: $0) })
+        let terminal = try #require(FileHandle(forUpdatingAtPath: slaveName))
+        defer { try? terminal.close() }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.cliExecutablePath)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        let stderr = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = terminal
+        process.standardError = stderr
+        try process.run()
+        process.waitUntilExit()
+        let message = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(process.terminationStatus == 1)
+        #expect(message.contains("plaintext is not printable text; use --raw or --base64"), "\(message)")
+        // Whatever reached the terminal: nothing of the plaintext.
+        _ = fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK)
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let n = read(master, &buffer, buffer.count)
+        #expect(n <= 0, "the terminal received \(n) bytes")
+    }
+
+    @Test func cliDecryptUsageErrorsExitTwo() throws {
+        let base = ["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-sid", "Db", "-v", "AAAA"]
+        func without(_ flag: String) -> [String] {
+            var copy = base
+            if let i = copy.firstIndex(of: flag) { copy.removeSubrange(i ... i + 1) }
+            return copy
+        }
+        let cases: [(args: [String], message: String)] = [
+            (without("-kf"), "missing required --key-file-path"),
+            (without("-sn"), "missing required --service-name"),
+            (without("-alg"), "missing required --algorithm"),
+            (without("-v"), "missing required --value"),
+            (without("-sid"), "missing required --secret-name"),
+            (base + ["--value-stdin"], "give exactly one of --value, --value-stdin or --value-file"),
+            (without("-v") + ["--value-stdin", "--value-file", "f"], "give exactly one of --value, --value-stdin or --value-file"),
+            (base + ["--raw", "--base64"], "give at most one of --raw or --base64"),
+            (base + ["--raw", "--raw"], "give at most one of --raw or --base64"),
+            (without("-sid") + ["--aad-hex", "00", "-sid", "Db"], "can't be combined"),
+            (without("-sid") + ["--aad-hex", "00", "--purpose", "cache"], "can't be combined"),
+            (base + ["--purpose", "none"], "--purpose none takes no --secret-name"),
+            (without("-alg") + ["-alg", "aes-256-gcm"], "--algorithm must be aesgcm256 or chachapoly"),
+            (without("-alg") + ["-alg", "aes-256-gcm-legacy"], "--algorithm must be aesgcm256 or chachapoly"),
+            (without("-alg") + ["-alg", "AESGCM256"], "--algorithm must be aesgcm256 or chachapoly"),
+            (base + ["--purpose", "secrets"], "--purpose must be configuration, cache or none"),
+            (base + ["-sn", "svc"], "give --service-name at most once"),
+            (base + ["-kf", "other.key"], "give --key-file-path at most once"),
+            (base + ["-alg", "aesgcm256"], "give --algorithm at most once"),
+            (base + ["-sid", "Db"], "give --secret-name at most once"),
+            (without("-sid") + ["--aad-hex", "0", ], "even number of hex digits"),
+            (without("-sid") + ["--aad-hex", "zz"], "even number of hex digits"),
+            (base + ["--dek-stdin"], "--dek-stdin is not valid for `decrypt`"),
+            (base + ["--force"], "--force is not valid for `decrypt`"),
+            (base + ["--group", "g"], "--group is not valid for `decrypt`"),
+            (base + ["--fingerprint", String(repeating: "ab", count: 32)], "--fingerprint is not valid for `decrypt`"),
+            (base + ["--frobnicate"], "unrecognized argument for `decrypt`"),
+            (without("-sn") + ["-sn", "-v"], "a value can't start with \"-\""),
+        ]
+        for testCase in cases {
+            let result = try Self.runCLI(testCase.args)
+            #expect(result.exitCode == 2, "\(testCase.args): exit \(result.exitCode)")
+            #expect(result.stderr.contains(testCase.message), "\(testCase.args): stderr: \(result.stderr)")
+            #expect(result.stdout.isEmpty, "\(testCase.args): stdout: \(result.stdout)")
+        }
+    }
+
+    @Test func cliDecryptRefusesMalformedValuesBeforeTheKeyFileIsRead() throws {
+        // The key file doesn't exist: a malformed value is refused first.
+        let missing = Self.makeTempFilePath()
+        let base = ["decrypt", "-kf", missing, "-sn", "com.hkdfguard.tests.cli.decrypt.malformed", "-alg", "chachapoly", "--purpose", "none"]
+        let values = ["not*base64", "enc::v3::AAAA", "AAAA", "AAA=", " AAAA", "AAAA\n\n"]
+        for value in values {
+            let result = try Self.runCLI(base + ["--value-stdin"], stdin: Data(value.utf8))
+            #expect(result.exitCode == 1, "\(value.debugDescription): exit \(result.exitCode)")
+            #expect(result.stderr.contains("value is not a valid encrypted value"), "\(value.debugDescription): \(result.stderr)")
+            #expect(result.stdout.isEmpty)
+        }
+        let empty = try Self.runCLI(base + ["--value-stdin"], stdin: Data())
+        #expect(empty.exitCode == 1)
+        #expect(empty.stderr.contains("value is not a valid encrypted value"), "\(empty.stderr)")
+        let oversized = try Self.runCLI(base + ["--value-stdin"], stdin: Data(repeating: 0x41, count: (1 << 20) + 4))
+        #expect(oversized.exitCode == 1)
+        #expect(oversized.stderr.contains("value is not a valid encrypted value"), "\(oversized.stderr)")
+        // Well-formed but no key file: the library's code, named.
+        let wellFormed = try Self.runCLI(base + ["-v", "gIGCg4SFhoeIiYqLC4hfKXKjWwpwe8oRAVIoMnuYtQUo"])
+        #expect(wellFormed.exitCode == 1)
+        #expect(wellFormed.stderr.contains("HKDFGUARD_ERR_FILE_NOT_FOUND"), "\(wellFormed.stderr)")
+        #expect(wellFormed.stdout.isEmpty)
+    }
+
+    @Test func cliDecryptValueFileRefusesASymlinkAndANonRegularFile() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let target = folder + "/value.txt"
+        try Data("AAAA".utf8).write(to: URL(fileURLWithPath: target))
+        let link = folder + "/link.txt"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: target)
+        let fifo = folder + "/fifo"
+        try #require(mkfifo(fifo, 0o600) == 0)
+        let base = ["decrypt", "-kf", folder + "/k.key", "-sn", "svc", "-alg", "aesgcm256", "--purpose", "none"]
+        let viaLink = try Self.runCLI(base + ["--value-file", link])
+        #expect(viaLink.exitCode == 1)
+        #expect(viaLink.stderr.contains("--value-file"), "\(viaLink.stderr)")
+        for path in [fifo, folder] {
+            let result = try Self.runCLI(base + ["--value-file", path])
+            #expect(result.exitCode == 1, "\(path)")
+            #expect(result.stderr.contains("not a regular file") || result.stderr.contains("--value-file"), "\(path): \(result.stderr)")
+        }
+    }
+
+    @Test func cliHardensBeforeParsingAnyCommand() throws {
+        // Spec 15.4 step 1, and the hygiene test "hardening failure refuses
+        // to run": a hardening failure can't be produced from outside
+        // without attaching a debugger, so check that the one hardening
+        // gate, which exits 1 on failure, comes before argument parsing --
+        // decrypt's included.
+        let source = try String(contentsOf: Self.cliPackageDir.appendingPathComponent("Sources/hkdfguard/main.swift"), encoding: .utf8)
+        let gate = try #require(source.range(of: "guard hardenStatus == HKDFGuardStatus.success.rawValue else {"))
+        let parse = try #require(source.range(of: "switch try parseArgs(CommandLine.arguments) {"))
+        #expect(gate.upperBound < parse.lowerBound)
+        #expect(source.contains("case .decrypt(let args):\n        runOrExit { try runDecrypt(args) }"))
     }
 }

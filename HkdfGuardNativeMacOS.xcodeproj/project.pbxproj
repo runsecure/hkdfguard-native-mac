@@ -7,6 +7,18 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		9B0A623736E2D0DC17071408 /* HkdfGuardAead.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2A6E1777DC1B5A8EEF2FEA5 /* HkdfGuardAead.swift */; };
+		36875A20C0E74F802E43B8BF /* HkdfGuardAead.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2A6E1777DC1B5A8EEF2FEA5 /* HkdfGuardAead.swift */; };
+		A4CF1087923BA71E8DE60BF1 /* HkdfGuardAeadFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE87E368673B92DCEB668238 /* HkdfGuardAeadFormat.swift */; };
+		13E97F5747764DEAEC928350 /* HkdfGuardAeadFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE87E368673B92DCEB668238 /* HkdfGuardAeadFormat.swift */; };
+		D42F2092CAF762598D2C2B37 /* HkdfGuardSecurePages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46445F5D1874E1F462DBC121 /* HkdfGuardSecurePages.swift */; };
+		95A77ADB857DB31AC06BA312 /* HkdfGuardSecurePages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46445F5D1874E1F462DBC121 /* HkdfGuardSecurePages.swift */; };
+		9DA29CD770B9E5DF5B932E9B /* HkdfGuardSessionCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5AB6A1C3099C2B1B65C7B3 /* HkdfGuardSessionCache.swift */; };
+		59CA55A8565B3F5BE94B7307 /* HkdfGuardSessionCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5AB6A1C3099C2B1B65C7B3 /* HkdfGuardSessionCache.swift */; };
+		CA7931A822977526F6B11073 /* HkdfGuardSessionRefresh.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9E0B5AF286773AC98329F29 /* HkdfGuardSessionRefresh.swift */; };
+		8C9AD6A9A5B556F313604986 /* HkdfGuardSessionRefresh.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9E0B5AF286773AC98329F29 /* HkdfGuardSessionRefresh.swift */; };
+		6FB9556209D6FC58CD24C69D /* HkdfGuardSessionTestSeams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 261BFFBA477C1B39FF6D5BD7 /* HkdfGuardSessionTestSeams.swift */; };
+		F3504546D1A18A8D84D6B821 /* HkdfGuardSessionTestSeams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 261BFFBA477C1B39FF6D5BD7 /* HkdfGuardSessionTestSeams.swift */; };
 		9A8F3F2E610A4537A82FD401 /* HkdfGuardNativeMacOS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FDB1512DACA46AC9A6F7B19 /* HkdfGuardNativeMacOS.swift */; };
 		A4F97C2173E6FEC90BBF7359 /* HkdfGuardAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9EB26A88FC06FB7BDF0067 /* HkdfGuardAudit.swift */; };
 		1B1CB804A10CCE17B7BB03C7 /* HkdfGuardAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9EB26A88FC06FB7BDF0067 /* HkdfGuardAudit.swift */; };
@@ -87,6 +99,12 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		F2A6E1777DC1B5A8EEF2FEA5 /* HkdfGuardAead.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardAead.swift; sourceTree = "<group>"; };
+		AE87E368673B92DCEB668238 /* HkdfGuardAeadFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardAeadFormat.swift; sourceTree = "<group>"; };
+		46445F5D1874E1F462DBC121 /* HkdfGuardSecurePages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardSecurePages.swift; sourceTree = "<group>"; };
+		FB5AB6A1C3099C2B1B65C7B3 /* HkdfGuardSessionCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardSessionCache.swift; sourceTree = "<group>"; };
+		F9E0B5AF286773AC98329F29 /* HkdfGuardSessionRefresh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardSessionRefresh.swift; sourceTree = "<group>"; };
+		261BFFBA477C1B39FF6D5BD7 /* HkdfGuardSessionTestSeams.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardSessionTestSeams.swift; sourceTree = "<group>"; };
 		219DF893D63442E9B2C50B4A /* HkdfGuardNativeMacOS.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = HkdfGuardNativeMacOS.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		26F6201A383E44E0B578B634 /* libhkdfguard.dylib */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.dylib"; includeInIndex = 0; path = libhkdfguard.dylib; sourceTree = BUILT_PRODUCTS_DIR; };
 		5163436780C947B1A0E2BAC7 /* HkdfGuardNativeMacOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HkdfGuardNativeMacOS.entitlements; sourceTree = "<group>"; };
@@ -193,6 +211,12 @@
 				5C0BC281B7F5813ECFCD7F1C /* HkdfGuardMachineKEK.swift */,
 				3787B3482CD57D0358298530 /* HkdfGuardPolicy.swift */,
 				1CFDC9C2C1576C5319172381 /* HkdfGuardStatus.swift */,
+				F2A6E1777DC1B5A8EEF2FEA5 /* HkdfGuardAead.swift */,
+				AE87E368673B92DCEB668238 /* HkdfGuardAeadFormat.swift */,
+				46445F5D1874E1F462DBC121 /* HkdfGuardSecurePages.swift */,
+				FB5AB6A1C3099C2B1B65C7B3 /* HkdfGuardSessionCache.swift */,
+				F9E0B5AF286773AC98329F29 /* HkdfGuardSessionRefresh.swift */,
+				261BFFBA477C1B39FF6D5BD7 /* HkdfGuardSessionTestSeams.swift */,
 				6F7623D1D4864AF684EF4BEE /* hkdfguard.h */,
 				AB5BB5BC98F7425A9B7B35FB /* Info.plist */,
 				5163436780C947B1A0E2BAC7 /* HkdfGuardNativeMacOS.entitlements */,
@@ -428,6 +452,12 @@
 				128B88DFCD1258FD3C3F8A7A /* HkdfGuardMachineKEK.swift in Sources */,
 				ADFEA71AFFC7BD7891D2E9A2 /* HkdfGuardPolicy.swift in Sources */,
 				6462FE768C697F047EC5FFC1 /* HkdfGuardStatus.swift in Sources */,
+				9B0A623736E2D0DC17071408 /* HkdfGuardAead.swift in Sources */,
+				A4CF1087923BA71E8DE60BF1 /* HkdfGuardAeadFormat.swift in Sources */,
+				D42F2092CAF762598D2C2B37 /* HkdfGuardSecurePages.swift in Sources */,
+				9DA29CD770B9E5DF5B932E9B /* HkdfGuardSessionCache.swift in Sources */,
+				CA7931A822977526F6B11073 /* HkdfGuardSessionRefresh.swift in Sources */,
+				6FB9556209D6FC58CD24C69D /* HkdfGuardSessionTestSeams.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -445,6 +475,12 @@
 				8226B3E90CCDDABC398C85F2 /* HkdfGuardMachineKEK.swift in Sources */,
 				82E68C42292A8A46ECED567C /* HkdfGuardPolicy.swift in Sources */,
 				4F58A1834D87E93B840DB2B1 /* HkdfGuardStatus.swift in Sources */,
+				36875A20C0E74F802E43B8BF /* HkdfGuardAead.swift in Sources */,
+				13E97F5747764DEAEC928350 /* HkdfGuardAeadFormat.swift in Sources */,
+				95A77ADB857DB31AC06BA312 /* HkdfGuardSecurePages.swift in Sources */,
+				59CA55A8565B3F5BE94B7307 /* HkdfGuardSessionCache.swift in Sources */,
+				8C9AD6A9A5B556F313604986 /* HkdfGuardSessionRefresh.swift in Sources */,
+				F3504546D1A18A8D84D6B821 /* HkdfGuardSessionTestSeams.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -503,7 +539,7 @@
 				DEFINES_MODULE = NO;
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 0.9.2;
+				DYLIB_CURRENT_VERSION = 0.9.3;
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				ENABLE_MODULE_VERIFIER = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -515,7 +551,7 @@
 					"@loader_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				MODULE_VERIFIER_SUPPORTED_LANGUAGE_STANDARDS = "gnu17 gnu++20";
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos;
 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
@@ -600,7 +636,7 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 0.9.2;
+				DYLIB_CURRENT_VERSION = 0.9.3;
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				EXECUTABLE_PREFIX = lib;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
@@ -680,7 +716,7 @@
 				DEFINES_MODULE = NO;
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 0.9.2;
+				DYLIB_CURRENT_VERSION = 0.9.3;
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				ENABLE_MODULE_VERIFIER = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -692,7 +728,7 @@
 					"@loader_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				MODULE_VERIFIER_SUPPORTED_LANGUAGE_STANDARDS = "gnu17 gnu++20";
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos;
 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
@@ -714,7 +750,7 @@
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -737,7 +773,7 @@
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -767,7 +803,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos.testhost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -792,7 +828,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos.testhost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -817,7 +853,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.cli;
 				PRODUCT_NAME = hkdfguard;
 				SDKROOT = macosx;
@@ -843,7 +879,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.cli;
 				PRODUCT_NAME = hkdfguard;
 				SDKROOT = macosx;
@@ -926,7 +962,7 @@
 				DEFINES_MODULE = NO;
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 0.9.2;
+				DYLIB_CURRENT_VERSION = 0.9.3;
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				ENABLE_MODULE_VERIFIER = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -938,7 +974,7 @@
 					"@loader_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				MODULE_VERIFIER_SUPPORTED_LANGUAGE_STANDARDS = "gnu17 gnu++20";
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos;
 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
@@ -957,7 +993,7 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 0.9.2;
+				DYLIB_CURRENT_VERSION = 0.9.3;
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				EXECUTABLE_PREFIX = lib;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
@@ -982,7 +1018,7 @@
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1013,7 +1049,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.native.macos.testhost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1038,7 +1074,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.9.2;
+				MARKETING_VERSION = 0.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.hkdfguard.cli;
 				PRODUCT_NAME = hkdfguard;
 				SDKROOT = macosx;
@@ -1053,7 +1089,7 @@
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 0.9.2;
+				DYLIB_CURRENT_VERSION = 0.9.3;
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				EXECUTABLE_PREFIX = lib;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;

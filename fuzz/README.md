@@ -23,6 +23,9 @@ So the fuzz build never reads or writes a keychain, never uses the Secure Enclav
 | `api_threads` | two to four threads at once, each a sequence of `create_kek`, `kek_exists`, `kek_fingerprint`, `kek_suite`, wrap, unwrap, `open_file` and `machine_policy` | every thread gets the answer the call gets alone: its own DEK back, a fingerprint that doesn't change, no KEK for a service without one |
 | `hash_to_curve` | `hashToCurveP256` on any message and tag; `expandMessageXMD` at every length it is specified for | the point is on the curve, the same every time, and different for another message or tag |
 | `audit_quote` | `auditQuote`, and a whole audit record, with arbitrary bytes as the path | the field is one quoted run of printable ASCII that decodes back to the bytes, so no value can forge a second record |
+| `decrypt` | `hkdfguard_decrypt` against a fixed key file: the input supplies the algorithm, the AAD (or a NULL one), the output buffer and either the value text itself or a value sealed by the harness with one byte changed and its end cut | the status is the one an oracle written with CryptoKit and Foundation gives, in the spec's order of checks; `OK` only for a value that really opens under the key file's DEK, with CryptoKit's plaintext; `out` zeroed on every other failure and untouched on `BUFFER_TOO_SMALL` |
+| `encrypt_round_trip` | `hkdfguard_encrypt` of arbitrary plaintext with arbitrary AAD (or a NULL one) under either algorithm, or an unknown one | the value is strict padded base64 of exactly `HKDFGUARD_AEAD_VALUE_LEN(n)` characters and a NUL; CryptoKit opens it to the plaintext; `hkdfguard_decrypt` returns the input, and refuses it under the other algorithm; the size probe asks for the exact size |
+| `aead_threads` | two to four threads encrypting and decrypting over three key files while the harness steps the refresher, moves the test clock (idle evictions, hard expiry), ends sessions and replaces key files with other DEKs | no crash or hang; every value a thread seals opens to its plaintext, except under a key file replaced in that run (`CIPHERTEXT_AUTH_FAILED`) or a suspended session |
 
 Every harness aborts on a failed check, and on a Swift runtime trap, so the engine records the input.
 
@@ -31,7 +34,7 @@ Every harness aborts on a failed check, and on a Swift runtime trap, so the engi
 - **`unwrap_secret`, `wrap_secret_round_trip`, `open_secret_file`**: macOS has no secret-wrapping functions yet.
 - **`tpm_key_file`**: `kek_formats` is its counterpart, for the macOS stored forms.
 - **`path_walk`**: `folder_trust` is its counterpart. The macOS walk climbs from the key's folder by descriptor instead of resolving the path, so what varies is the folders, not the path's spelling.
-- **`cli_args` and `cli_blackbox.py`**: not ported. The CLI is one `main.swift` with top-level code, so its private functions can't be compiled into a harness as Linux includes `hkdfguard.rs`; and `retire` and machine-scope `provision` go to the real keychain and LaunchDaemons, not through the library's seam.
+- **`cli_args` and `cli_blackbox.py`**: not ported, so there is no CLI argument dictionary to add `decrypt`'s flags to (spec §15.8 item 5); the CLI tests cover its usage errors. The CLI is one `main.swift` with top-level code, so its private functions can't be compiled into a harness as Linux includes `hkdfguard.rs`; and `retire` and machine-scope `provision` go to the real keychain and LaunchDaemons, not through the library's seam.
 - **The Secure Enclave and keychain paths** below the seam (`loadKEKDataRepresentation`, `reconstructKEK`, the machine KEK reads as root) are not reached. The unit tests and `scripts/verify-machine-scope.sh` cover those on real hardware.
 
 ## Running
@@ -85,11 +88,12 @@ Do not run the harnesses as root: several checks assume the caller is not.
 
 ### ThreadSanitizer
 
-`api_threads` under AddressSanitizer finds memory corruption, not a race that corrupts nothing on the day:
+`api_threads` and `aead_threads` under AddressSanitizer find memory corruption, not a race that corrupts nothing on the day:
 
 ```sh
 fuzz/build.sh --engine standalone --sanitizer thread
 fuzz/run.sh api_threads fuzz/seeds/api_threads
+fuzz/run.sh aead_threads fuzz/seeds/aead_threads -mutate=300
 ```
 
 ## Nightly campaigns

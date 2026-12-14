@@ -1,0 +1,271 @@
+//
+//  HkdfGuardSessionRefresh.swift
+//  HkdfGuardNativeMacOS
+//
+//  The refresher (docs/specs/aead-sessions-v1.md §5.4, §5.5, §5.9): one
+//  scheduler thread per process, `hkdfguard-refresh`, started by the first
+//  session. It never reaches the keychain, the Secure Enclave or a file
+//  itself: each due session gets a short-lived attempt thread, at most one
+//  in flight per session, so one slow keychain or filesystem call stalls
+//  only its own session.
+//
+//  The scheduler also ends idle sessions. Correctness never depends on it
+//  running on time: every call checks hard expiry and idleness itself.
+//
+//  Threads, not GCD. The spec's macOS row (§5.9) names a DispatchSourceTimer
+//  per session with attempts on a global queue; but libdispatch refuses to
+//  run in a child forked from a multithreaded process (it traps on first
+//  use), and a forked child must be able to open and refresh sessions of its
+//  own (§6.3). So this follows Linux's design (src/aead/refresh.rs) with
+//  pthreads, which work in a forked child.
+//
+
+import Foundation
+import os
+
+private let refreshLog = Logger(subsystem: "com.hkdfguard", category: "session")
+
+/// The longest the scheduler sleeps between looks at the clock: its
+/// condition variable times out on a clock that stops while the Mac sleeps,
+/// and the schedule runs on one that doesn't.
+private let refresherMaxWaitNs: UInt64 = 5 * nanosecondsPerSecond
+
+final class SessionRefresher: @unchecked Sendable {
+    // @unchecked: `started` and `kicked` are guarded by `lock`.
+    private let lock = PThreadMutex()
+    private let wake = PThreadCondition()
+    private var started = false
+    private var kicked = false
+
+    /// Starts the scheduler if it isn't running (a forked child's cache
+    /// starts its own), and wakes it to look at a new session.
+    func kick(_ cache: SessionCache) {
+        lock.withLock {
+            kicked = true
+            if !started && !refresherIsManual() {
+                started = spawnDetachedThread(name: "hkdfguard-refresh") { [self] in
+                    run(cache)
+                }
+                if !started {
+                    // Sessions still work and still expire (hard expiry); the
+                    // next open tries again.
+                    refreshLog.error("could not start the session refresher thread")
+                }
+            }
+            wake.broadcast()
+        }
+    }
+
+    private func run(_ cache: SessionCache) {
+        while true {
+            let next = sessionRefreshTick(cache)
+            let stop = lock.withLock { () -> Bool in
+                if refresherIsManual() {
+                    started = false // a test took over the ticking
+                    return true
+                }
+                if kicked {
+                    kicked = false
+                    return false
+                }
+                let now = sessionClockNow()
+                let wait = min(max(next > now ? next - now : 0, 1_000_000), refresherMaxWaitNs)
+                wake.wait(lock, nanoseconds: wait)
+                kicked = false
+                return false
+            }
+            if stop {
+                return
+            }
+        }
+    }
+}
+
+private func refresherIsManual() -> Bool {
+    #if DEBUG || HKDFGUARD_FUZZING
+    return SessionTestSeams.manual
+    #else
+    return false
+    #endif
+}
+
+/// One pass over every session of `cache`: end the idle ones, start or time
+/// out the due ones. Returns the clock time it next needs to run.
+@discardableResult
+func sessionRefreshTick(_ cache: SessionCache = sessionCache()) -> UInt64 {
+    let now = sessionClockNow()
+    var wake = UInt64.max
+    for session in cache.openSessions() {
+        if session.isIdle(now) {
+            cache.end(session)
+            continue
+        }
+        wake = min(wake, session.idleDeadline())
+        session.schedule.lock()
+        defer { session.schedule.unlock() }
+        if session.ended {
+            continue
+        }
+        if now >= session.nextDue {
+            if session.inFlight {
+                // Still running at its next due time: a failure, again at
+                // each due time it stays running, and never a second one.
+                session.timedOut = true
+                session.recordFailureLocked(sessionResultTimeout)
+                session.nextDue = max(session.nextDue &+ session.scheduleRefreshNs, now &+ 1)
+            } else {
+                session.inFlight = true
+                session.timedOut = false
+                session.deadline = now &+ session.scheduleRefreshNs
+                session.nextDue = session.deadline
+                attemptStarted()
+                let spawned = spawnDetachedThread(name: "hkdfguard-refresh-attempt") {
+                    refreshAttempt(cache, session, start: now)
+                }
+                if !spawned {
+                    attemptFinished()
+                    session.inFlight = false
+                    session.recordFailureLocked(HKDFGuardStatus.unexpectedOutputLength.rawValue)
+                }
+            }
+        }
+        wake = min(wake, session.nextDue)
+    }
+    return wake
+}
+
+private enum RefreshOutcome {
+    case revealed
+    case changed
+    case failed(Int32)
+}
+
+/// One refresh attempt (spec §5.4 step 2), on its own thread.
+private func refreshAttempt(_ cache: SessionCache, _ session: Session, start: UInt64) {
+    #if DEBUG || HKDFGUARD_FUZZING
+    SessionTestSeams.maybeHang()
+    #endif
+    let (settings, outcome) = withPolicySnapshot { () -> (SessionPolicy?, RefreshOutcome) in
+        guard let settings = currentSessionPolicy() else {
+            refreshLog.error("session refresh for service \"\(session.service, privacy: .public)\" can't use the policy: it is invalid")
+            auditOperationFailed(.sessionRefresh, service: session.service, code: HKDFGuardStatus.policyInvalid.rawValue)
+            return (nil, .failed(HKDFGuardStatus.policyInvalid.rawValue))
+        }
+        return (settings, revealAgain(session))
+    }
+    finishAttempt(cache, session, start: start, settings: settings, outcome: outcome)
+    attemptFinished()
+}
+
+private func revealAgain(_ session: Session) -> RefreshOutcome {
+    #if DEBUG || HKDFGUARD_FUZZING
+    let forced = SessionTestSeams.failWith
+    if forced != 0 {
+        auditOperationFailed(.sessionRefresh, service: session.service, code: forced)
+        return .failed(forced)
+    }
+    #endif
+    let (status, maybePayload, fileID) = readSessionKeyFile(.sessionRefresh, path: session.pathCString, pathBytes: session.path)
+    guard var payload = maybePayload else {
+        return .failed(status)
+    }
+    defer { secureZero(&payload) }
+    let changed = session.schedule.withLock { session.payload != payload || session.fileID != fileID }
+    if changed {
+        return .changed // another DEK, or another file at the path
+    }
+    // Stable while this attempt runs: only its own install changes it.
+    session.keys.readLock()
+    let staging = 1 - session.active
+    session.keys.unlock()
+    let revealStatus = revealIntoSlot(session.slot, region: staging, service: session.service, payload: payload)
+    guard revealStatus == HKDFGuardStatus.success.rawValue else {
+        refreshLog.error("session refresh for service \"\(session.service, privacy: .public)\" failed: \(sessionResultName(revealStatus), privacy: .public)")
+        auditOperationFailed(.sessionRefresh, service: session.service, code: revealStatus)
+        return .failed(revealStatus)
+    }
+    return .revealed
+}
+
+/// Spec §5.4 step 3: what an attempt's result does.
+private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UInt64, settings: SessionPolicy?, outcome: RefreshOutcome) {
+    session.schedule.lock()
+    var scheduleHeld = true
+    defer {
+        if scheduleHeld { session.schedule.unlock() }
+    }
+    session.inFlight = false
+    session.keys.readLock()
+    let staging = 1 - session.active
+    session.keys.unlock()
+    // The policy this attempt read governs the session from now on.
+    if let settings {
+        session.scheduleRefreshNs = UInt64(settings.refreshSeconds) * nanosecondsPerSecond
+        session.setIdle(seconds: settings.idleSeconds)
+        session.keys.writeLock()
+        session.refreshNs = session.scheduleRefreshNs
+        session.maxFailures = settings.maxRefreshFailures
+        session.keys.unlock()
+    }
+    let late = session.timedOut || sessionClockNow() > session.deadline
+    if session.ended || late {
+        session.slot.wipe(staging)
+        if !session.ended && !session.timedOut {
+            session.recordFailureLocked(sessionResultTimeout) // finished past its deadline before a tick counted it
+        }
+        return
+    }
+    switch outcome {
+    case .changed:
+        session.slot.wipe(staging)
+        session.schedule.unlock()
+        scheduleHeld = false
+        cache.end(session)
+    case .failed(let code):
+        session.slot.wipe(staging)
+        session.recordFailureLocked(code)
+    case .revealed:
+        session.keys.writeLock()
+        let fresh = UnsafeRawBufferPointer(start: session.slot.dek(staging), count: 32)
+        let current = UnsafeRawBufferPointer(start: session.slot.dek(session.active), count: 32)
+        let same: Bool
+        switch session.status {
+        case .active:
+            same = constantTimeEqual(fresh, current)
+        case .suspended:
+            same = cache.existingSlab.map { session.commitMatches(fresh, processKey: $0.processKey) } ?? false
+        case .ended:
+            same = false
+        }
+        guard same else {
+            session.slot.wipe(staging)
+            session.keys.unlock()
+            auditSessionDekMismatch(service: session.service, keyFile: session.path)
+            session.recordFailureLocked(sessionResultDekMismatch)
+            return
+        }
+        let old = session.active
+        session.active = staging
+        session.slot.wipe(old)
+        session.lastReveal = start
+        let resumed = session.status == .suspended
+        session.status = .active
+        session.keys.unlock()
+        let failures = session.resetFailures()
+        if resumed {
+            auditSessionResumed(service: session.service, keyFile: session.path, failures: failures)
+        }
+    }
+}
+
+private func attemptStarted() {
+    #if DEBUG || HKDFGUARD_FUZZING
+    SessionTestSeams.attemptStarted()
+    #endif
+}
+
+private func attemptFinished() {
+    #if DEBUG || HKDFGUARD_FUZZING
+    SessionTestSeams.attemptFinished()
+    #endif
+}

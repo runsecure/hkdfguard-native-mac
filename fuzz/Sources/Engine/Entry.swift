@@ -22,6 +22,9 @@ let fuzzTargets: [FuzzTarget] = [
     apiThreadsTarget,
     hashToCurveTarget,
     auditQuoteTarget,
+    decryptTarget,
+    encryptRoundTripTarget,
+    aeadThreadsTarget,
 ]
 
 /// Runs `body` with no production policy in effect, whatever this Mac has

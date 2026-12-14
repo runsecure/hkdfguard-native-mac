@@ -255,8 +255,9 @@ required — a NULL is reported, never dereferenced — except `out` in a size
 probe (`out = NULL`, `*out_len = 0`), as on Linux. `hkdfguard_keychain_mode`,
 `hkdfguard_kek_fingerprint`, `hkdfguard_kek_suite` and `hkdfguard_machine_policy`
 (the KEK policy in effect, as JSON; the CLI uses it to enforce the admin
-roles and to show the suite settings) are macOS-only; everything else is the
-C ABI shared with Linux and Windows.
+roles and to show the suite settings) are macOS-only; everything else, `hkdfguard_encrypt` and
+`hkdfguard_decrypt` included, is the C ABI shared with Linux and Windows.
+`aad` and `plaintext` may be NULL when their length is 0.
 
 ```c
 int hkdfguard_keychain_mode(int* out_mode);          // macOS-only: 0 legacy, 1 data-protection
@@ -273,6 +274,12 @@ int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len); // reads 
 int hkdfguard_harden_process(void);                           // opt-in; see below
 int hkdfguard_harden_process_with_flags(unsigned int flags);
 int hkdfguard_machine_policy(uint8_t* out, int* out_len); // macOS-only: the policy in effect, as JSON
+int hkdfguard_encrypt(const char* service, const char* key_file_path, int algorithm,
+                      const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len,
+                      char* out, int* out_len);      // see "Encrypt and decrypt"
+int hkdfguard_decrypt(const char* service, const char* key_file_path, int algorithm,
+                      const uint8_t* aad, int aad_len, const char* value, int value_len,
+                      uint8_t* out, int* out_len);
 ```
 
 `*out_len` is the buffer capacity on entry and, on return, either the bytes
@@ -359,12 +366,30 @@ Console.app shows the same records live.
 | 2006 | fault | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
 | 2007 | warning | A process made more than 10 `hkdfguard_create_kek` / `hkdfguard_kek_exists` / `hkdfguard_kek_fingerprint` calls (each held to at least 1000 ms; see [Concurrency](#concurrency)). Logged once per process. |
 | 2008 | error | The CLI refused `provision`, `retire` or `wrap` on a machine-scoped service because the admin behind `sudo` is not in the role's group, or can't be identified (written by the CLI, category `audit`); names the command, service, role, group and admin. macOS only. |
+| 1008 | default | An encrypt/decrypt session was opened (see [Encrypt and decrypt](#encrypt-and-decrypt)): `key_file`, `kek_fingerprint`, `payload_sha256`, `refresh_seconds`, `max_refresh_failures`, `idle_seconds`, `memory_protection`. |
+| 1009 | default | A suspended session's refresh succeeded; `failures` before it. |
+| 1010 | error | A session was opened fail-open (`SessionMaxRefreshFailures` 0): its keys outlive a revoked KEK. Fields as 1008. |
+| 1011 | error | A key reached 2^28 encryptions with one algorithm in this process: `algorithm`, `count`, `limit`. |
+| 1012 | error | Session memory could not be locked into RAM and `SessionRequireLockedMemory` false allowed it; once per process, `reason` the errno's name. |
+| 2009 | fault | A session was suspended: `reason=refresh_failures` or `expired`, `failures`, `last_result` (a code name, or `TIMEOUT` for an attempt that outlived its deadline). |
+| 2010 | fault | A key reached its encryption limit (2^31); once per key per process. |
+| 2011 | error | `hkdfguard_decrypt` authentication failures: the first in a session, then at most once a minute per session, `failures` counting those since the last record. |
 
 The unified log has no "warning" level, so Linux's info / warning / error
 are `default` / `error` / `fault` here. `default` is the level the log keeps
 on disk by default. Linux's 1001 (a KEK created on a fallback provider)
 never occurs on macOS: there is one provider, the Secure Enclave. 2004
 occurs only with a production policy.
+
+Encrypt and decrypt use these IDs with `op=hkdfguard_encrypt`,
+`op=hkdfguard_decrypt`, or `op=session_refresh` for the refresher. A
+session's reveal fails with the records an unwrap would write (2003, 2004,
+2005), and its key file's refusals with `hkdfguard_open_file`'s (2006 for a
+plaintext key; 2003 for an untrusted or malformed file, as the spec asks,
+where `hkdfguard_open_file` itself records nothing for those). A refresh
+writes them at most once per attempt. Successful refreshes, idle evictions
+and session ends are not recorded, and no record ever holds a value,
+plaintext, AAD or key.
 
 Each record is `key=value` fields followed by a sentence:
 
@@ -552,6 +577,230 @@ here are defined there but never returned on macOS.
 | `-98` | `ERR_MAC_KEYCHAIN_WRITE_FAILED` | `keychainWriteFailed` | refines -4 |
 | `-99` | `ERR_MAC_KEK_VERIFICATION_FAILED` | `kekVerificationFailed` | stored, but couldn't be reloaded immediately after; refines -4 |
 | `-100` | `ERR_MAC_KEYCHAIN_READ_FAILED` | `keychainReadFailed` | refines -4; also, in legacy keychain mode, more than one keychain in the search list holds a KEK item for the service (the log says so): remove the stray ones |
+| `-112` | `ERR_SESSION_SUSPENDED` | `sessionSuspended` | `hkdfguard_encrypt`/`_decrypt` only (as are `-113` to `-118`): the key file's session failed `SessionMaxRefreshFailures` refreshes in a row, or none succeeded for `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)`; its keys were wiped. Calls fail until a refresh succeeds (see [Encrypt and decrypt](#encrypt-and-decrypt)) |
+| `-113` | `ERR_SESSION_LIMIT_REACHED` | `sessionLimitReached` | a first call for a key file when the process already holds `SessionMaxSessions` sessions |
+| `-114` | `ERR_ENCRYPTION_LIMIT_REACHED` | `encryptionLimitReached` | this key has made 2^31 encryptions with this algorithm in this process (random nonces); decryption still works. Rotate the DEK |
+| `-115` | `ERR_ALGORITHM_UNSUPPORTED` | `algorithmUnsupported` | `algorithm` is neither `HKDFGUARD_AEAD_AES_256_GCM` (1) nor `HKDFGUARD_AEAD_CHACHA20_POLY1305` (2) |
+| `-116` | `ERR_CIPHERTEXT_MALFORMED` | `ciphertextMalformed` | the value is not strict, padded, standard base64 of at least 28 bytes; refused before the key file is read |
+| `-117` | `ERR_CIPHERTEXT_AUTH_FAILED` | `ciphertextAuthFailed` | the value's tag did not verify: tampered or truncated, or decrypted under another AAD, algorithm or key file |
+| `-118` | `ERR_MEMORY_PROTECTION_FAILED` | `memoryProtectionFailed` | the session's protected memory couldn't be mapped, or locked into RAM while `SessionRequireLockedMemory` is true |
+
+## Encrypt and decrypt
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` encrypt and decrypt an
+application's own data (configuration values, cached secrets) with the DEK
+in a key file, without the DEK ever reaching the application. Values are
+bare base64 of `nonce(12) | ciphertext | tag(16)`: exactly what the .NET,
+Go, Java, Node and Python ports write inside `enc::v<n>::<base64>`, so
+either side can read the other's values. The `enc::v<n>::` prefix is the
+caller's to add and strip; the library never writes or accepts it. The
+design is in the Linux library's ADR-0003 (see
+[docs/adr/0001-encrypt-decrypt.md](docs/adr/0001-encrypt-decrypt.md)), and
+the normative rules in [the spec](docs/specs/aead-sessions-v1.md), which is
+the same on every platform.
+
+```c
+#include "hkdfguard.h"
+
+const char* aad = "HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB";
+const uint8_t secret[] = "Server=db;Password=...";
+char value[HKDFGUARD_AEAD_VALUE_LEN(sizeof secret - 1) + 1];
+int value_len = sizeof value;
+int rc = hkdfguard_encrypt("com.example.orders", "/Library/Application Support/Orders/key.bin",
+                           HKDFGUARD_AEAD_AES_256_GCM,
+                           (const uint8_t*)aad, (int)strlen(aad),
+                           secret, (int)(sizeof secret - 1),
+                           value, &value_len);
+/* value: NUL-terminated base64, value_len characters */
+
+uint8_t plain[256];
+int plain_len = sizeof plain;
+rc = hkdfguard_decrypt("com.example.orders", "/Library/Application Support/Orders/key.bin",
+                       HKDFGUARD_AEAD_AES_256_GCM,
+                       (const uint8_t*)aad, (int)strlen(aad),
+                       value, value_len, plain, &plain_len);
+```
+
+[Consuming this library](#consuming-this-library) has the same calls from
+Python. There are two algorithms, and nothing in a value records which one
+made it, so both calls name it:
+
+| `algorithm` | Name | Key | Use |
+|---|---|---|---|
+| `HKDFGUARD_AEAD_AES_256_GCM` (1) | `aesgcm256` | the DEK itself | the ports' format, both ways |
+| `HKDFGUARD_AEAD_CHACHA20_POLY1305` (2) | `chachapoly` | a subkey: HMAC-SHA-256 of the DEK | values only native callers read |
+
+A value decrypted under the other algorithm, another AAD or another DEK
+fails authentication (`-117`). Anything that isn't strict, padded,
+standard base64 of at least 28 bytes is `-116`, refused before the key
+file is read. `*out_len` works as for unwrap: a capacity on entry, and
+`HKDFGUARD_AEAD_VALUE_LEN(n) + 1` (encrypt) or the plaintext's length
+(decrypt) back on `-2`. That sizing call is answered from the arguments
+alone and writes nothing to `out`; every other failure zeroes `out`'s
+whole capacity. An `out` that overlaps an input is refused with `-1`,
+and nothing is written.
+
+### The key file is the session
+
+There is no handle and nothing to open or close. The first call for a
+(service, key file path) pair reads the key file with every check
+`hkdfguard_open_file` makes and unwraps its DEK as `hkdfguard_unwrap_dek`
+would, through the same code: the same suite and policy rules, the same
+KEK lookup and fingerprint check, the same status codes. It then keeps the
+DEK in protected memory; that is the pair's *session*. Later calls reuse
+it, reading no file and reaching neither the keychain nor the Secure
+Enclave. A session is identified by the service (case-insensitively, as
+everywhere) and the path's bytes exactly as passed, so two spellings of
+one file are two sessions: use one spelling. Threads that make the first
+call at once wait for one reveal, and a failed first call caches nothing.
+
+The Secure Enclave is therefore asked once per session and once per
+refresh, not once per value. The first call's keychain prompt, locked
+keychain or missing session (see
+[Access policy and headless use](#access-policy-and-headless-use)) applies
+to every refresh as well.
+
+What keeps a cached key honest, all set in the
+[policy](#encrypt-and-decrypt-sessions-in-the-policy):
+
+- **Refresh.** Every `SessionRefreshSeconds` (60) a background thread,
+  `hkdfguard-refresh`, re-reads the key file and reveals the DEK again,
+  re-checking the KEK, its fingerprint and the policy. A revoked KEK, a
+  changed policy or an untrusted key file is noticed within one interval.
+  Each attempt runs on a thread of its own (`hkdfguard-refresh-attempt`),
+  so a keychain or enclave call that hangs delays nothing else. An attempt
+  still running when the next one is due counts as a failure (`TIMEOUT`),
+  and its late result is wiped unused. A changed `SessionRefreshSeconds`
+  takes effect from the next scheduled attempt.
+- **Suspension.** After `SessionMaxRefreshFailures` (3) failures in a row,
+  the keys are wiped and calls return `-112` (event 2009) until a refresh
+  succeeds (event 1009). Independently of the thread, a call that finds the
+  last successful reveal older than `SessionRefreshSeconds ×
+  (SessionMaxRefreshFailures + 1)` on the continuous clock
+  (`mach_continuous_time`, which counts sleep) treats the session as
+  suspended, so a starved thread or a Mac that slept never extends a key's
+  life. `SessionMaxRefreshFailures` 0 keeps the keys however many refreshes
+  fail; it needs `SessionAllowFailOpen` as well, and is recorded (event
+  1010).
+- **A new key file.** A refresh that finds different contents, or a
+  different file (device and inode), at the path ends the session, and the
+  next call reveals the new DEK. A removed or unreadable key file is a
+  refresh failure. So is an unchanged file whose DEK no longer matches the
+  one the session holds (a substituted KEK: event 2003,
+  `result=DEK_MISMATCH`). The keys never change underneath a session.
+- **Idle eviction.** A session unused for `SessionIdleSeconds` (900) is
+  wiped; the next call reveals it again.
+- **A limit.** A process holds at most `SessionMaxSessions` (8, at most 64)
+  at once; a first call past it returns `-113`.
+
+**Encryption budget.** Both algorithms use random 96-bit nonces, so a key
+may encrypt at most 2^31 values per process (event 1011 at 2^28, then
+`-114` and event 2010). The count is per key and algorithm, shared by every
+session with that DEK and kept across idle evictions; decryption never uses
+it. It is not counted across processes or machines: rotate the DEK well
+before the total gets near the limit.
+
+### Memory protection
+
+Each session's keys live in one slab of dedicated pages, mapped once per
+process and never moved: 16 KiB (a header and 127 slots of 128 bytes) with
+a guard page each side.
+
+| Property | How | When it can't be had |
+|---|---|---|
+| Locked in RAM | `mlock` | `-118`, unless `SessionRequireLockedMemory` is false, which opens unlocked and writes event 1012 once per process. The library never raises the process's limits itself. |
+| Not inherited by `fork()` | `minherit(VM_INHERIT_NONE)`: the child has no mapping at those addresses | always |
+| Guard pages | a `PROT_NONE` page each side | always |
+| Wiped | `memset_s` when a session ends, a region is swapped out, or a reveal fails, and before `munlock`/`munmap` | always |
+| Out of core dumps | not by the slab: macOS has no per-mapping exclusion. Core dumps are off only if the host calls [`hkdfguard_harden_process`](#hardening-the-host-process-opt-in) | never recorded |
+| Isolated from the kernel | no macOS equivalent of Linux's `memfd_secret` | never |
+
+What a session got is recorded in its event 1008 as `memory_protection`:
+locked 0x01, no-fork 0x04, guard pages 0x10, so `0x15` normally and `0x14`
+unlocked. No-dump (0x02) and isolated (0x08) are never set on macOS. The
+slab also holds two per-process keys: one for a commitment to each
+session's DEK, and one that names encryption budgets without
+fingerprinting the keys.
+
+**Fork.** A child created with `fork()` never uses its parent's sessions.
+The slab isn't mapped in the child at all, the child abandons the
+parent's cache without touching any lock a parent thread may have held,
+and its first call reveals its own session. The refresher uses plain
+pthreads, not GCD, because libdispatch refuses to run in a child forked
+from a multithreaded process. A child that has not called `exec` can't
+reach the keychain or the Secure Enclave either (their XPC connections
+don't survive a fork), so its first encrypt or decrypt fails as an unwrap
+there would. Fork-then-exec, or `posix_spawn`, as usual. A `vfork()`
+child shares the parent's memory and its sessions.
+
+### Encrypt and decrypt: reveal path
+
+A cached key is protected for its whole life, so the moment it is made is
+too. Every reveal, the first and each refresh, works in a *staging* region
+of the session's slot. The DEK is copied there from CryptoKit's result at
+once and that result wiped. Then the DEK is checked against the session's
+commitment, the ChaCha subkey is derived into staging, and only then is
+staging swapped with the active region under the session's write lock and
+the old region wiped. A failed or abandoned reveal wipes staging.
+
+CryptoKit does the cryptography and owns its own memory, so it keeps
+copies that HKDFGuard can't place or wipe. These are all of them:
+
+| Library | What it holds | For how long | Wiped? |
+|---|---|---|---|
+| CryptoKit `SymmetricKey` (reveal) | the payload's wrapping key: HKDF's output over the enclave's shared secret | the reveal | No: `SymmetricKey` has no zeroing API. Released at the end of the reveal |
+| CryptoKit `SharedSecret` and ML-KEM decapsulation output (reveal) | the Secure Enclave's ECDH secret, and for suite 0x02 the decapsulated `K` | the reveal | No, likewise |
+| CryptoKit `AES.GCM.open` (reveal) | the decrypted DEK in a `Data` | until it is copied into staging, within the reveal | Yes: `secureZero` on its one binding (unwrap does the same) |
+| CryptoKit `SymmetricKey` and `HMAC` (reveal) | the DEK as the HMAC key, and the MAC (`K_chacha`) it returns | until `K_chacha` is copied into staging | No |
+| CryptoKit `SymmetricKey` (every call) | the session's key (DEK or `K_chacha`), copied from the slab to key the cipher | the call | No |
+| CryptoKit `AES.GCM.open` / `ChaChaPoly.open` (decrypt) | the plaintext in a `Data` | until it is copied to `out`, within the call | Yes: `secureZero` |
+| corecrypto (under CryptoKit) | the cipher's expanded key schedule | the call | Not documented |
+
+Tests check the reveal path (spec §11.2–§11.3): in test builds a probe
+records every buffer the DEK or `K_chacha` is written to on a reveal, and
+the tests require each to be inside the slab, or `AES.GCM.open`'s `Data`
+above, and the staging region to read as zeros after a successful reveal.
+
+### Performance
+
+`bench/build.sh` builds `bench/build/hkdfguard-bench`, which times the calls
+with the session already open against CryptoKit plus Foundation's base64
+called directly (spec §11.6). It compiles the library's own sources with a
+software ML-KEM-1024 KEK in place of the Secure Enclave
+(`HKDFGUARD_BENCH`), and nothing else differs from a Release build. On an
+Apple M6 with 2 performance and 4 efficiency cores (macOS 27.2.1, `-O`):
+
+| Operation | Size | hkdfguard | direct | ratio |
+|---|---:|---:|---:|---:|
+| encrypt `aesgcm256` | 64 B | 1,223 ns | 661 ns | 1.85× |
+| decrypt `aesgcm256` | 64 B | 1,098 ns | 562 ns | 1.95× |
+| encrypt `aesgcm256` | 1 KiB | 1,564 ns | 980 ns | 1.60× |
+| decrypt `aesgcm256` | 1 KiB | 1,569 ns | 922 ns | 1.70× |
+| encrypt `aesgcm256` | 64 KiB | 24,304 ns | 23,085 ns | 1.05× |
+| decrypt `aesgcm256` | 64 KiB | 34,835 ns | 28,922 ns | 1.20× |
+| encrypt `chachapoly` | 64 B | 1,379 ns | 837 ns | 1.65× |
+| decrypt `chachapoly` | 64 B | 1,240 ns | 725 ns | 1.71× |
+| encrypt `chachapoly` | 1 KiB | 2,445 ns | 1,909 ns | 1.28× |
+| decrypt `chachapoly` | 1 KiB | 2,433 ns | 1,837 ns | 1.32× |
+| encrypt `chachapoly` | 64 KiB | 76,578 ns | 75,124 ns | 1.02× |
+| decrypt `chachapoly` | 64 KiB | 87,752 ns | 82,149 ns | 1.07× |
+
+1 KiB AES-256-GCM encryptions, calls per second in total: 606,030 on 1
+thread, 772,121 on 2 threads, 974,785 on 4 threads, 994,162 on 8 threads.
+The first (opening) call took 2.1 ms with the software KEK. With a real
+Secure Enclave ML-KEM-1024 KEK (legacy keychain mode, measured separately
+through the Release dylib from Python) it took 10.6–12.6 ms: the keychain
+read and the enclave's decapsulation and key agreement. Every refresh pays
+that again, on the refresher's thread rather than a caller's.
+
+The per-call overhead over the direct path is roughly constant (about
+0.5 µs), so it is a smaller share for bigger values. AES-GCM at 1 KiB sits
+just over the spec's 1.5× target (1.55–1.6× to encrypt and 1.6–1.7× to
+decrypt across runs); ChaCha20-Poly1305 is within it. Thread scaling is limited by two
+things. First, the system CSPRNG: every encryption draws a nonce, and
+`SecRandomCopyBytes` (and CryptoKit's own `Nonce()`) gets slower in total
+as threads are added. Second, the calls share one session's lock and
+objects, so every call touches the same cache lines.
 
 ## Keychain modes (hybrid)
 
@@ -857,6 +1106,44 @@ A KEK's suite can't change, so a P-256 service moves by rotation:
 3. Once no service has a P-256 KEK left (`hkdfguard status`), set
    `RequirePostQuantum` so none can come back.
 
+### Encrypt and decrypt sessions in the policy
+
+Six more settings govern how [encrypt and decrypt](#encrypt-and-decrypt)
+keep a key file's DEK. They are the Linux policy's `[session]` table and
+the Windows registry values, with the same defaults and ranges; macOS has no
+isolated-memory setting (Linux `use_secretmem`, Windows
+`SessionUseVbsEnclave`), so one set there is an unknown setting like any
+other. They apply to every service, user- or machine-scoped, and need no
+other setting: with no policy at all, the defaults apply.
+
+| Key | Type | Default | Range | Meaning |
+|---|---|---|---|---|
+| `SessionRefreshSeconds` | integer | 60 | 1–300 | Seconds between refreshes: how soon a revoked KEK, a changed policy or a replaced key file is noticed |
+| `SessionMaxRefreshFailures` | integer | 3 | 0–100 | Consecutive refresh failures before a session's keys are wiped (`-112`). 0 keeps them however many fail, and needs `SessionAllowFailOpen` |
+| `SessionAllowFailOpen` | boolean | false | | Allows `SessionMaxRefreshFailures` 0 (event 1010 for each session opened so) |
+| `SessionIdleSeconds` | integer | 900 | 1–86400 | Seconds unused before a session is wiped |
+| `SessionMaxSessions` | integer | 8 | 1–64 | Most key files with a session in one process (`-113` past it) |
+| `SessionRequireLockedMemory` | boolean | true | | Refuse to open a session whose keys can't be locked into RAM (`-118`). False opens it unlocked, with event 1012 |
+
+```xml
+<dict>
+  <key>SessionRefreshSeconds</key><integer>30</integer>
+  <key>SessionMaxRefreshFailures</key><integer>2</integer>
+  <key>SessionIdleSeconds</key><integer>300</integer>
+  <key>SessionMaxSessions</key><integer>4</integer>
+</dict>
+```
+
+They are checked as strictly as the rest: a value out of range, a wrong
+type, or `SessionMaxRefreshFailures` 0 without `SessionAllowFailOpen` makes
+the whole policy invalid (`-9` from every call). The policy is read when a
+session opens and by every refresh, so a change reaches an open session at
+its next refresh. A new `SessionRefreshSeconds` applies from the next
+scheduled attempt, and an invalid policy is a failed refresh. A policy that
+holds only these settings is still a policy: once a root process has read
+it, the Mac is in production mode (see
+[When the policy goes away](#when-the-policy-goes-away)).
+
 ### The service account and its runner group
 
 Run the service's LaunchDaemon as a dedicated account that cannot log in,
@@ -1029,8 +1316,9 @@ sudo bash scripts/verify-machine-scope.sh
 
 Provisions, wraps, and retires KEKs for pipelines. Provisioning and
 wrapping go through the C ABI above only; `retire` additionally deletes the
-keychain item itself, since the library deliberately exports no delete.
-Four commands:
+keychain item itself, since the library deliberately exports no delete;
+`decrypt` decrypts one value (see [Decrypting a value](#decrypting-a-value)).
+Five commands:
 
 ```
 hkdfguard provision --service-name|-sn <name>
@@ -1044,6 +1332,12 @@ hkdfguard wrap --key-file-path|-kf <path> \
 
 hkdfguard retire --service-name|-sn <name> \
                                ( --fingerprint|-fp <64 hex chars> | --corrupt )
+
+hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
+                  --algorithm|-alg <aesgcm256|chachapoly> \
+                  ( --value|-v <base64> | --value-stdin | --value-file <path> ) \
+                  ( --secret-name|-sid <name> [--purpose configuration|cache] |
+                    --purpose none | --aad-hex <hex> ) [--raw | --base64]
 ```
 
 - **`provision`** creates the KEK for `<name>` if it doesn't exist. The only
@@ -1270,6 +1564,54 @@ printf '%s' "$DEK_B64" | hkdfguard wrap -kf /etc/example/ingest.key -sn com.exam
 hkdfguard retire -sn com.example.ingest -fp <fingerprint printed by provision>
 ```
 
+### Decrypting a value
+
+`decrypt` decrypts one value, as `hkdfguard_encrypt` or a port writes it,
+and prints the plaintext. It calls `hkdfguard_decrypt` like any
+application, so it needs only what the application needs: to read the key
+file and use the service's KEK, with no admin role. Its audit trail is the
+library's: event 1008 with the CLI as `exe`, and 2011 on an authentication
+failure. Like the other commands it hardens itself before it parses
+anything.
+
+```sh
+# A value from encrypted configuration: strip the port's prefix first.
+hkdfguard decrypt -kf "/Library/Application Support/Orders/key.bin" -sn com.example.orders \
+    -alg aesgcm256 -sid ConnectionStrings:Db -v "${VALUE#enc::v*::}"
+
+# Straight into the program that needs it, as exact bytes.
+printf '%s' "$VALUE" | hkdfguard decrypt -kf "/Library/Application Support/Orders/key.bin" \
+    -sn com.example.orders -alg chachapoly --purpose none --value-stdin --raw | consumer
+```
+
+- `--algorithm` is `aesgcm256` (the ports' format) or `chachapoly`.
+- The value comes from `--value`, `--value-stdin` or `--value-file` (a
+  regular file, not opened through a symlink). It is ciphertext, so an
+  argument is acceptable. One trailing newline (`\n` or `\r\n`) on stdin
+  or in a file is ignored; input is at most 1 MiB. A value that isn't one
+  (`-116`) fails before the key file is read.
+- The AAD is the ports' own: `"HkdfGuard.EncryptedConfiguration:"`
+  (`--purpose configuration`, the default) or `"HkdfGuard.Cache:"`
+  (`--purpose cache`), followed by `--secret-name` with ASCII letters
+  upper-cased. `--purpose none` binds nothing, and `--aad-hex` gives it
+  outright (`--aad-hex ''` is an empty AAD).
+- The output is the plaintext and a newline (it must be UTF-8 and, on a
+  terminal, free of control characters that could rewrite it), `--raw` for
+  the exact bytes, or `--base64`. The value, the AAD and the plaintext are
+  held in locked memory and wiped once the output is written. Exit status 0 on success, 1 on any failure
+  (nothing is written to stdout), 2 for a usage error.
+- `--secret-name` and the service are bound as the bytes received, with no
+  Unicode normalization. A program that starts the CLI through Foundation's
+  `Process` should know that `Process` converts arguments to decomposed
+  form (NFD): a secret name `Café` arrives as `Cafe\u0301` and authenticates
+  as a different name. Pass such names through `posix_spawn`, or as
+  `--aad-hex`.
+
+> Capturing the plaintext in a shell variable (`X=$(hkdfguard decrypt …)`),
+> and above all exporting it, hands the secret to every child process, and
+> to anyone who can read that process's environment (`ps -E` as the same
+> user or root). Prefer piping `--raw` straight into the consumer.
+
 ## Project layout
 
 | Target / package | Product | Purpose |
@@ -1296,6 +1638,12 @@ All library targets build from the same Swift sources in
 | `HkdfGuardAudit.swift` | The audit trail |
 | `HkdfGuardHardening.swift` | `hkdfguard_harden_process` |
 | `HkdfGuardKeyFile.swift` | `hkdfguard_open_file` and the file and folder trust checks |
+| `HkdfGuardAead.swift` | `hkdfguard_encrypt` and `hkdfguard_decrypt`, in the spec's order of checks |
+| `HkdfGuardAeadFormat.swift` | The value format: seal and open, the ChaCha subkey, strict base64, encryption budgets, the session clock |
+| `HkdfGuardSessionCache.swift` | Sessions: find-or-open, the reveal into a slot, idle eviction, fork |
+| `HkdfGuardSessionRefresh.swift` | The refresher thread and its attempts |
+| `HkdfGuardSecurePages.swift` | The protected slab, and the pthread locks and threads sessions use |
+| `HkdfGuardSessionTestSeams.swift` | Test-only seams (a frozen clock, a manual refresher, lowered limits, the reveal probe), compiled only into Debug and fuzz builds |
 
 Requires a **Swift 6.2+** toolchain (compile-time `#error` guard). Every
 target -- the framework, the dylib, both CLI builds, the test bundle, and
@@ -1307,6 +1655,9 @@ to Xcode's recommended value, which differs between Xcode versions (Xcode
 Supporting scripts: `build-dist.sh` (signed, notarized build artifacts,
 below), `build-pkg.sh` with `pkg/` (the installer package — the only way the
 library is installed; see [Installing on a machine](#installing-on-a-machine)),
+`bench/` (the encrypt and decrypt benchmark; see [Performance](#performance)),
+`fuzz/` (libFuzzer harnesses; see `fuzz/README.md`), `docs/` (the
+encrypt-and-decrypt spec, its vectors and [ADR-0001](docs/adr/0001-encrypt-decrypt.md)),
 and `setup-hosted-test-kek.sh` (a one-time, per-developer provisioning of a
 data-protection KEK in the test-only access group, under
 `com.hkdfguard.fixture.hostedtests`; see Tests). `.github/` holds the CI
@@ -1620,8 +1971,8 @@ version, run the full suite on real hardware (see
 [Continuous integration](#continuous-integration)), then push a signed tag:
 
 ```sh
-git tag -s v0.9.2 -m v0.9.2   # must equal v<MARKETING_VERSION>
-git push origin v0.9.2
+git tag -s v0.9.3 -m v0.9.3   # must equal v<MARKETING_VERSION>
+git push origin v0.9.3
 ```
 
 The workflow checks that the tag matches `MARKETING_VERSION` and is on
@@ -1632,7 +1983,7 @@ To build and publish one by hand instead (the workflow runs the same
 steps):
 
 ```sh
-VERSION=v0.9.2   # must equal MARKETING_VERSION in the Xcode project
+VERSION=v0.9.3   # must equal MARKETING_VERSION in the Xcode project
 
 HKDFGUARD_RELEASE=1 \
 HKDFGUARD_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
@@ -1742,7 +2093,7 @@ package first, and install only if every check passes:
 
 ```sh
 set -e
-VERSION=v0.9.2
+VERSION=v0.9.3
 TEAM_ID=MFW3T8R8J3                        # the Team that signs this project's releases
 EXPECTED=<the SHA-256 from the release notes>
 PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
@@ -2044,6 +2395,46 @@ lib.hkdfguard_create_kek.restype = ctypes.c_int
 status = lib.hkdfguard_create_kek(b"com.example.ingest")
 ```
 
+Encrypting and decrypting a value with a key file
+(see [Encrypt and decrypt](#encrypt-and-decrypt)), with `lib` as above:
+
+```python
+AES_256_GCM = 1  # HKDFGUARD_AEAD_AES_256_GCM
+u8p = ctypes.POINTER(ctypes.c_uint8)
+for f, value_t in ((lib.hkdfguard_encrypt, u8p), (lib.hkdfguard_decrypt, ctypes.c_char_p)):
+    f.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, u8p, ctypes.c_int,
+                  value_t, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    f.restype = ctypes.c_int
+
+def as_bytes(data):
+    return (ctypes.c_uint8 * len(data)).from_buffer_copy(data), len(data)
+
+SERVICE, KEY_FILE = b"com.example.orders", b"/Library/Application Support/Orders/key.bin"
+aad, aad_len = as_bytes(b"HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB")
+
+def encrypt(plaintext: bytes) -> str:
+    data, n = as_bytes(plaintext)
+    out_len = ctypes.c_int(4 * ((n + 30) // 3) + 1)  # HKDFGUARD_AEAD_VALUE_LEN(n) + 1
+    out = ctypes.create_string_buffer(out_len.value)
+    rc = lib.hkdfguard_encrypt(SERVICE, KEY_FILE, AES_256_GCM, aad, aad_len,
+                               data, n, out, ctypes.byref(out_len))
+    if rc != 0:
+        raise RuntimeError(f"hkdfguard_encrypt: {rc}")
+    return out.value.decode("ascii")
+
+def decrypt(value: str) -> bytes:
+    encoded = value.encode("ascii")
+    out_len = ctypes.c_int(len(encoded))  # always enough: the plaintext is shorter
+    out = (ctypes.c_uint8 * max(out_len.value, 1))()
+    rc = lib.hkdfguard_decrypt(SERVICE, KEY_FILE, AES_256_GCM, aad, aad_len,
+                               encoded, len(encoded), out, ctypes.byref(out_len))
+    if rc != 0:
+        raise RuntimeError(f"hkdfguard_decrypt: {rc}")  # -117: wrong key, AAD or algorithm
+    return bytes(out[:out_len.value])
+
+assert decrypt(encrypt(b"Server=db;Password=...")) == b"Server=db;Password=..."
+```
+
 **Node** (`koffi`):
 
 ```js
@@ -2152,10 +2543,21 @@ carried by the install folder `HkdfGuard/v1/` here and by the
   A handful of simultaneous enclave operations from one process is fine;
   dozens cause severe contention (the test suite runs serialized for that
   reason).
+- `hkdfguard_encrypt` and `hkdfguard_decrypt` are thread-safe and meant to
+  be called often, from any number of threads. Only a session's first call
+  and its refreshes reach the keychain or the enclave, once per key file
+  however many threads ask; every other call holds the session's key lock
+  for reading around the cipher call only, so calls on one key file run
+  side by side. A refresh holds it for writing just long enough to swap
+  the keys in. See [Performance](#performance) for what they cost.
+- The refresher is one pthread, `hkdfguard-refresh`, started with the
+  process's first session, and a short-lived `hkdfguard-refresh-attempt`
+  thread per attempt. Neither uses GCD (see "Fork" in
+  [Memory protection](#memory-protection)).
 
 ## Tests
 
-Ten Swift Testing suites. The three largest:
+Thirteen Swift Testing suites. The four largest:
 
 - **`HkdfGuardNativeMacOSWrapUnwrapTests`** (`.serialized`) exercises
   every C entry point in-process: provisioning, idempotence and the first-use race,
@@ -2190,6 +2592,22 @@ Ten Swift Testing suites. The three largest:
   locations, file permissions, exit codes, and —
   hosted — the bundled CLI's data-protection provision/wrap/retire with
   this host unwrapping.
+
+- **`HkdfGuardSessionTests`** (`.serialized`) covers encrypt and decrypt
+  (spec §11) with software KEKs, so it runs on CI without a Secure Enclave
+  (macOS 26 or later): the known-answer vectors through the C ABI, lengths
+  and capacities, nonce freshness, overlap, malformed values, caching and
+  the single-flight first call, the session limit, idle eviction, key file
+  replacement and removal, encryption budgets, refresh failures, suspension
+  and resumption, a hung attempt, hard expiry, policy changes, fail-open, a
+  substituted DEK and a revoked KEK, locked memory and its failure, every
+  reveal buffer inside the slab, the reveal path failing exactly as unwrap
+  does, a forked child, and a multi-threaded stress run
+  (`HKDFGUARD_STRESS_SECONDS`, default 3). Its companions check the value
+  format against the vectors without a KEK (`HkdfGuardAeadKnownAnswerTests`)
+  and the session policy (`HkdfGuardSessionPolicyTests`). The CLI suite
+  runs `decrypt` over the vectors' `cli` section from an argument, stdin
+  and a file, and on a pseudo-terminal.
 
 Smaller suites cover the audit records (`HkdfGuardAuditTests`), process
 hardening (`HkdfGuardHardenProcessTests`), the setup gate
@@ -2287,3 +2705,26 @@ the `retire` and `status` commands, `wrap` printing the KEK fingerprint
 it used and accepting `--fingerprint` to pin it, and, for now, the
 ML-KEM-1024 KEK suite with the policy's `KekSuite` and `RequirePostQuantum`
 (the Linux and Windows tools provision only the P-256 construction).
+`decrypt` is shared, with the same flags, AAD rules, output modes, exit
+codes and messages.
+
+Encrypt and decrypt in the library differ from Linux's only where macOS
+does:
+
+- **No isolated memory.** macOS has nothing like Linux's `memfd_secret` or
+  Windows's VBS enclaves, so there is no such policy setting and event 1008
+  never reports isolated (0x08).
+- **No no-dump bit.** macOS can't exclude one mapping from a core dump, so
+  event 1008 never reports 0x02. Core dumps are off only in a process that
+  called `hkdfguard_harden_process`.
+- **Not inherited by `fork()`** through `minherit(VM_INHERIT_NONE)` (the
+  child has no mapping) rather than `MADV_WIPEONFORK` (a zeroed one).
+- **CryptoKit's key copies.** CryptoKit keeps the wrapping key, the shared
+  secrets and each call's `SymmetricKey` in memory it owns and can't wipe
+  (see [the reveal path](#encrypt-and-decrypt-reveal-path)). Linux's
+  RustCrypto ciphers wipe theirs.
+- **The refresher is plain pthreads**, where the spec's macOS row suggests
+  a `DispatchSourceTimer`: libdispatch won't run in a forked child, and a
+  child must be able to open and refresh sessions of its own.
+- **The clock** is `mach_continuous_time`, Linux's `CLOCK_BOOTTIME`: both
+  count sleep.

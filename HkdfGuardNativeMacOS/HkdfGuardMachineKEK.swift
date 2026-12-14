@@ -728,6 +728,7 @@ func machinePolicyJSON() -> Data? {
         object["mode"] = "development"
         object["kekSuite"] = SuitePolicy().provisionSuite.policyName
         object["requirePostQuantum"] = false
+        object["session"] = sessionPolicyJSON(SessionPolicy())
     case .invalid(let reason):
         object["mode"] = "invalid"
         object["reason"] = reason
@@ -747,6 +748,21 @@ func machinePolicyJSON() -> Data? {
         object["machineServices"] = services
         object["kekSuite"] = policy.suites.provisionSuite.policyName
         object["requirePostQuantum"] = policy.suites.requirePostQuantum
+        object["session"] = sessionPolicyJSON(policy.sessions)
     }
     return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+}
+
+/// The `session` object of `hkdfguard_machine_policy`'s JSON: the settings
+/// `hkdfguard_encrypt` and `hkdfguard_decrypt` run under, by their plist
+/// names.
+private func sessionPolicyJSON(_ sessions: SessionPolicy) -> [String: Any] {
+    [
+        "SessionRefreshSeconds": Int(sessions.refreshSeconds),
+        "SessionMaxRefreshFailures": Int(sessions.maxRefreshFailures),
+        "SessionAllowFailOpen": sessions.allowFailOpen,
+        "SessionIdleSeconds": Int(sessions.idleSeconds),
+        "SessionMaxSessions": Int(sessions.maxSessions),
+        "SessionRequireLockedMemory": sessions.requireLockedMemory,
+    ]
 }

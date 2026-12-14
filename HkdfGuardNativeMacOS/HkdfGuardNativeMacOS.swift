@@ -751,14 +751,39 @@ private func unwrapDekUnderPolicy(
         return HKDFGuardStatus.payloadMalformed.rawValue
     }
 
-    // A payload of a suite this build does not implement is reported as
-    // such, before the keychain is consulted: it is a version or build
-    // mismatch, not tampering.
     // The payload is copied once, here, and only the copy is looked at from
     // now on: what the policy is asked about is what gets opened, whatever
     // the caller does to its buffer meanwhile.
     let payload = Data(bytes: wrappedPtr, count: hkdfguardWrappedLength)
-    guard let suite = KEKSuite(rawValue: payload[hkdfguardSuiteIdOffset]) else {
+    // Decrypted straight into the caller's buffer (its capacity was checked
+    // above): the library keeps no copy of the DEK of its own to clean up.
+    let openStatus = revealDek(service: service, payload: payload, into: outPtr)
+    guard openStatus == HKDFGuardStatus.success.rawValue else {
+        return openStatus
+    }
+    outLen.pointee = Int32(hkdfguardDekLength)
+
+    return HKDFGuardStatus.success.rawValue
+}
+
+/// Everything `hkdfguard_unwrap_dek` checks about a payload, from its
+/// length on, and then the unwrap itself, writing the DEK to `out` (room
+/// for 32 bytes) only on success. Shared with the encrypt and decrypt
+/// sessions' reveal (spec §5.2 step 3.5), which passes its protected
+/// staging region as `out`, so the two cannot drift: the same suite and
+/// policy checks, the same KEK lookup and fingerprint check, the same codes.
+/// `observe` is the sessions' reveal-path probe (test builds only; nil
+/// otherwise): told where CryptoKit's own copy of the DEK lived.
+/// The caller holds a policy snapshot.
+func revealDek(service: String, payload: Data, into out: UnsafeMutablePointer<UInt8>,
+               observe: ((UnsafeRawPointer, Int) -> Void)? = nil) -> Int32 {
+    guard payload.count == hkdfguardWrappedLength else {
+        return HKDFGuardStatus.payloadMalformed.rawValue
+    }
+    // A payload of a suite this build does not implement is reported as
+    // such, before the keychain is consulted: it is a version or build
+    // mismatch, not tampering.
+    guard let suite = KEKSuite(rawValue: payload[payload.startIndex + hkdfguardSuiteIdOffset]) else {
         return HKDFGuardStatus.unsupportedCiphersuite.rawValue
     }
     // So is one of a suite the policy refuses (RequirePostQuantum, and a
@@ -775,15 +800,7 @@ private func unwrapDekUnderPolicy(
     guard let kek = maybeKEK else {
         return getStatus
     }
-    // Decrypted straight into the caller's buffer (its capacity was checked
-    // above): the library keeps no copy of the DEK of its own to clean up.
-    let openStatus = openPayload(payload, kek: kek, service: service, into: outPtr)
-    guard openStatus == HKDFGuardStatus.success.rawValue else {
-        return openStatus
-    }
-    outLen.pointee = Int32(hkdfguardDekLength)
-
-    return HKDFGuardStatus.success.rawValue
+    return openPayload(payload, kek: kek, service: service, into: out, observe: observe)
 }
 
 /// Opens a payload under `kek` and returns the DEK as a value. For the
@@ -812,7 +829,8 @@ func openPayload(_ payload: Data, kek: KEK, service: String) -> (status: Int32, 
 /// a second binding shares its storage, so zeroing through either one makes
 /// a private copy (copy-on-write), wipes that, and leaves the original bytes
 /// to be freed intact.
-func openPayload(_ payload: Data, kek: KEK, service: String, into out: UnsafeMutablePointer<UInt8>) -> Int32 {
+func openPayload(_ payload: Data, kek: KEK, service: String, into out: UnsafeMutablePointer<UInt8>,
+                 observe: ((UnsafeRawPointer, Int) -> Void)? = nil) -> Int32 {
     guard payload.count == hkdfguardWrappedLength else {
         return HKDFGuardStatus.payloadMalformed.rawValue
     }
@@ -868,6 +886,11 @@ func openPayload(_ payload: Data, kek: KEK, service: String, into out: UnsafeMut
         return HKDFGuardStatus.decryptionFailed.rawValue
     }
     defer { secureZero(&plaintext) } // in place: `plaintext` is the only reference to these bytes
+    if let observe {
+        plaintext.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { observe(base, raw.count) }
+        }
+    }
 
     guard plaintext.count == hkdfguardDekLength,
           copyOut(plaintext, to: out, count: hkdfguardDekLength) else {

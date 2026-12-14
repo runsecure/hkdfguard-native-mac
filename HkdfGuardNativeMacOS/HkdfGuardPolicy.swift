@@ -56,6 +56,59 @@ struct MachinePolicy: Equatable {
     /// Normalized (lowercase) service name -> its settings.
     var machineServices: [String: MachineServiceSettings]
     var suites = SuitePolicy()
+    var sessions = SessionPolicy()
+}
+
+/// How `hkdfguard_encrypt` and `hkdfguard_decrypt` keep a key file's DEK
+/// (spec §9): the same settings, defaults and ranges as Linux's
+/// `[session]` table and the Windows registry values. Read when a session
+/// opens and by every refresh attempt, so a change applies to an open
+/// session at its next refresh. Linux and Windows have one more, isolated
+/// memory (`use_secretmem`, `SessionUseVbsEnclave`); macOS has no way to
+/// provide it, so there is no such key here, and setting one is an unknown
+/// setting like any other.
+struct SessionPolicy: Equatable {
+    /// R, `SessionRefreshSeconds`: seconds between refreshes, 1-300.
+    var refreshSeconds: UInt32 = 60
+    /// F, `SessionMaxRefreshFailures`: consecutive refresh failures before
+    /// the keys are wiped, 0-100; 0 is fail-open and needs `allowFailOpen`.
+    var maxRefreshFailures: UInt32 = 3
+    /// `SessionAllowFailOpen`.
+    var allowFailOpen = false
+    /// I, `SessionIdleSeconds`: seconds unused before a session is wiped,
+    /// 1-86400.
+    var idleSeconds: UInt32 = 900
+    /// `SessionMaxSessions`: most key files with a session per process,
+    /// 1-64 (the protected slab is sized for 64).
+    var maxSessions: UInt32 = 8
+    /// `SessionRequireLockedMemory`: refuse to open a session whose keys
+    /// can't be locked into RAM.
+    var requireLockedMemory = true
+
+    static let refreshRange: ClosedRange<UInt32> = 1...300
+    static let failuresRange: ClosedRange<UInt32> = 0...100
+    static let idleRange: ClosedRange<UInt32> = 1...86_400
+    static let sessionsRange: ClosedRange<UInt32> = 1...64
+}
+
+/// The session policy in effect; nil when the policy is invalid, in which
+/// case no session opens and every refresh fails (POLICY_INVALID).
+func currentSessionPolicy() -> SessionPolicy? {
+    #if DEBUG || HKDFGUARD_FUZZING
+    // Process-wide, unlike MachineScopeTestOverrides: refresh attempts run on
+    // threads of their own, which see no task-local value.
+    let load = SessionTestSeams.policy ?? currentMachinePolicy()
+    #else
+    let load = currentMachinePolicy()
+    #endif
+    switch load {
+    case .none:
+        return SessionPolicy()
+    case .invalid:
+        return nil
+    case .loaded(let policy):
+        return policy.sessions
+    }
 }
 
 /// What the policy says about KEK suites, for every service, user-scoped
@@ -157,7 +210,11 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
         return name
     }
     do {
-        let known: Set<String> = ["MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum"]
+        let known: Set<String> = [
+            "MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum",
+            "SessionRefreshSeconds", "SessionMaxRefreshFailures", "SessionAllowFailOpen", "SessionIdleSeconds",
+            "SessionMaxSessions", "SessionRequireLockedMemory",
+        ]
         if let unknown = Set(values.keys).subtracting(known).sorted().first {
             throw PolicyError(reason: "unknown setting \"\(unknown)\"")
         }
@@ -207,12 +264,59 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             securityAdminGroup: try group(values["SecurityAdminGroup"], "SecurityAdminGroup"),
             deploymentAdminGroup: try group(values["DeploymentAdminGroup"], "DeploymentAdminGroup"),
             machineServices: services,
-            suites: suites))
+            suites: suites,
+            sessions: try parseSessionPolicy(values)))
     } catch let error as PolicyError {
         return .invalid("\(source): \(error.reason)")
     } catch {
         return .invalid("\(source): \(error)")
     }
+}
+
+/// The `Session*` settings of a policy, defaulted where absent. Strict, as
+/// the rest of the policy is: a wrong type (a string, a real, a boolean for
+/// an integer or an integer for a boolean), a value out of range, or
+/// fail-open (`SessionMaxRefreshFailures` 0) without `SessionAllowFailOpen`
+/// makes the whole policy invalid -- fail closed, on every platform (spec
+/// §9).
+private func parseSessionPolicy(_ values: [String: Any]) throws -> SessionPolicy {
+    func integer(_ key: String, _ range: ClosedRange<UInt32>) throws -> UInt32? {
+        guard let raw = values[key] else {
+            return nil
+        }
+        // A plist <integer> only: NSNumber would also pass a <real> or a
+        // <true/> as an integer.
+        let object = raw as CFTypeRef
+        guard CFGetTypeID(object) == CFNumberGetTypeID(), let number = raw as? NSNumber,
+              !CFNumberIsFloatType(number as CFNumber) else {
+            throw PolicyError(reason: "\(key) must be an integer")
+        }
+        let value = number.int64Value
+        guard value >= Int64(range.lowerBound), value <= Int64(range.upperBound) else {
+            throw PolicyError(reason: "\(key) must be between \(range.lowerBound) and \(range.upperBound)")
+        }
+        return UInt32(value)
+    }
+    func boolean(_ key: String) throws -> Bool? {
+        guard let raw = values[key] else {
+            return nil
+        }
+        guard CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let flag = raw as? Bool else {
+            throw PolicyError(reason: "\(key) must be a boolean")
+        }
+        return flag
+    }
+    var sessions = SessionPolicy()
+    if let r = try integer("SessionRefreshSeconds", SessionPolicy.refreshRange) { sessions.refreshSeconds = r }
+    if let f = try integer("SessionMaxRefreshFailures", SessionPolicy.failuresRange) { sessions.maxRefreshFailures = f }
+    if let allow = try boolean("SessionAllowFailOpen") { sessions.allowFailOpen = allow }
+    if let i = try integer("SessionIdleSeconds", SessionPolicy.idleRange) { sessions.idleSeconds = i }
+    if let m = try integer("SessionMaxSessions", SessionPolicy.sessionsRange) { sessions.maxSessions = m }
+    if let lock = try boolean("SessionRequireLockedMemory") { sessions.requireLockedMemory = lock }
+    guard sessions.maxRefreshFailures > 0 || sessions.allowFailOpen else {
+        throw PolicyError(reason: "SessionMaxRefreshFailures 0 (fail-open: keys are kept however many refreshes fail) needs SessionAllowFailOpen true")
+    }
+    return sessions
 }
 
 /// Reads all of `fd`, refusing more than `limit` bytes. nil on a read

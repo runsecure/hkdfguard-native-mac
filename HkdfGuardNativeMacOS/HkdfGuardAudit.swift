@@ -51,6 +51,10 @@ enum AuditOp: String {
     case generateAndWrap = "hkdfguard_generate_and_wrap_dek"
     case unwrap = "hkdfguard_unwrap_dek"
     case openFile = "hkdfguard_open_file"
+    case encrypt = "hkdfguard_encrypt"
+    case decrypt = "hkdfguard_decrypt"
+    /// A session's background refresh: no C function, as Linux names it.
+    case sessionRefresh = "session_refresh"
 }
 
 /// Event IDs: the Windows build's, number for number, as on Linux.
@@ -66,6 +70,15 @@ enum AuditEvent: Int {
     case operationFailed = 2005
     case plaintextKeyFile = 2006
     case setupCallsExceeded = 2007
+    // Encrypt and decrypt sessions (spec §10): the same IDs on every platform.
+    case sessionOpened = 1008
+    case sessionResumed = 1009
+    case sessionFailOpen = 1010
+    case encryptionWarning = 1011
+    case sessionMemoryUnlocked = 1012
+    case sessionSuspended = 2009
+    case encryptionLimit = 2010
+    case decryptAuthFailures = 2011
 }
 
 enum AuditSeverity {
@@ -124,9 +137,14 @@ private func auditKeychainName(_ mode: KeychainMode) -> String {
     }
 }
 
-/// One record: the event's own fields, who called, then the sentence.
-func auditEmit(_ severity: AuditSeverity, _ event: AuditEvent, fields: String, message: String) {
-    let line = "event=\(event.rawValue) \(fields) uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) exe=\(auditExecutable) msg=\(auditQuote(Array(message.utf8)))"
+/// One record: the event's own fields, who called, the file it is about
+/// (`labelled`, e.g. `key_file=`), then the sentence. A file comes after
+/// who called, not among the event's own fields, as on Linux: a path can be
+/// long, and must not push `uid`, `pid` and `exe` out of a truncated record.
+func auditEmit(_ severity: AuditSeverity, _ event: AuditEvent, fields: String, message: String,
+               labelled file: (label: String, path: [UInt8])? = nil) {
+    let fileField = file.map { " \($0.label)=\(auditQuote($0.path))" } ?? ""
+    let line = "event=\(event.rawValue) \(fields) uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) exe=\(auditExecutable)\(fileField) msg=\(auditQuote(Array(message.utf8)))"
     auditLog.log(level: severity.logType, "\(line, privacy: .public)")
     auditCapture.withLock { $0?.append("[\(severity)] " + line) }
 }
@@ -178,7 +196,9 @@ func auditOperationFailed(_ op: AuditOp, service: String, code: Int32) {
     case .kekCorrupted:
         (event, severity, meaning) = (.kekInvalid, .error, "a KEK exists under this service name but is corrupt or not one this library would create; it was left untouched")
     case .decryptionFailed, .fingerprintMismatch, .payloadMalformed, .unsupportedCiphersuite:
-        guard op == .unwrap else { return }
+        // Payload verdicts: an unwrap's, or a session's reveal (which runs
+        // the same checks on a key file's payload).
+        guard op == .unwrap || op == .encrypt || op == .decrypt || op == .sessionRefresh else { return }
         switch status {
         case .decryptionFailed: meaning = "the payload failed authentication: tampered with, or presented for the wrong service"
         case .fingerprintMismatch: meaning = "the payload was not wrapped under this service's current KEK"
@@ -189,6 +209,8 @@ func auditOperationFailed(_ op: AuditOp, service: String, code: Int32) {
     case .enclaveUnavailable, .encryptionFailed, .unexpectedOutputLength,
          .accessControlCreationFailed, .keyGenerationFailed, .keychainWriteFailed, .kekVerificationFailed, .keychainReadFailed:
         (event, severity, meaning) = (.operationFailed, .error, "the key provider or a cryptographic operation failed")
+    case .memoryProtectionFailed:
+        (event, severity, meaning) = (.operationFailed, .error, "the session's key memory could not be mapped or locked into RAM, and the policy requires it")
     default:
         return // caller mistakes, "not provisioned yet", and everything else
     }
@@ -207,6 +229,153 @@ func auditPlaintextKeyFile(path: [UInt8]) {
         fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileUnprotectedKey.auditName)(\(HKDFGuardStatus.fileUnprotectedKey.rawValue)) path=\(auditQuote(path))",
         message: "the file looks like an unwrapped DEK (32 raw bytes, or its base64 or hex), so it may be a plaintext key written to disk by mistake; none of its contents were returned. Treat that key as exposed: find out how the file was written, remove it, and re-mint the DEK"
     )
+}
+
+// MARK: - Encrypt and decrypt sessions
+//
+// docs/specs/aead-sessions-v1.md §10. Every record names the service and
+// the key file; none carries a key, a plaintext, caller AAD or a value.
+
+/// `op` refused the key file at `path`: event 2006 for what looks like a
+/// plaintext key, 2003 for one that could have been replaced, or that isn't
+/// a well-formed payload (spec §10); other refusals (missing, unreadable)
+/// are not audited, as `hkdfguard_open_file`'s aren't.
+func auditSessionKeyFileRefused(_ op: AuditOp, path: [UInt8], code: Int32) {
+    guard let status = HKDFGuardStatus(rawValue: code) else { return }
+    let meaning: String
+    switch status {
+    case .fileUnprotectedKey:
+        auditEmit(
+            .error, .plaintextKeyFile,
+            fields: "op=\(op.rawValue) result=\(status.auditName)(\(code))",
+            message: "the file looks like an unwrapped DEK (32 raw bytes, or its base64 or hex), so it may be a plaintext key written to disk by mistake; none of its contents were used. Treat that key as exposed: find out how the file was written, remove it, and re-mint the DEK",
+            labelled: ("path", path))
+        return
+    case .fileInsecure:
+        meaning = "the key file, or a folder deciding what its path names, could have been replaced by someone other than its owner or root; it was not read"
+    case .fileMalformed, .fileTooShort, .fileTooLong:
+        meaning = "the key file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)"
+    default:
+        return
+    }
+    auditEmit(
+        .warning, .integrityFailure,
+        fields: "op=\(op.rawValue) result=\(status.auditName)(\(code))",
+        message: "\(op.rawValue) refused a key file: \(meaning)",
+        labelled: ("path", path))
+}
+
+/// What a session runs under, for its opening record.
+struct AuditSessionOpened {
+    var op: AuditOp
+    var service: String
+    var keyFile: [UInt8]
+    /// The key file's payload: public bytes, whose first 32 are the KEK
+    /// fingerprint, and whose hash ties the session to the wrap that made it.
+    var payload: Data
+    var refreshSeconds: UInt32
+    var maxRefreshFailures: UInt32
+    var idleSeconds: UInt32
+    /// `SessionMemoryProtection` bits.
+    var memoryProtection: UInt32
+}
+
+/// A session was opened: event 1008, and with fail-open (F = 0) event 1010
+/// as well.
+func auditSessionOpened(_ s: AuditSessionOpened) {
+    let fingerprint = s.payload.count >= hkdfguardFingerprintLength
+        ? auditHex(s.payload.prefix(hkdfguardFingerprintLength)) : "(unavailable)"
+    let fields = "op=\(s.op.rawValue) result=OK service=\(auditQuote(Array(s.service.utf8))) provider=\(auditProvider) kek_fingerprint=\(fingerprint) payload_sha256=\(auditHex(SHA256.hash(data: s.payload))) refresh_seconds=\(s.refreshSeconds) max_refresh_failures=\(s.maxRefreshFailures) idle_seconds=\(s.idleSeconds) memory_protection=\(String(format: "0x%02x", s.memoryProtection))"
+    auditEmit(.info, .sessionOpened, fields: fields,
+              message: "session opened: the key file's DEK is cached in protected memory",
+              labelled: ("key_file", s.keyFile))
+    if s.maxRefreshFailures == 0 {
+        auditEmit(.warning, .sessionFailOpen, fields: fields,
+                  message: "session opened fail-open (SessionMaxRefreshFailures 0): its keys are kept however many refreshes fail, so revoking the KEK does not stop this process encrypting and decrypting with them",
+                  labelled: ("key_file", s.keyFile))
+    }
+}
+
+/// A suspended session's refresh succeeded: event 1009. `failures` is how
+/// many had failed in a row before it.
+func auditSessionResumed(service: String, keyFile: [UInt8], failures: UInt32) {
+    auditEmit(.info, .sessionResumed,
+              fields: "op=\(AuditOp.sessionRefresh.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) failures=\(failures)",
+              message: "session resumed: a refresh revealed the same DEK again",
+              labelled: ("key_file", keyFile))
+}
+
+/// Why a session was suspended (event 2009).
+enum AuditSuspendReason: String {
+    /// F refreshes in a row failed.
+    case refreshFailures = "refresh_failures"
+    /// A call found the last good reveal older than R × (F + 1).
+    case expired
+}
+
+/// A session's keys were wiped and its calls now fail with
+/// SESSION_SUSPENDED: event 2009. `lastResult` is the last failure's code
+/// name, or `TIMEOUT`.
+func auditSessionSuspended(_ op: AuditOp, service: String, keyFile: [UInt8], reason: AuditSuspendReason,
+                           failures: UInt32, lastResult: String) {
+    let code = HKDFGuardStatus.sessionSuspended.rawValue
+    auditEmit(.error, .sessionSuspended,
+              fields: "op=\(op.rawValue) result=SESSION_SUSPENDED(\(code)) service=\(auditQuote(Array(service.utf8))) reason=\(reason.rawValue) failures=\(failures) last_result=\(lastResult)",
+              message: "session suspended: its DEK could not be revealed again from the key file and KEK, so its keys were wiped; encrypt and decrypt with this key file fail until a refresh succeeds",
+              labelled: ("key_file", keyFile))
+}
+
+/// A key reached its encryption warning threshold: event 1011.
+func auditEncryptionWarning(service: String, keyFile: [UInt8], algorithm: String, count: UInt64, limit: UInt64) {
+    auditEmit(.warning, .encryptionWarning,
+              fields: "op=\(AuditOp.encrypt.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) algorithm=\(algorithm) count=\(count) limit=\(limit)",
+              message: "this key is nearing its encryption limit in this process (random nonces); rotate the DEK",
+              labelled: ("key_file", keyFile))
+}
+
+/// A key reached its encryption limit: event 2010, once per key per process.
+func auditEncryptionLimit(service: String, keyFile: [UInt8], algorithm: String, limit: UInt64) {
+    let code = HKDFGuardStatus.encryptionLimitReached.rawValue
+    auditEmit(.error, .encryptionLimit,
+              fields: "op=\(AuditOp.encrypt.rawValue) result=ENCRYPTION_LIMIT_REACHED(\(code)) service=\(auditQuote(Array(service.utf8))) algorithm=\(algorithm) limit=\(limit)",
+              message: "this key has reached its encryption limit in this process and encrypts no more; decryption still works. Rotate the DEK",
+              labelled: ("key_file", keyFile))
+}
+
+/// Decrypt authentication failures on one session: event 2011, written at
+/// a limited rate by the caller. `failures` counts them since the last.
+func auditDecryptAuthFailures(service: String, keyFile: [UInt8], algorithm: String, failures: UInt64) {
+    let code = HKDFGuardStatus.ciphertextAuthFailed.rawValue
+    auditEmit(.warning, .decryptAuthFailures,
+              fields: "op=\(AuditOp.decrypt.rawValue) result=CIPHERTEXT_AUTH_FAILED(\(code)) service=\(auditQuote(Array(service.utf8))) algorithm=\(algorithm) failures=\(failures)",
+              message: "values failed authentication: tampered with, truncated, or decrypted with the wrong AAD, algorithm or key file",
+              labelled: ("key_file", keyFile))
+}
+
+private let sessionMemoryUnlockedWritten = OSAllocatedUnfairLock(initialState: false)
+
+/// Session key memory could not be locked into RAM and the policy allowed
+/// that: event 1012, once per process. `reason` is the errno's name.
+func auditSessionMemoryUnlocked(_ op: AuditOp, service: String, keyFile: [UInt8], reason: String) {
+    let first = sessionMemoryUnlockedWritten.withLock { written -> Bool in
+        defer { written = true }
+        return !written
+    }
+    guard first else { return }
+    auditEmit(.warning, .sessionMemoryUnlocked,
+              fields: "op=\(op.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) reason=\(reason)",
+              message: "session keys could not be locked into RAM (SessionRequireLockedMemory false allowed it), so they could be written to swap (logged once per process)",
+              labelled: ("key_file", keyFile))
+}
+
+/// A refresh revealed a different DEK from an unchanged key file: event
+/// 2003. The KEK, or the Secure Enclave answering for it, is not the one
+/// that wrapped it.
+func auditSessionDekMismatch(service: String, keyFile: [UInt8]) {
+    auditEmit(.warning, .integrityFailure,
+              fields: "op=\(AuditOp.sessionRefresh.rawValue) result=DEK_MISMATCH service=\(auditQuote(Array(service.utf8)))",
+              message: "a refresh of an unchanged key file revealed a different DEK: the KEK is not the one that wrapped it; the new keys were discarded",
+              labelled: ("key_file", keyFile))
 }
 
 /// More than this many setup calls in one process is the signature of a

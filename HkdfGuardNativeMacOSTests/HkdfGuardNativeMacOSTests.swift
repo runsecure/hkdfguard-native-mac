@@ -1828,6 +1828,34 @@ struct HkdfGuardCrossPlatformABITests {
         }
         #expect(Set(described.keys) == Set(expected.keys), "statusDescriptions is missing \(Set(expected.keys).subtracting(described.keys).sorted()), or has extra \(Set(described.keys).subtracting(expected.keys).sorted())")
     }
+
+    @Test func cliNamesEveryStatusItDescribes() throws {
+        // decrypt names a library failure by its HKDFGUARD_ERR_* code
+        // (spec section 15.6), from `statusNames`: `<code>: "<NAME>",`.
+        let header = Self.statusCodes(Self.defines(in: try Self.read(Self.macHeader)))
+        let source = try Self.read(Self.macRoot.appendingPathComponent("hkdfguard-cli/Sources/hkdfguard/main.swift"))
+        func table(_ marker: String) throws -> Substring {
+            let start = try #require(source.range(of: marker), "no \(marker) in main.swift")
+            let end = try #require(source.range(of: "\n]\n", range: start.upperBound..<source.endIndex))
+            return source[start.upperBound..<end.lowerBound]
+        }
+        var named: [Int: String] = [:]
+        for line in try table("let statusNames: [Int32: String] = [\n").split(separator: "\n") {
+            guard let match = line.firstMatch(of: /^\s*(-?[0-9]+):\s*"([A-Z0-9_]+)",\s*$/) else {
+                Issue.record("statusNames: a malformed entry: \(line)")
+                continue
+            }
+            let code = Int(match.1)!
+            #expect(named[code] == nil, "statusNames names \(code) twice")
+            named[code] = String(match.2)
+            #expect(header["HKDFGUARD_" + match.2] == code, "statusNames: \(match.2) is \(code), the header says \(header["HKDFGUARD_" + match.2].map(String.init) ?? "it isn't defined")")
+        }
+        var described: Set<Int> = []
+        for line in try table("let statusDescriptions: [Int32: String] = [\n").split(separator: "\n") {
+            if let match = line.firstMatch(of: /^\s*(-?[0-9]+):/) { described.insert(Int(match.1)!) }
+        }
+        #expect(Set(named.keys) == described, "statusNames and statusDescriptions cover different codes")
+    }
 }
 
 
