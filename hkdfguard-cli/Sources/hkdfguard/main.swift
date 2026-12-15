@@ -2670,11 +2670,29 @@ func refuseHkdfGuardOwnLocations(_ folder: CheckedFolder, display path: String, 
 }
 
 func runWrap(_ spelledArgs: WrapArgs) throws {
+    let args = spelledArgs
+
+    // `args.serviceName` is not secret -- it's a logical identifier, not key
+    // material -- so no special scoping is needed for it. Validated before
+    // any DEK is read.
+    try validateServiceCharset(args.serviceName)
+
+    // A machine-scoped service: the deployment admin's role, checked before
+    // the DEK is read -- and before the key file path is looked at at all.
+    // `wrap` runs as root here, and what it reports about a path (whether
+    // it exists, what kind of file it is, its size, whether it is a wrapped
+    // key) is for deployment admins only: someone refused the role learns
+    // nothing about the filesystem first, and the refusal is audited.
+    let policy = try loadPolicy()
+    let machine = policy.isMachineScoped(args.serviceName)
+    if machine {
+        try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
+    }
+
     // The key file's folder must be a real folder with no symbolic link in
-    // it (openRealFolder), checked first, before any Secure Enclave or
+    // it (openRealFolder), checked before any Secure Enclave or
     // keychain work. It is held open, and every filesystem call below goes
     // through it; messages name the path as the operator spelled it.
-    let args = spelledArgs
     try refuseParentReferencesAsRoot(spelledArgs.keyFilePath)
     let keyFolder = try openRealFolder(spelledArgs.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
@@ -2701,20 +2719,9 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         close(existing.fd)
     }
 
-    // `args.serviceName` is not secret -- it's a logical identifier, not key
-    // material -- so no special scoping is needed for it. Validated before
-    // any DEK is read.
-    try validateServiceCharset(args.serviceName)
-
-    // A machine-scoped service: the deployment admin's role, checked before
-    // the DEK is read; and the key file goes, by default, to the runner
-    // group whose daemons unwrap it.
-    let policy = try loadPolicy()
+    // For a machine-scoped service the key file goes, by default, to the
+    // runner group whose daemons unwrap it (below).
     try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
-    let machine = policy.isMachineScoped(args.serviceName)
-    if machine {
-        try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
-    }
 
     // Resolved before the DEK is read or the Secure Enclave is used, so a
     // bad --group fails fast and costs nothing. Without --group: owner-only
@@ -3169,6 +3176,21 @@ func runOrExit(_ body: () throws -> Void) -> Never {
 // A write past RLIMIT_FSIZE fails with EFBIG instead of killing the process,
 // so writeWrappedKeyFile still removes the temporary file it created.
 signal(SIGXFSZ, SIG_IGN)
+
+// As root, before any library function is called: this executable and the
+// libhkdfguard it loaded must be root's and writable by root alone, whatever
+// the command. Otherwise whoever can write either file -- a build tree the
+// executable's rpath still points into, say -- runs their code as root the
+// next time an administrator uses `sudo hkdfguard`. (The system job checks
+// the same again before it hands the executable to launchd.)
+if geteuid() == 0 {
+    do {
+        _ = try rootOwnedSelf()
+    } catch {
+        writeStderr("error: \(error)\n")
+        exit(1)
+    }
+}
 
 // Before anything is read: this process holds a plaintext DEK, so it must
 // not be dumpable or debuggable by other processes of the same user. Refuse

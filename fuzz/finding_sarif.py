@@ -36,6 +36,11 @@ SOURCES = {
     "api_threads": "ApiThreads",
     "hash_to_curve": "Pure",
     "audit_quote": "Pure",
+    "decrypt": "Aead",
+    "encrypt_round_trip": "Aead",
+    "aead_threads": "Aead",
+    "session_states": "Aead",
+    "aead_format": "Aead",
 }
 # A finding's input is at most libFuzzer's -max_len (campaign.sh: 4096).
 MAX_INPUT_BYTES = 64 * 1024

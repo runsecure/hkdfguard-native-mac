@@ -721,8 +721,11 @@ What keeps a cached key honest, all set in the
 - **Idle eviction.** A session unused for `SessionIdleSeconds` (900) is
   wiped; the next call reveals it again.
 - **A limit.** A process holds at most `SessionMaxSessions` (8, at most 64)
-  at once, counted per caller identity; a first call past it returns
-  `-113`.
+  at once, in total: one limit for the whole process, not one per caller
+  identity, and each identity's session for a key file counts toward it. A
+  first call past it returns `-113`. In a process that calls under several
+  identities, size it for all of them together: one identity's sessions
+  can use it up for the others.
 
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
@@ -1078,7 +1081,9 @@ sudo rm "/Library/Application Support/HkdfGuard/production-mode"
   as root, so those Macs are armed by their first use. A policy that holds
   only suite settings is never read by root in normal use; run
   `sudo hkdfguard status --service-name <any service>` once to arm such a
-  Mac. A root process that can't write the marker logs why (`log show
+  Mac. Until then, each process that reads the policy without being root
+  logs once that production mode is not recorded. A root process that
+  can't write the marker logs why (`log show
   --predicate 'subsystem == "com.hkdfguard"'`) and carries on.
 - **Why there.** It sits beside the local policy and the machine KEKs, not
   in `/Library/Managed Preferences`: macOS owns that folder and clears a
@@ -1153,7 +1158,7 @@ other setting: with no policy at all, the defaults apply.
 | `SessionMaxRefreshFailures` | integer | 3 | 0–100 | Consecutive refresh failures before a session's keys are wiped (`-112`). 0 keeps them however many fail, and needs `SessionAllowFailOpen` |
 | `SessionAllowFailOpen` | boolean | false | | Allows `SessionMaxRefreshFailures` 0 (event 1010 for each session opened so) |
 | `SessionIdleSeconds` | integer | 900 | 1–86400 | Seconds unused before a session is wiped |
-| `SessionMaxSessions` | integer | 8 | 1–64 | Most key files with a session in one process (`-113` past it), counted per caller identity: a process that changes its credentials holds one session per identity for each key file |
+| `SessionMaxSessions` | integer | 8 | 1–64 | Most sessions in one process (`-113` past it), across every caller identity together: a process that changes its credentials holds one session per identity for each key file, and each counts |
 | `SessionRequireLockedMemory` | boolean | true | | Refuse to open a session whose keys can't be locked into RAM (`-118`). False opens it unlocked, with event 1012 |
 
 ```xml

@@ -419,6 +419,8 @@ func applyProductionMarker(_ load: PolicyLoad, markerPath: String, asRoot: Bool,
     case .loaded:
         if asRoot {
             recordProductionMode(markerPath: markerPath, requireTrustedFolder: requireTrustedFolder)
+        } else {
+            noteProductionModeUnrecorded(markerPath: markerPath)
         }
         return load
     case .none:
@@ -443,6 +445,25 @@ private func productionMarkerExists(_ path: String) -> Bool {
 }
 
 private let productionMarkerFailureLogged = OSAllocatedUnfairLock(initialState: false)
+private let productionMarkerMissingLogged = OSAllocatedUnfairLock(initialState: false)
+
+/// A policy is in effect, this process isn't root, and no root process has
+/// recorded production mode yet: nothing this process can fix (only root
+/// can write the marker), so it is logged, once per process. A Mac whose
+/// policy holds only suite settings is never read by root in normal use,
+/// and would otherwise stay unarmed without anyone being told.
+private func noteProductionModeUnrecorded(markerPath: String) {
+    guard !productionMarkerExists(markerPath) else {
+        return
+    }
+    let first = productionMarkerMissingLogged.withLock { logged -> Bool in
+        defer { logged = true }
+        return !logged
+    }
+    if first {
+        machineLog.error("a hkdfguard policy is in effect but production mode is not recorded yet (\(markerPath, privacy: .public) is missing, and only root can write it): if the policy were removed now, this Mac would return to development mode. Run `sudo hkdfguard status --service-name <any service>` once to record it")
+    }
+}
 
 /// Creates the marker if it is missing. Best effort: a failure is logged
 /// (once per process) and changes nothing else -- the policy just read is

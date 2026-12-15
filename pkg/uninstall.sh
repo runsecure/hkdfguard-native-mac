@@ -30,11 +30,22 @@ if [ -L "$link" ] && [ "$(readlink "$link")" = "$cli" ]; then
     echo "==> Removed $link"
 fi
 
-# Delete only through a real, root-owned HkdfGuard folder: were it a symlink
-# or someone else's, `rm -rf .../v1` would resolve into wherever it pointed.
+# Whether "$1" carries an access control list entry that allows anything
+# (deny entries only take rights away); a listing that can't be read counts
+# as one. As in the package's postinstall.
+has_allow_acl() {
+    acl_listing="$(ls -lde "$1" 2>/dev/null)" || return 0
+    printf '%s\n' "$acl_listing" | grep -qE '^ *[0-9]+: .* allow '
+}
+
+# Delete only through a real HkdfGuard folder that root alone can write --
+# by owner, by mode and by access control list: were it a symlink, or could
+# anyone else rename or replace entries in it, `rm -rf .../v1` would resolve
+# into wherever they pointed it.
 if [ -e "$root_dir" ] || [ -L "$root_dir" ]; then
-    if [ -L "$root_dir" ] || [ ! -d "$root_dir" ] || [ "$(stat -f '%u' "$root_dir")" != 0 ]; then
-        echo "error: $root_dir is not a root-owned folder; refusing to remove anything under it" >&2
+    if [ -L "$root_dir" ] || [ ! -d "$root_dir" ] || [ "$(stat -f '%u' "$root_dir")" != 0 ] \
+        || [ $(( 0$(stat -f '%Lp' "$root_dir") & 022 )) -ne 0 ] || has_allow_acl "$root_dir"; then
+        echo "error: $root_dir is not a folder that only root can write (owner, mode, or an ACL: ls -lde \"$root_dir\"); refusing to remove anything under it" >&2
         exit 1
     fi
     if [ -d "$root_dir/v1" ] && [ ! -L "$root_dir/v1" ]; then

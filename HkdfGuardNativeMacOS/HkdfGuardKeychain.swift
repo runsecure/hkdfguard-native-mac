@@ -255,7 +255,7 @@ private func loadKEKDataRepresentation(service: String, mode: KeychainMode) -> K
 /// Casting the result to `Data` instead only wraps the keychain's object: a
 /// later `secureZero` then wipes a private copy (copy-on-write) and the
 /// object keeps the blob until it is freed, unzeroed. So the bytes are
-/// copied out, the keychain's object is zeroed in place, and the copy is
+/// copied out, the keychain's object is zeroed in place (`zeroInPlace`), and the copy is
 /// zeroed when its last reference goes -- however many `Data` values came
 /// to share it on the way. Copies made inside the Security framework before
 /// it returned are out of reach.
@@ -266,11 +266,28 @@ func takeKeychainSecret(_ item: CFTypeRef?) -> Data? {
     guard count > 0, let source = CFDataGetBytePtr(keychainData) else { return Data() }
     let copy = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: MemoryLayout<UInt>.alignment)
     copy.copyMemory(from: source, byteCount: count)
-    _ = memset_s(UnsafeMutableRawPointer(mutating: source), count, 0, count)
+    zeroInPlace(source, count: count)
     return Data(bytesNoCopy: copy, count: count, deallocator: .custom { pointer, length in
         _ = memset_s(pointer, length, 0, length)
         pointer.deallocate()
     })
+}
+
+/// Overwrites `count` bytes at `address` with zeros, in memory this library
+/// does not own and was handed as read-only: an immutable `CFData`'s bytes.
+/// Asked of the kernel (`vm_write`) rather than written through the pointer,
+/// so memory that turns out not to be writable -- a result the Security
+/// framework mapped read-only, say -- is an error returned here, and ignored
+/// (the wipe is best effort), instead of a fault that ends the host process:
+/// nothing on an export path may trap (see `copyOut`).
+private func zeroInPlace(_ address: UnsafePointer<UInt8>, count: Int) {
+    guard count > 0, count <= Int(UInt32.max) else { return }
+    let zeros = [UInt8](repeating: 0, count: count)
+    zeros.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        _ = vm_write(mach_task_self_, vm_address_t(UInt(bitPattern: address)),
+                     vm_offset_t(UInt(bitPattern: base)), mach_msg_type_number_t(count))
+    }
 }
 
 /// A KEK as stored: its Secure Enclave blob, plus, for suite 0x02, the
