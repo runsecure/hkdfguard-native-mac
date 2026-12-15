@@ -34,6 +34,63 @@ private enum Special: Int, CaseIterable {
     case symlink, hardLink, folder, trailingSlash, fifo, missing, missingFolder, fileAsFolder, symlinkedFolder, relative
 }
 
+/// One entry of an access control list: who, allowed or denied, and which
+/// rights, as a bit per entry of `aclPermissions`.
+private struct ACLEntry {
+    enum Who: Int {
+        case thisUser, root, other, group
+    }
+    var deny: Bool
+    var who: Who
+    var permissions: UInt16
+
+    /// A deny entry for this user would stop the harness itself reading the
+    /// file, which is not what is being tested: it names the other user.
+    var principal: Who { deny && who == .thisUser ? .other : who }
+}
+
+/// An account and a group that are neither root's nor this user's (_www).
+private let otherID: UInt32 = 70
+
+/// The rights an entry can name. For a folder the second and fifth read as
+/// add_file and add_subdirectory: the same bits.
+private let aclPermissions: [acl_perm_t] = [
+    ACL_READ_DATA, ACL_WRITE_DATA, ACL_EXECUTE, ACL_DELETE, ACL_APPEND_DATA, ACL_DELETE_CHILD, ACL_READ_ATTRIBUTES,
+    ACL_WRITE_ATTRIBUTES, ACL_READ_EXTATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_READ_SECURITY, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER,
+]
+/// The rights that let their holder change what a key path reads
+/// (hkdfguard.h): by index into `aclPermissions`.
+private let riskyOnAFile: Set<Int> = [1, 3, 4, 7, 9, 11, 12] // write, delete, append, write attributes and extended ones, write security, change owner
+private let riskyOnAFolder: Set<Int> = [1, 3, 4, 5, 11, 12] // add file, delete, add subdirectory, delete child, write security, change owner
+
+/// Puts exactly `entries` on `path`. False if the system won't take them.
+private func setACL(_ path: String, _ entries: [ACLEntry]) -> Bool {
+    var acl: acl_t? = acl_init(Int32(max(entries.count, 1)))
+    guard acl != nil else { return false }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    for entry in entries {
+        var created: acl_entry_t?
+        guard acl_create_entry(&acl, &created) == 0, let created,
+              acl_set_tag_type(created, entry.deny ? ACL_EXTENDED_DENY : ACL_EXTENDED_ALLOW) == 0 else { return false }
+        var uuid = [UInt8](repeating: 0, count: 16)
+        let resolved: Int32
+        switch entry.principal {
+        case .thisUser: resolved = mbr_uid_to_uuid(geteuid(), &uuid)
+        case .root: resolved = mbr_uid_to_uuid(0, &uuid)
+        case .other: resolved = mbr_uid_to_uuid(otherID, &uuid)
+        case .group: resolved = mbr_gid_to_uuid(otherID, &uuid)
+        }
+        var permset: acl_permset_t?
+        guard resolved == 0, acl_set_qualifier(created, &uuid) == 0,
+              acl_get_permset(created, &permset) == 0, let permset, acl_clear_perms(permset) == 0 else { return false }
+        for (index, permission) in aclPermissions.enumerated() where entry.permissions & (1 << UInt16(index)) != 0 {
+            guard acl_add_perm(permset, permission) == 0 else { return false }
+        }
+        guard acl_set_permset(created, permset) == 0 else { return false }
+    }
+    return acl_set_file(path, ACL_TYPE_EXTENDED, acl) == 0
+}
+
 private enum Subject {
     /// A file of these bytes, in the fuzz directory.
     case content(bytes: [UInt8], mode: Int, genuinePrefix: Bool)
@@ -42,9 +99,16 @@ private enum Subject {
     /// A genuine key file, reached some other way than by its own name.
     case special(Special)
     case nullPath
+    /// A genuine key file with an access control list on it, or on its folder.
+    case acl(onFolder: Bool, entries: [ACLEntry])
 
     static func decode(_ input: inout FuzzInput) -> Subject {
-        switch input.choice(4) {
+        switch input.choice(5) {
+        case 4:
+            let onFolder = input.bool()
+            return .acl(onFolder: onFolder, entries: (0..<input.choice(4)).map { _ in
+                ACLEntry(deny: input.bool(), who: ACLEntry.Who(rawValue: input.choice(4)) ?? .other, permissions: input.u16())
+            })
         case 0:
             let mode = input.choice(modes.count)
             let genuinePrefix = input.bool()
@@ -61,6 +125,9 @@ private enum Subject {
         case .path(let bytes): seed.choice(1).blob(bytes)
         case .special(let special): seed.choice(2).choice(special.rawValue)
         case .nullPath: seed.choice(3)
+        case .acl(let onFolder, let entries):
+            seed.choice(4).bool(onFolder).choice(entries.count)
+            for entry in entries { seed.bool(entry.deny).choice(entry.who.rawValue).u16(entry.permissions) }
         }
     }
 }
@@ -145,6 +212,41 @@ let openFileTarget = FuzzTarget(name: "open_file", run: { data in
     case .nullPath:
         let ret = openFile(path: nil, call)
         checkOpen(ret, call, expected: INVALID_ARGUMENT, content: nil, "NULL path")
+
+    case .acl(let onFolder, let entries):
+        // In a folder of its own, so a folder's list is never left on the
+        // harness's directory.
+        let folder = fuzzDirectory + "/acl"
+        removeTree(folder)
+        check(mkdir(folder, 0o700) == 0, "harness: mkdir")
+        let path = folder + "/key.bin"
+        writeFile(path, genuinePayload, mode: 0o600)
+        let target = onFolder ? folder : path
+        guard setACL(target, entries) else {
+            removeTree(folder)
+            return // a list this filesystem won't store
+        }
+        // The rule, restated: an allow entry naming a risky right for
+        // anyone but root or this user. A group is not this user, whoever
+        // is in it; a deny entry only takes rights away.
+        let risky = onFolder ? riskyOnAFolder : riskyOnAFile
+        func grants(_ entry: ACLEntry, trusted: Set<ACLEntry.Who>) -> Bool {
+            !entry.deny && !trusted.contains(entry.principal) && risky.contains { entry.permissions & (1 << UInt16($0)) != 0 }
+        }
+        let refused = entries.contains { grants($0, trusted: [.thisUser, .root]) }
+        let fd = open(target, O_RDONLY | O_CLOEXEC)
+        check(fd >= 0, "harness: open \(target): \(String(cString: strerror(errno)))")
+        check(aclGrantsOthersAChange(fd: fd, isFolder: onFolder) == refused, "aclGrantsOthersAChange is \(!refused) for \(entries) on a \(onFolder ? "folder" : "file")")
+        // For the files only root may control, this user's entry counts too.
+        check(aclGrantsOthersAChange(fd: fd, isFolder: onFolder, rootOnly: true) == entries.contains { grants($0, trusted: [.root]) },
+              "aclGrantsOthersAChange (root only) is wrong for \(entries)")
+        // And for a machine KEK file, any allow entry at all.
+        check(aclGrantsAnything(fd: fd) == entries.contains { !$0.deny }, "aclGrantsAnything is wrong for \(entries)")
+        close(fd)
+        let expected = expectedBeforeOpening(pathLength: path.utf8.count, call: call) ?? (refused ? FILE_UNTRUSTED : OK)
+        let ret = openFile(path: path, call)
+        checkOpen(ret, call, expected: expected, content: genuinePayload, "ACL \(entries) on its \(onFolder ? "folder" : "file")")
+        removeTree(folder)
 
     case .special(let special):
         writeFile(keyPath, genuinePayload, mode: 0o600)
@@ -245,6 +347,28 @@ let openFileTarget = FuzzTarget(name: "open_file", run: { data in
         add("special-\(special)-probe", .special(special), Call(cap: 0, outNull: true))
     }
     add("null-path", .nullPath)
+    // Access control lists: each right alone, for each principal, allowed
+    // and denied, on the file and on its folder.
+    let everything: UInt16 = 0x1FFF
+    for onFolder in [false, true] {
+        let place = onFolder ? "folder" : "file"
+        add("acl-\(place)-empty", .acl(onFolder: onFolder, entries: []))
+        for who in [ACLEntry.Who.thisUser, .root, .other, .group] {
+            add("acl-\(place)-allow-all-\(who)", .acl(onFolder: onFolder, entries: [ACLEntry(deny: false, who: who, permissions: everything)]))
+            add("acl-\(place)-deny-all-\(who)", .acl(onFolder: onFolder, entries: [ACLEntry(deny: true, who: who, permissions: everything)]))
+            add("acl-\(place)-allow-read-\(who)", .acl(onFolder: onFolder, entries: [ACLEntry(deny: false, who: who, permissions: 0b0101_0100_0101)]))
+            add("acl-\(place)-allow-nothing-\(who)", .acl(onFolder: onFolder, entries: [ACLEntry(deny: false, who: who, permissions: 0)]))
+        }
+        for index in aclPermissions.indices {
+            add("acl-\(place)-other-right-\(index)", .acl(onFolder: onFolder, entries: [ACLEntry(deny: false, who: .other, permissions: 1 << UInt16(index))]))
+        }
+        add("acl-\(place)-deny-then-allow", .acl(onFolder: onFolder, entries: [
+            ACLEntry(deny: true, who: .other, permissions: 0b1000), ACLEntry(deny: false, who: .other, permissions: 0b10)]))
+        add("acl-\(place)-harmless-three", .acl(onFolder: onFolder, entries: [
+            ACLEntry(deny: true, who: .group, permissions: everything), ACLEntry(deny: false, who: .thisUser, permissions: everything),
+            ACLEntry(deny: false, who: .other, permissions: 0b101)]))
+        add("acl-\(place)-probe", .acl(onFolder: onFolder, entries: [ACLEntry(deny: false, who: .other, permissions: everything)]), Call(cap: 0, outNull: true))
+    }
     let paths: [(String, [UInt8])] = [
         ("empty", []), ("root", Array("/".utf8)), ("dot", Array(".".utf8)), ("dot-dot", Array("..".utf8)),
         ("dev-null", Array("/dev/null".utf8)), ("dev-zero", Array("/dev/zero".utf8)), ("dev-random", Array("/dev/random".utf8)),

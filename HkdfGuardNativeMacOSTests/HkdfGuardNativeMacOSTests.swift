@@ -2147,6 +2147,26 @@ struct HkdfGuardPayloadPointTests {
         #expect(kekFingerprint(key) == Data(SHA256.hash(data: key.x963Representation)))
         #expect(key.x963Representation.count == 65 && key.x963Representation.first == 0x04)
     }
+
+    @Test func aDomainSeparationTagLongerThanOneLengthByteIsRefused() {
+        // RFC 9380 section 5.3.1: the tag's length is one byte of the hash input.
+        #expect(hashToCurveP256(message: Data("abc".utf8), dst: Data(count: 255)) != nil)
+        #expect(hashToCurveP256(message: Data("abc".utf8), dst: Data(count: 256)) == nil)
+    }
+
+    @Test func reducingA48ByteIntegerHandlesALowPartAtOrAboveThePrime() {
+        // The low 32 bytes can themselves be p or more; all ones is the most
+        // they can be: 2^256 - 1 - p = 2^224 - 2^192 - 2^96.
+        let allOnes = [UInt8](repeating: 0, count: 16) + [UInt8](repeating: 0xFF, count: 32)
+        #expect(P256Field.reduce(allOnes[...])
+            == P256Field.Element([0, 0xffff_ffff_0000_0000, 0xffff_ffff_ffff_ffff, 0x0000_0000_ffff_fffe]))
+        // p itself reduces to zero, and p + 1 to one.
+        let p = [UInt8](Self.hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"))
+        let zeros = [UInt8](repeating: 0, count: 16)
+        #expect(P256Field.reduce((zeros + p)[...]) == P256Field.Element([0, 0, 0, 0]))
+        let pPlusOne = [UInt8](Self.hex("ffffffff00000001000000000000000000000001000000000000000000000000"))
+        #expect(P256Field.reduce((zeros + pPlusOne)[...]) == P256Field.Element([1, 0, 0, 0]))
+    }
 }
 
 /// Suite 0x02: an ML-KEM-1024 KEK, through `sealDek`/`openPayload` -- the

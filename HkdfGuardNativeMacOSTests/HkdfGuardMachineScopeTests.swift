@@ -530,6 +530,254 @@ struct HkdfGuardMachineScopeTests {
         #expect(hkdfguard_machine_policy(outPtr: nil, outLen: &length) == HKDFGuardStatus.invalidInputLength.rawValue)
         #expect(hkdfguard_machine_policy(outPtr: nil, outLen: nil) == HKDFGuardStatus.invalidInputLength.rawValue)
     }
+
+    // MARK: - What an unprivileged test can reach of the machine KEK store
+
+    /// A folder only root controls, as the real key folder is. The tests
+    /// only ever look in it for files that are not there.
+    private static let rootOnlyFolder = "/private/etc"
+
+    private static func scratchFolder(_ tag: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hkdfguard.\(tag).\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        return dir
+    }
+
+    @Test func aKeyFolderThatCannotBeOpenedIsRefusedNotReportedMissing() throws {
+        let dir = try Self.scratchFolder("keks.unopenable")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = MachineServiceSettings(runnerGroup: nil)
+
+        // Not a folder at all.
+        let file = dir.appendingPathComponent("not-a-folder")
+        try Data([1]).write(to: file)
+        guard case .refused(.kekCorrupted, let notFolder) = Self.with(Self.policy(), folder: file.path, { readMachineKeyFile(service: "svc", settings: settings) }) else {
+            Issue.record("a key folder that is a file was not refused")
+            return
+        }
+        #expect(notFolder.contains("can't be opened"), "\(notFolder)")
+
+        // A folder this account may not open: denied, not corrupt. (Root
+        // opens anything, so there is nothing to check as root.)
+        if geteuid() != 0 {
+            let locked = dir.appendingPathComponent("locked")
+            try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+            #expect(chmod(locked.path, 0) == 0)
+            defer { _ = chmod(locked.path, 0o700) }
+            guard case .refused(.keychainAccessDenied, let denied) = Self.with(Self.policy(), folder: locked.path, { readMachineKeyFile(service: "svc", settings: settings) }) else {
+                Issue.record("a key folder this account can't open was not reported as access denied")
+                return
+            }
+            #expect(denied.contains("can't be opened by this account"), "\(denied)")
+        }
+    }
+
+    @Test func aTrustedKeyFolderWithoutTheFileSaysNotFound() {
+        let service = "com.hkdfguard.tests.machine.absent.\(UInt64.random(in: .min ... .max))"
+        let settings = MachineServiceSettings(runnerGroup: nil)
+        Self.with(Self.policy([service: settings]), folder: Self.rootOnlyFolder) {
+            guard case .notFound = readMachineKeyFile(service: service, settings: settings) else {
+                Issue.record("a missing KEK file in a trusted folder was not reported as not found")
+                return
+            }
+            #expect(machineKekExists(service: service, settings: settings) == (HKDFGuardStatus.success.rawValue, false))
+            #expect(machineKeySummary(service: service, settings: settings).status == HKDFGuardStatus.kekNotFound.rawValue)
+
+            // Through the ABI: both answer from the file alone.
+            var suite: Int32 = 99
+            #expect(service.withCString { hkdfguard_kek_suite(servicePtr: $0, outSuite: &suite) } == HKDFGuardStatus.kekNotFound.rawValue)
+            #expect(suite == 0)
+
+            // A file that can't be opened for any other reason is refused,
+            // not reported missing: here, a name longer than a file name can be.
+            let long = String(repeating: "a", count: 300)
+            guard case .refused(.kekCorrupted, let reason) = readMachineKeyFile(service: long, settings: settings) else {
+                Issue.record("a KEK file that can't be opened was not refused")
+                return
+            }
+            #expect(reason.contains("can't be opened"), "\(reason)")
+        }
+    }
+
+    @Test func aRefusedKeyFolderFailsExistenceAndSummaryToo() throws {
+        let dir = try Self.scratchFolder("keks.refused")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = MachineServiceSettings(runnerGroup: nil)
+        Self.with(Self.policy(), folder: dir.path) {
+            #expect(machineKekExists(service: "svc", settings: settings) == (HKDFGuardStatus.kekCorrupted.rawValue, false))
+            let (status, summary) = machineKeySummary(service: "svc", settings: settings)
+            #expect(status == HKDFGuardStatus.kekCorrupted.rawValue)
+            #expect(summary == nil)
+        }
+    }
+
+    @Test func aRunnerGroupThatCannotBeCheckedIsRefused() {
+        let name = "hkdfguard-runners"
+        // The directory can't say whether it is another name for a broad group.
+        guard case .refused(let unconfirmed) = resolveRunnerGroup(
+            name, lookup: { $0 == name ? .found(4242) : .failed(EIO) }, rootIsIn: { _ in false }) else {
+            Issue.record("a group that could not be told apart from a broad one was accepted")
+            return
+        }
+        #expect(unconfirmed.contains("can't be confirmed not to be the over-broad group"), "\(unconfirmed)")
+        // Nor whether root is in it.
+        guard case .refused(let unchecked) = resolveRunnerGroup(
+            name, lookup: { $0 == name ? .found(4242) : .missing }, rootIsIn: { _ in nil }) else {
+            Issue.record("a group whose membership could not be checked was accepted")
+            return
+        }
+        #expect(unchecked.contains("membership could not be checked"), "\(unchecked)")
+        // The same group, checkable: accepted.
+        #expect(resolveRunnerGroup(name, lookup: { $0 == name ? .found(4242) : .missing }, rootIsIn: { _ in false }) == .gid(4242))
+
+        // A key file is judged with the real directory unless a test stands in for it.
+        let problem = machineKeyFileGroupProblem(mode: 0o640, gid: 4242, runnerGroup: "hkdfguard-no-such-group")
+        #expect(problem?.contains("does not name a group") == true, "\(problem ?? "nil")")
+    }
+
+    @Test func aFormatOneKeyFileCutShortIsRejected() {
+        var bytes = Data("HKGK".utf8)
+        bytes.append(1)
+        bytes.append(Data(count: 20)) // format 1's header alone is 72 bytes
+        #expect(decodeMachineKeyFile(bytes) == nil)
+    }
+
+    @Test func theMachineKekCreatedRecordNamesTheRunnerGroup() {
+        auditCapture.withLock { if $0 == nil { $0 = [] } }
+        func last(_ service: String) -> String {
+            auditCapture.withLock { ($0 ?? []).last { $0.contains("service=\"\(service)\"") } } ?? "(no record)"
+        }
+        auditMachineKekCreated(service: "audit.test.machine.group", runnerGroup: "_runners")
+        let withGroup = last("audit.test.machine.group")
+        #expect(withGroup.hasPrefix("[info] event=1000 op=hkdfguard_create_kek "), "\(withGroup)")
+        #expect(withGroup.contains(" keychain=machine runner_group=\"_runners\""), "\(withGroup)")
+        auditMachineKekCreated(service: "audit.test.machine.rootonly", runnerGroup: nil)
+        let rootOnly = last("audit.test.machine.rootonly")
+        #expect(rootOnly.contains(" runner_group=\"(root only)\""), "\(rootOnly)")
+    }
+
+    // MARK: - The policy file, as far as an unprivileged test can read one
+
+    @Test func readAllReturnsTheWholeFileOrNothing() throws {
+        let dir = try Self.scratchFolder("readall")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("bytes")
+        let contents = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0) })
+        try contents.write(to: file)
+        func read(limit: Int) -> Data? {
+            let fd = open(file.path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            return readAll(fd: fd, limit: limit)
+        }
+        #expect(read(limit: 8192) == contents, "more than one read's worth")
+        #expect(read(limit: 5000) == contents, "exactly the limit")
+        #expect(read(limit: 4999) == nil, "one byte over the limit")
+        #expect(read(limit: 100) == nil)
+        #expect(readAll(fd: -1, limit: 100) == nil, "a failed read is not an empty file")
+    }
+
+    @Test func aRootOwnedPolicyFileIsReadAndValidatedWhole() {
+        // Files macOS ships: root's, in folders only root can change, as an
+        // installed policy is. None is a policy, and each is refused for
+        // what it is rather than for where it is.
+        func reason(_ path: String) -> String {
+            guard case .invalid(let reason) = loadPolicyFile(atPath: path) else {
+                return "(\(path) was not refused)"
+            }
+            return reason
+        }
+        let hosts = reason("/private/etc/hosts")
+        #expect(hosts.contains("is not a property list dictionary"), "\(hosts)")
+        let folder = reason("/private/etc")
+        #expect(folder.contains("is not a regular file"), "\(folder)")
+        let large = reason("/bin/ls")
+        #expect(large.contains("is larger than"), "\(large)")
+        // A real property list dictionary reaches the parser, which refuses
+        // the keys it does not know.
+        let plist = reason("/System/Library/CoreServices/SystemVersion.plist")
+        #expect(plist.hasPrefix("/System/Library/CoreServices/SystemVersion.plist: "), "\(plist)")
+        #expect(!plist.contains("root") && !plist.contains("property list"), "\(plist)")
+    }
+
+    @Test func recordingProductionModeMakesItsFolderAndSurvivesEveryFailure() throws {
+        let dir = try Self.scratchFolder("marker.paths")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func record(_ marker: String) -> Bool {
+            // Whatever happens to the marker, the policy just read is returned.
+            #expect(applyProductionMarker(Self.somePolicy, markerPath: marker, asRoot: true, requireTrustedFolder: false) == Self.somePolicy)
+            var info = stat()
+            return lstat(marker, &info) == 0
+        }
+
+        // The folder does not exist yet: made, 0755.
+        let fresh = dir.appendingPathComponent("fresh")
+        #expect(record(fresh.appendingPathComponent("production-mode").path))
+        let mode = (try FileManager.default.attributesOfItem(atPath: fresh.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(mode == 0o755)
+
+        // Its folder can't be made: the path runs through a file.
+        let file = dir.appendingPathComponent("file")
+        try Data([1]).write(to: file)
+        #expect(!record(file.appendingPathComponent("sub/production-mode").path))
+
+        // Its folder is a symlink: not followed, so nothing is written through it.
+        let target = dir.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let link = dir.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+        #expect(!record(link.appendingPathComponent("production-mode").path))
+        #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent("production-mode").path))
+
+        // Its folder can't be written. (Root can write anywhere.)
+        if geteuid() != 0 {
+            let readOnly = dir.appendingPathComponent("read-only")
+            try FileManager.default.createDirectory(at: readOnly, withIntermediateDirectories: false)
+            #expect(chmod(readOnly.path, 0o555) == 0)
+            defer { _ = chmod(readOnly.path, 0o755) }
+            #expect(!record(readOnly.appendingPathComponent("production-mode").path))
+        }
+    }
+
+    // MARK: - Arguments and policy states the routing tests above don't reach
+
+    @Test func aServiceNameThatIsNotOneIsRefusedBeforeAnythingIsLookedUp() {
+        for service in ["", "has space", "slash/name"] {
+            #expect(kekExists(service: service) == (HKDFGuardStatus.invalidServiceIdentifier.rawValue, false), "\(service)")
+            #expect(createKEK(service: service) == HKDFGuardStatus.invalidServiceIdentifier.rawValue, "\(service)")
+            let (status, key) = getKEK(service: service)
+            #expect(status == HKDFGuardStatus.invalidServiceIdentifier.rawValue, "\(service)")
+            #expect(key == nil)
+        }
+    }
+
+    @Test func anInvalidPolicyFailsFingerprintSuiteAndRevealClosed() {
+        let service = "com.hkdfguard.tests.machine.invalid.policy"
+        Self.with(.invalid("test: broken")) {
+            var fingerprint = [UInt8](repeating: 0xA5, count: 32)
+            var length: Int32 = 32
+            #expect(service.withCString { hkdfguard_kek_fingerprint(servicePtr: $0, outPtr: &fingerprint, outLen: &length) } == HKDFGuardStatus.policyInvalid.rawValue)
+            var suite: Int32 = 99
+            #expect(service.withCString { hkdfguard_kek_suite(servicePtr: $0, outSuite: &suite) } == HKDFGuardStatus.policyInvalid.rawValue)
+            #expect(suite == 0)
+
+            // The sessions' reveal makes the same check, before any key is looked up.
+            var payload = Data(count: 125)
+            payload[32] = 0x01
+            var out = [UInt8](repeating: 0, count: 32)
+            #expect(revealDek(service: service, payload: payload, into: &out) == HKDFGuardStatus.policyInvalid.rawValue)
+        }
+        // And refuses a payload of the wrong length whatever the policy.
+        var out = [UInt8](repeating: 0, count: 32)
+        #expect(revealDek(service: service, payload: Data(count: 124), into: &out) == HKDFGuardStatus.payloadMalformed.rawValue)
+    }
+
+    @Test func thePolicyReportNeedsABufferOnceItIsLargeEnough() {
+        Self.with(.none) {
+            var length: Int32 = 1 << 16
+            #expect(hkdfguard_machine_policy(outPtr: nil, outLen: &length) == HKDFGuardStatus.invalidInputLength.rawValue)
+        }
+    }
 }
 
 private extension PolicyLoad {

@@ -2534,4 +2534,81 @@ struct HkdfGuardCommandLineToolTests {
         #expect(gate.upperBound < parse.lowerBound)
         #expect(source.contains("case .decrypt(let args):\n        runOrExit { try runDecrypt(args) }"))
     }
+
+    // MARK: - Argument paths the tests above don't take
+
+    @Test func cliEveryCommandPrintsUsageOnHelp() throws {
+        for command in ["provision", "wrap", "retire", "status", "decrypt"] {
+            for flag in ["--help", "-h"] {
+                let result = try Self.runCLI([command, flag])
+                #expect(result.exitCode == 0, "\(command) \(flag): exit \(result.exitCode)")
+                #expect(result.stderr.localizedCaseInsensitiveContains("usage"), "\(command) \(flag): \(result.stderr)")
+                #expect(result.stdout.isEmpty)
+            }
+        }
+        // Help wins wherever it appears, before anything is looked up.
+        let late = try Self.runCLI(["status", "-sn", "com.hkdfguard.tests.cli.help.late", "--help"])
+        #expect(late.exitCode == 0 && late.stdout.isEmpty, "\(late.stderr)")
+    }
+
+    @Test func cliEveryCommandRefusesAnArgumentItDoesNotKnow() throws {
+        let service = "com.hkdfguard.tests.cli.unknown.argument"
+        let cases: [(args: [String], message: String)] = [
+            (["status", "-sn", service, "--frobnicate"], "unrecognized argument for `status`: --frobnicate"),
+            (["retire", "-sn", service, "--frobnicate"], "unrecognized argument for `retire`: --frobnicate"),
+            (["provision", "-sn", service, "--frobnicate"], "unrecognized argument for `provision`: --frobnicate"),
+            (["status", service], "unrecognized argument for `status`: \(service)"),
+            (["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-v", "AAAA", "--aad-hex"], "--aad-hex requires a value (\"\" for none)"),
+            (["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-v", "AAAA", "--aad-hex", "--raw"], "--aad-hex requires a value, but the next argument is \"--raw\""),
+            // Internal, and never in the usage: exactly one argument.
+            (["__system-job"], "__system-job is internal to"),
+            (["__system-job", "a", "b"], "__system-job is internal to"),
+        ]
+        for testCase in cases {
+            let result = try Self.runCLI(testCase.args)
+            #expect(result.exitCode == 2, "\(testCase.args): exit \(result.exitCode)")
+            #expect(result.stderr.contains(testCase.message), "\(testCase.args): stderr: \(result.stderr)")
+            #expect(result.stdout.isEmpty, "\(testCase.args): stdout: \(result.stdout)")
+        }
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root is the one account the internal command runs as"))
+    func cliSystemJobRunsOnlyAsRoot() throws {
+        let result = try Self.runCLI(["__system-job", "/nonexistent/hkdfguard/job"])
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(result.stderr.contains("__system-job is internal to hkdfguard and runs only as root"), "\(result.stderr)")
+        #expect(result.stdout.isEmpty)
+    }
+
+    @Test func cliRefusesAServiceNameLongerThanTheLibraryAllows() throws {
+        let longest = String(repeating: "a", count: 128)
+        let tooLong = longest + "a"
+        let refused = try Self.runCLI(["status", "-sn", tooLong])
+        #expect(refused.exitCode == 1)
+        #expect(refused.stderr.contains("must be at most 128 characters, got 129"), "\(refused.stderr)")
+        // 128 is a name like any other: no KEK, and nothing created.
+        let accepted = try Self.runCLI(["status", "-sn", longest])
+        #expect(accepted.exitCode == 0, "\(accepted.stderr)")
+        #expect(accepted.stdout.contains("kek: absent"), "\(accepted.stdout)")
+    }
+
+    @Test func cliRefusesAGroupNumberThatIsNotAGid() throws {
+        let keyFilePath = Self.makeTempFilePath()
+        let result = try Self.runCLI(
+            ["wrap", "-kf", keyFilePath, "-sn", "com.hkdfguard.tests.cli.group.gid", "--dek-stdin", "-g", "99999999999999999999"],
+            stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(result.stderr.contains("--group 99999999999999999999 is not a valid gid"), "\(result.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: keyFilePath))
+    }
+
+    @Test func cliRefusesAKeyFilePathThatNamesNoFile() throws {
+        for path in ["/", "/.", "/tmp/.."] {
+            let result = try Self.runCLI(
+                ["wrap", "-kf", path, "-sn", "com.hkdfguard.tests.cli.no.file.name", "--dek-stdin"],
+                stdin: Self.base64Stdin(Self.randomDEK()))
+            #expect(result.exitCode == 1, "\(path): \(result.stderr)")
+            #expect(result.stderr.contains("has no file name"), "\(path): \(result.stderr)")
+        }
+    }
 }

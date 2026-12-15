@@ -171,6 +171,47 @@ struct HkdfGuardAeadKnownAnswerTests {
             #expect(!symbols.contains(seam), "the Release dylib contains \(seam)")
         }
     }
+
+    @Test func sealAndOpenRefuseAKeyOrBufferOfTheWrongSizeAsInternalErrors() throws {
+        let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+        let key = [UInt8](repeating: 0x11, count: 32)
+        let shortKey = [UInt8](repeating: 0x11, count: 31)
+        let plaintext: [UInt8] = [1, 2, 3]
+        let decoded = try #require(try AES.GCM.seal(Data(plaintext), using: SymmetricKey(data: key)).combined)
+        var text = [CChar](repeating: 0x5A, count: 64)
+        var out = [UInt8](repeating: 0xA5, count: 8)
+
+        for algorithm in AeadAlgorithm.allCases {
+            // A key that is not 32 bytes.
+            let shortKeySeal = shortKey.withUnsafeBytes { short in
+                plaintext.withUnsafeBytes { aeadSeal(algorithm, key: short, aad: empty, plaintext: $0, into: &text, capacity: text.count) }
+            }
+            #expect(shortKeySeal.status == .unexpectedOutputLength)
+            let shortKeyOpen = shortKey.withUnsafeBytes { short in
+                aeadOpen(algorithm, key: short, aad: empty, decoded: decoded, into: &out, capacity: out.count)
+            }
+            #expect(shortKeyOpen.status == .unexpectedOutputLength)
+            // No room for the value and its terminator, or for the plaintext.
+            let noRoomSeal = key.withUnsafeBytes { key in
+                plaintext.withUnsafeBytes { aeadSeal(algorithm, key: key, aad: empty, plaintext: $0, into: &text, capacity: aeadValueLength(3)) }
+            }
+            #expect(noRoomSeal.status == .unexpectedOutputLength)
+            let noRoomOpen = key.withUnsafeBytes { aeadOpen(algorithm, key: $0, aad: empty, decoded: decoded, into: &out, capacity: 2) }
+            #expect(noRoomOpen.status == .unexpectedOutputLength)
+            // Fewer bytes than a nonce and a tag.
+            let tooShort = key.withUnsafeBytes { aeadOpen(algorithm, key: $0, aad: empty, decoded: Data(count: 27), into: &out, capacity: out.count) }
+            #expect(tooShort.status == .unexpectedOutputLength)
+        }
+        #expect(text.allSatisfy { $0 == 0x5A } && out.allSatisfy { $0 == 0xA5 }, "a refused call wrote to its buffer")
+
+        // Plaintext to return and nowhere to put it.
+        let nowhere = key.withUnsafeBytes { aeadOpen(.aesGcm256, key: $0, aad: empty, decoded: decoded, into: nil, capacity: 3) }
+        #expect(nowhere.status == .unexpectedOutputLength)
+        // The same call with a buffer opens it.
+        let opened = key.withUnsafeBytes { aeadOpen(.aesGcm256, key: $0, aad: empty, decoded: decoded, into: &out, capacity: out.count) }
+        #expect(opened.status == .success && opened.length == 3)
+        #expect(Array(out.prefix(3)) == plaintext)
+    }
 }
 
 // MARK: - Sessions, through the public ABI
@@ -1179,6 +1220,91 @@ final class HkdfGuardSessionTests {
         #expect(events.first?.contains(" algorithm=chachapoly failures=1 ") == true, "\(events)")
         #expect(events.last?.contains(" failures=5 ") == true, "\(events)")
         #expect(events.allSatisfy { !$0.contains(String(decoding: value, as: UTF8.self)) })
+    }
+
+    // MARK: States only a direct call reaches
+
+    @available(macOS 26.0, *)
+    @Test func aRefreshAttemptUnderAnInvalidPolicyIsAFailure() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let (service, path, _) = try keyFile("refresh.invalid.policy")
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0)
+        let session = try #require(sessionCache().peekForTests(service: service, path: path))
+        let active = Self.slotBytes(session, region: session.active)
+        SessionTestSeams.policy = .invalid("session-tests")
+        Self.refreshRound(60)
+        #expect(session.failureState.failures == 1)
+        #expect(session.failureState.lastResult == HKDFGuardStatus.policyInvalid.rawValue)
+        #expect(session.status == .active)
+        #expect(Self.slotBytes(session, region: session.active) == active, "a failure changed the active keys")
+        let failed = Self.records("op=session_refresh").last { $0.contains("service=\"\(service)\"") } ?? "(no record)"
+        #expect(failed.contains("result=POLICY_INVALID(-9)"), "\(failed)")
+        // The policy comes back: the next attempt succeeds.
+        SessionTestSeams.policy = nil
+        Self.refreshRound(60)
+        #expect(session.failureState.failures == 0)
+    }
+
+    @available(macOS 26.0, *)
+    @Test func anAttemptFinishingPastItsDeadlineBeforeAnyTickIsATimeout() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let (service, path, _) = try keyFile("late")
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0)
+        let session = try #require(sessionCache().peekForTests(service: service, path: path))
+        let active = Self.slotBytes(session, region: session.active)
+        SessionTestSeams.setHang(true)
+        Self.refreshRound(60) // starts the attempt, which hangs
+        SessionTestSeams.advance(seconds: 61) // past its deadline, and no tick has said so
+        SessionTestSeams.setHang(false)
+        #expect(SessionTestSeams.settle())
+        #expect(session.failureState.failures == 1)
+        #expect(session.failureState.lastResult == sessionResultTimeout)
+        #expect(Self.slotIsZero(session, region: 1 - session.active), "the late result was not wiped")
+        #expect(Self.slotBytes(session, region: session.active) == active)
+    }
+
+    @available(macOS 26.0, *)
+    @Test func expiringASessionThatHasNotExpiredChangesNothing() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let (service, path, _) = try keyFile("not.expired")
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0)
+        let session = try #require(sessionCache().peekForTests(service: service, path: path))
+        let active = Self.slotBytes(session, region: session.active)
+        session.expire(.encrypt)
+        #expect(session.status == .active)
+        #expect(Self.slotBytes(session, region: session.active) == active)
+        #expect(Self.events(2009, service).isEmpty)
+        #expect(sessionCache().peekForTests(service: service, path: path + ".other") == nil)
+    }
+
+    @Test func aKeyFilePathWithoutItsTerminatorIsAnInternalError() {
+        let reads = SessionTestSeams.keyFileReads
+        let (status, payload, _) = readSessionKeyFile(.encrypt, path: [], pathBytes: [0x41])
+        #expect(status == HKDFGuardStatus.unexpectedOutputLength.rawValue)
+        #expect(payload == nil)
+        #expect(SessionTestSeams.keyFileReads == reads + 1)
+    }
+
+    @Test func decryptWithoutAnOutLengthIsAnArgumentError() {
+        var out = [UInt8](repeating: 0xA5, count: 16)
+        let status = "svc".withCString { s in
+            "/nonexistent/key".withCString { p in
+                "AAAA".withCString { v in
+                    hkdfguard_decrypt(servicePtr: s, keyFilePathPtr: p, algorithm: Self.aes, aadPtr: nil, aadLen: 0,
+                                      valuePtr: v, valueLen: 4, outPtr: &out, outLen: nil)
+                }
+            }
+        }
+        #expect(status == HKDFGuardStatus.invalidInputLength.rawValue)
+        #expect(out.allSatisfy { $0 == 0xA5 }, "with no capacity given, nothing is written")
+    }
+
+    @Test func aLockFailureIsNamedByItsErrno() {
+        #expect(errnoName(ENOMEM) == "ENOMEM")
+        #expect(errnoName(EPERM) == "EPERM")
+        #expect(errnoName(EAGAIN) == "EAGAIN")
+        #expect(errnoName(EINVAL) == "EINVAL")
+        #expect(errnoName(EIO) == "ERRNO_\(EIO)")
     }
 }
 

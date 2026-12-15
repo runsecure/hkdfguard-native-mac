@@ -748,4 +748,29 @@ struct HkdfGuardOpenFileTests {
             #expect(hkdfguard_open_file(pathPtr: "/tmp/x", outPtr: outBuf.baseAddress, outLen: nil) == -1)
         }
     }
+
+    @Test func aPathEndingInASlashNamesAFolderNotAFile() throws {
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let result = Self.openFile(dir.path + "/")
+        #expect(result.status == HKDFGuardStatus.fileIO.rawValue)
+        #expect(result.zeroed)
+    }
+
+    @Test func theFolderAndVolumeChecksFailClosedOnADescriptorTheyCannotRead() {
+        // A descriptor that is not open: nothing can be learned about it,
+        // so it is not trusted.
+        #expect(!keyFileFoldersAreTrusted(folderFd: -1))
+        #expect(!keyFileFoldersAreTrusted(folderFd: -1, rootOnly: true))
+        #expect(onVolumeIgnoringOwnership(-1), "a volume that can't be examined is treated as one that ignores ownership")
+    }
+
+    @Test func copyOutRefusesWhatItCannotCopyWhole() {
+        var out = [UInt8](repeating: 0xA5, count: 4)
+        #expect(!copyOut([UInt8]([1, 2, 3]), to: &out, count: 0))
+        #expect(!copyOut([UInt8]([1, 2, 3]), to: &out, count: 4), "more than the source holds")
+        #expect(out == [0xA5, 0xA5, 0xA5, 0xA5], "a refused copy writes nothing")
+        #expect(copyOut([UInt8]([1, 2, 3]), to: &out, count: 3))
+        #expect(out == [1, 2, 3, 0xA5])
+    }
 }

@@ -18,8 +18,19 @@
 //  aead_threads        several threads encrypting and decrypting over three
 //                      key files while the harness drives refreshes, the
 //                      clock (idle evictions, hard expiry) and key file
-//                      replacements. No crash, no hang, and every answer one
-//                      the state allows.
+//                      replacements, or leaves the refreshing to the
+//                      library's own thread. No crash, no hang, and every
+//                      answer one the state allows.
+//  session_states      one thread, so every answer can be held to a model:
+//                      refreshes that succeed, fail, hang or reveal another
+//                      DEK; suspension and resumption; hard expiry and idle
+//                      eviction; the session and encryption limits; key
+//                      memory that can't be locked; key files replaced,
+//                      damaged or removed; a KEK revoked or replaced under a
+//                      session. A suspended session holds no key bytes, and
+//                      every reveal goes into the protected slab.
+//  aead_format         aeadSeal, aeadOpen and strictBase64Decode themselves,
+//                      with keys, buffers and texts of any size.
 //
 
 import Foundation
@@ -330,6 +341,90 @@ private func runEncryptRoundTrip(_ data: [UInt8]) {
     // The size probe.
     let probe = encrypt(algorithm, aad: aad, plaintext: plaintext, Call(cap: 0, outNull: true))
     check(probe.rc == BUFFER_TOO_SMALL && probe.outLen == Int32(needed), "encrypt's size probe: \(statusName(probe.rc)), \(String(describing: probe.outLen))")
+    checkArgumentErrors(algorithm, aad: aad, plaintext: plaintext, value: value)
+}
+
+/// One of the pointers or lengths wrong, with everything else as in a call
+/// that works: the answer is the argument's own (spec section 4.3's order),
+/// and the buffer is zeroed, or untouched when there is no capacity to zero.
+private func checkArgumentErrors(_ algorithm: Int32, aad: [UInt8], plaintext: [UInt8], value: [UInt8]) {
+    struct Wrong {
+        var name: String
+        var serviceNull = false, pathNull = false, pathEmpty = false, badService = false
+        var inputNull = false, inputLength: Int32?, aadNull = false, aadLength: Int32?
+        var call = Call.full
+        var expected: Int32
+    }
+    let cases = [
+        Wrong(name: "NULL service", serviceNull: true, expected: INVALID_SERVICE_NAME),
+        Wrong(name: "a service that is no name", badService: true, expected: INVALID_SERVICE_NAME),
+        Wrong(name: "NULL path", pathNull: true, expected: INVALID_ARGUMENT),
+        Wrong(name: "empty path", pathEmpty: true, expected: INVALID_ARGUMENT),
+        Wrong(name: "NULL input with a length", inputNull: true, inputLength: 1, expected: INVALID_ARGUMENT),
+        Wrong(name: "negative input length", inputLength: -1, expected: INVALID_ARGUMENT),
+        Wrong(name: "NULL AAD with a length", aadNull: true, aadLength: 1, expected: INVALID_ARGUMENT),
+        Wrong(name: "negative AAD length", aadLength: -1, expected: INVALID_ARGUMENT),
+        Wrong(name: "NULL out_len", call: Call(cap: 1024, outLenNull: true), expected: INVALID_ARGUMENT),
+        Wrong(name: "negative capacity", call: Call(cap: -1), expected: INVALID_ARGUMENT),
+        Wrong(name: "NULL out with a capacity", call: Call(cap: 1024, outNull: true), expected: INVALID_ARGUMENT),
+    ]
+    for wrong in cases {
+        for decrypting in [false, true] {
+            let input = decrypting ? value : plaintext
+            let ret = (wrong.badService ? "not a service" : SERVICE).withCString { s in
+                (wrong.pathEmpty ? "" : aeadKeyFile).withCString { p in
+                    (aad + [0]).withUnsafeBufferPointer { a in
+                        (input + [0]).withUnsafeBufferPointer { i in
+                            withBuffer(wrong.call) { out, outLen in
+                                let service = wrong.serviceNull ? nil : s
+                                let path = wrong.pathNull ? nil : p
+                                let aadPtr = wrong.aadNull ? nil : a.baseAddress
+                                let aadLen = wrong.aadLength ?? Int32(aad.count)
+                                let inputLen = wrong.inputLength ?? Int32(input.count)
+                                if decrypting {
+                                    return i.withMemoryRebound(to: CChar.self) { text in
+                                        hkdfguard_decrypt(servicePtr: service, keyFilePathPtr: path, algorithm: algorithm, aadPtr: aadPtr, aadLen: aadLen,
+                                                          valuePtr: wrong.inputNull ? nil : text.baseAddress, valueLen: inputLen, outPtr: out, outLen: outLen)
+                                    }
+                                }
+                                return hkdfguard_encrypt(servicePtr: service, keyFilePathPtr: path, algorithm: algorithm, aadPtr: aadPtr, aadLen: aadLen,
+                                                         plaintextPtr: wrong.inputNull ? nil : i.baseAddress, plaintextLen: inputLen,
+                                                         outPtr: out.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: CChar.self) }, outLen: outLen)
+                            }
+                        }
+                    }
+                }
+            }
+            let what = "\(decrypting ? "decrypt" : "encrypt") with \(wrong.name)"
+            checkAeadContract(ret, wrong.call, what)
+            check(ret.rc == wrong.expected, "\(what): \(statusName(ret.rc)), expected \(statusName(wrong.expected))")
+        }
+    }
+    // The output buffer laid over an input: refused, and nothing written,
+    // as zeroing the buffer would destroy the caller's input.
+    for decrypting in [false, true] {
+        var shared = [UInt8](repeating: FILL, count: 256)
+        var sharedLen = Int32(shared.count)
+        let rc = SERVICE.withCString { s in
+            aeadKeyFile.withCString { p in
+                shared.withUnsafeMutableBytes { b -> Int32 in
+                    guard let base = b.baseAddress else { return OK }
+                    let input = UnsafeRawPointer(base) + 8
+                    if decrypting {
+                        return hkdfguard_decrypt(servicePtr: s, keyFilePathPtr: p, algorithm: algorithm, aadPtr: nil, aadLen: 0,
+                                                 valuePtr: input.assumingMemoryBound(to: CChar.self), valueLen: 40,
+                                                 outPtr: base.assumingMemoryBound(to: UInt8.self), outLen: &sharedLen)
+                    }
+                    return hkdfguard_encrypt(servicePtr: s, keyFilePathPtr: p, algorithm: algorithm, aadPtr: nil, aadLen: 0,
+                                             plaintextPtr: input.assumingMemoryBound(to: UInt8.self), plaintextLen: 16,
+                                             outPtr: base.assumingMemoryBound(to: CChar.self), outLen: &sharedLen)
+                }
+            }
+        }
+        let what = decrypting ? "decrypt" : "encrypt"
+        check(rc == INVALID_ARGUMENT, "\(what) into its own input: \(statusName(rc))")
+        check(shared.allSatisfy { $0 == FILL } && sharedLen == 256, "\(what) refused an overlapping buffer but wrote to it")
+    }
 }
 
 private func encryptRoundTripSeeds() -> [NamedSeed] {
@@ -411,11 +506,15 @@ private enum ThreadOp {
     case advance(seconds: UInt16)
     case replace(file: Int)
     case end(file: Int)
+    /// The library's own refresher thread takes over the ticking, or
+    /// hands it back.
+    case ownRefresher(Bool)
 
-    static let count = 5
+    static let count = 6
 
     static func decode(_ input: inout FuzzInput) -> ThreadOp {
-        switch input.choice(8) {
+        switch input.choice(9) {
+        case 8: return .ownRefresher(input.bool())
         case 0, 1, 2, 3: return .roundTrip(file: input.choice(threadFiles), chacha: input.bool(), plaintext: input.blob(max: 64))
         case 4: return .tick
         case 5: return .advance(seconds: input.u16())
@@ -431,6 +530,7 @@ private enum ThreadOp {
         case .advance(let seconds): seed.choice(5).u16(seconds)
         case .replace(let file): seed.choice(6).choice(file)
         case .end(let file): seed.choice(7).choice(file)
+        case .ownRefresher(let on): seed.choice(8).bool(on)
         }
     }
 }
@@ -472,6 +572,10 @@ private func runThreadOp(_ op: ThreadOp) {
         if let session = sessionCache().openSessions().first(where: { $0.path == Array(threadFilePath(file).utf8) }) {
             sessionCache().end(session)
         }
+    case .ownRefresher(let on):
+        // Started by the next session to open; it stops at its next wake
+        // once the harness has the ticking back.
+        SessionTestSeams.manual = !on
     }
 }
 
@@ -489,6 +593,7 @@ private func runAeadThreads(_ data: [UInt8]) {
     }
     // Every attempt a tick started has finished (none hang here); then a
     // clean cache, so the next run doesn't depend on this one.
+    SessionTestSeams.manual = true
     check(SessionTestSeams.settle(), "a refresh attempt never finished")
     sessionCache().resetForTests()
     SessionTestSeams.clock = nil
@@ -514,7 +619,657 @@ private func aeadThreadsSeeds() -> [NamedSeed] {
     add("idle-evictions", [trips(2), [.advance(seconds: 901), .end(file: 2), .advance(seconds: 901)], trips(2)])
     add("expiry", [trips(0), [.advance(seconds: 241), .advance(seconds: 241)], trips(0), [.tick, .tick]])
     add("ends", [trips(0) + trips(1), [.end(file: 0), .end(file: 1), .end(file: 0), .end(file: 1)]])
+    add("own-refresher", [[.ownRefresher(true)] + trips(0) + [.advance(seconds: 61)] + trips(1) + [.advance(seconds: 61)] + trips(2) + [.ownRefresher(false)],
+                          trips(0) + trips(1)])
+    add("own-refresher-with-replacements", [[.ownRefresher(true)] + trips(1) + [.replace(file: 1), .advance(seconds: 61), .end(file: 1)] + trips(1),
+                                            trips(1), [.advance(seconds: 241), .tick, .ownRefresher(false), .tick]])
     return seeds
 }
 
 let aeadThreadsTarget = FuzzTarget(name: "aead_threads", run: runAeadThreads, seeds: aeadThreadsSeeds)
+
+// MARK: - session_states
+
+private let SESSION_LIMIT_REACHED = HKDFGuardStatus.sessionLimitReached.rawValue
+private let ENCRYPTION_LIMIT_REACHED = HKDFGuardStatus.encryptionLimitReached.rawValue
+private let MEMORY_PROTECTION_FAILED = HKDFGuardStatus.memoryProtectionFailed.rawValue
+private let KEK_ACCESS_DENIED = HKDFGuardStatus.keychainAccessDenied.rawValue
+private let CRYPTO_ERROR = HKDFGuardStatus.encryptionFailed.rawValue
+
+private let stateFiles = 3
+private let maxStateOps = 48
+private let maxKept = 8
+
+private func stateFilePath(_ file: Int) -> String {
+    fuzzDirectory + "/aead-state-\(file).bin"
+}
+
+/// The last key file's service has a KEK of its own, which a run can
+/// revoke and replace without touching the one every other target uses.
+private let STATES_SERVICE = "com.hkdfguard.fuzz.states"
+private let revocableFile = stateFiles - 1
+
+private func stateService(_ file: Int) -> String {
+    file == revocableFile ? STATES_SERVICE : SERVICE
+}
+
+/// hkdfguard_wrap_dek under `file`'s service: the payload, or nil when the
+/// service has no KEK.
+private func wrapForStateFile(_ file: Int, _ dek: [UInt8]) -> [UInt8]? {
+    let ret = stateService(file).withCString { s in
+        dek.withUnsafeBufferPointer { d in
+            withBuffer(.full) { out, outLen in hkdfguard_wrap_dek(servicePtr: s, dekPtr: d.baseAddress, dekLen: Int32(dek.count), outPtr: out, outLen: outLen) }
+        }
+    }
+    check(ret.rc == OK || ret.rc == KEK_NOT_FOUND, "harness: wrap for a state file: \(statusName(ret.rc))")
+    return ret.rc == OK ? ret.written : nil
+}
+
+/// What a refresh attempt is made to fail with (0: nothing).
+private let forcedFailures: [Int32] = [0, KEK_ACCESS_DENIED, KEK_NOT_FOUND, CRYPTO_ERROR]
+
+/// The session settings in effect (`SessionTestSeams.policy`).
+private enum StatePolicy: Int, CaseIterable {
+    case none, invalid, fastAndStrict, failOpen, oneSession, shortIdle, unlockedAllowed
+
+    var load: PolicyLoad? {
+        var sessions = SessionPolicy()
+        switch self {
+        case .none: return nil
+        case .invalid: return .invalid("fuzz")
+        case .fastAndStrict: sessions.refreshSeconds = 1; sessions.maxRefreshFailures = 1
+        case .failOpen: sessions.maxRefreshFailures = 0; sessions.allowFailOpen = true
+        case .oneSession: sessions.maxSessions = 1
+        case .shortIdle: sessions.idleSeconds = 1
+        case .unlockedAllowed: sessions.requireLockedMemory = false
+        }
+        var policy = MachinePolicy(source: "fuzz", securityAdminGroup: nil, deploymentAdminGroup: nil, machineServices: [:])
+        policy.sessions = sessions
+        return .loaded(policy)
+    }
+}
+
+/// What is at a key file's path.
+private enum FileState: Int, CaseIterable {
+    /// The genuine payload: `knownDek`.
+    case genuine
+    /// Well formed, with a tag that doesn't verify.
+    case tampered
+    /// Too short to be a payload.
+    case truncated
+    /// 32 raw bytes: a key someone wrote unwrapped.
+    case plaintextKey
+    case missing
+    /// The genuine payload, writable by everyone.
+    case worldWritable
+
+    /// What opening a session on it fails with (OK: it opens).
+    var openStatus: Int32 {
+        switch self {
+        case .genuine: return OK
+        case .tampered: return PAYLOAD_AUTH_FAILED
+        case .truncated: return FILE_TOO_SHORT
+        case .plaintextKey: return FILE_PLAINTEXT_KEY
+        case .missing: return FILE_NOT_FOUND
+        case .worldWritable: return FILE_UNTRUSTED
+        }
+    }
+}
+
+private enum StateOp {
+    case roundTrip(file: Int, chacha: Bool, plaintext: [UInt8], keep: Bool)
+    case openKept(index: Int)
+    case tick
+    case advance(seconds: UInt16)
+    case replace(file: Int)
+    case end(file: Int)
+    case failRefreshes(choice: Int)
+    case hang(Bool)
+    case policy(StatePolicy)
+    case lowBudget(Bool)
+    case lockFails(Bool)
+    case freshSlab
+    case substituteDek(Bool)
+    case setFile(file: Int, state: FileState)
+    /// The last file's KEK is removed, as a retired one is.
+    case revokeKek
+    /// And a new one provisioned under the same service.
+    case provisionKek
+
+    static func decode(_ input: inout FuzzInput) -> StateOp {
+        switch input.choice(22) {
+        case 20: return .revokeKek
+        case 21: return .provisionKek
+        case 0, 1, 2, 3, 4, 5:
+            let file = input.choice(stateFiles)
+            let flags = input.u8()
+            return .roundTrip(file: file, chacha: flags & 1 == 1, plaintext: input.blob(max: 64), keep: flags & 2 == 2)
+        case 6: return .openKept(index: input.choice(maxKept))
+        case 7, 8: return .tick
+        case 9, 10: return .advance(seconds: input.u16())
+        case 11: return .replace(file: input.choice(stateFiles))
+        case 12: return .end(file: input.choice(stateFiles))
+        case 13: return .failRefreshes(choice: input.choice(forcedFailures.count))
+        case 14: return .hang(input.bool())
+        case 15: return .policy(StatePolicy(rawValue: input.choice(StatePolicy.allCases.count)) ?? .none)
+        case 16: return .lowBudget(input.bool())
+        case 17: return input.bool() ? .freshSlab : .lockFails(input.bool())
+        case 18: return .substituteDek(input.bool())
+        default:
+            let file = input.choice(stateFiles)
+            return .setFile(file: file, state: FileState(rawValue: input.choice(FileState.allCases.count)) ?? .genuine)
+        }
+    }
+
+    func encode(_ seed: Seed) {
+        switch self {
+        case .roundTrip(let file, let chacha, let plaintext, let keep):
+            seed.choice(0).choice(file).u8((chacha ? 1 : 0) | (keep ? 2 : 0)).blob(plaintext)
+        case .openKept(let index): seed.choice(6).choice(index)
+        case .tick: seed.choice(7)
+        case .advance(let seconds): seed.choice(9).u16(seconds)
+        case .replace(let file): seed.choice(11).choice(file)
+        case .end(let file): seed.choice(12).choice(file)
+        case .failRefreshes(let choice): seed.choice(13).choice(choice)
+        case .hang(let on): seed.choice(14).bool(on)
+        case .policy(let policy): seed.choice(15).choice(policy.rawValue)
+        case .lowBudget(let on): seed.choice(16).bool(on)
+        case .lockFails(let on): seed.choice(17).bool(false).bool(on)
+        case .freshSlab: seed.choice(17).bool(true)
+        case .substituteDek(let on): seed.choice(18).bool(on)
+        case .setFile(let file, let state): seed.choice(19).choice(file).choice(state.rawValue)
+        case .revokeKek: seed.choice(20)
+        case .provisionKek: seed.choice(21)
+        }
+    }
+}
+
+/// One run's model of what the library has been told: enough to say which
+/// answers a call may give, and under which DEKs a value may have been
+/// sealed. Everything happens on the engine's one thread, and every refresh
+/// attempt has finished (or is held by the hang seam, before it has done
+/// anything) when a call is made, so an answer outside the model's set is a
+/// finding, not a race.
+private struct StateModel {
+    struct Kept {
+        let file: Int
+        let algorithm: Int32
+        let plaintext: [UInt8]
+        let value: [UInt8]
+    }
+
+    var files = [FileState](repeating: .genuine, count: stateFiles)
+    /// Each file's genuine payload: `knownDek` wrapped for its service at
+    /// the start of the run.
+    var payloads: [[UInt8]]
+    /// The revocable service's KEK: there, and the one the payloads were
+    /// wrapped under.
+    var kekPresent = true
+    var kekReplaced = false
+    /// Every DEK each path has held in this run.
+    var deks = [[[UInt8]]](repeating: [knownDek], count: stateFiles)
+    var kept: [Kept] = []
+    var policy = StatePolicy.none
+    var lowBudget = false
+    var lockFails = false
+    /// Sessions may have been opened holding a DEK that is not the file's.
+    var substituted = false
+    /// Something has happened that can wipe a session's keys: time passing,
+    /// a refresh made to fail or hang, a key file changed.
+    var maySuspend = false
+    var hanging = false
+
+    /// The failures a call on `file` may answer with, besides those its
+    /// own arguments explain.
+    func allowedFailures(file: Int) -> Set<Int32> {
+        var allowed: Set<Int32> = []
+        if maySuspend { allowed.insert(SESSION_SUSPENDED) }
+        if policy == .invalid { allowed.insert(POLICY_INVALID) }
+        if policy == .oneSession { allowed.insert(SESSION_LIMIT_REACHED) }
+        if lockFails && policy != .unlockedAllowed { allowed.insert(MEMORY_PROTECTION_FAILED) }
+        if files[file] != .genuine { allowed.insert(files[file].openStatus) }
+        if file == revocableFile {
+            if !kekPresent { allowed.insert(KEK_NOT_FOUND) }
+            // A payload from before the new KEK names the old one.
+            if kekReplaced { allowed.insert(KEK_FINGERPRINT_MISMATCH) }
+        }
+        return allowed
+    }
+}
+
+private func writeStateFile(_ file: Int, _ state: FileState, genuine: [UInt8]) {
+    let path = stateFilePath(file)
+    switch state {
+    case .genuine: writeFile(path, genuine, mode: 0o600)
+    case .tampered:
+        var payload = genuine
+        payload[WRAPPED_LEN - 1] ^= 0x01
+        writeFile(path, payload, mode: 0o600)
+    case .truncated: writeFile(path, Array(genuine.prefix(100)), mode: 0o600)
+    case .plaintextKey: writeFile(path, knownDek, mode: 0o600)
+    case .missing:
+        _ = unlink(path)
+    case .worldWritable: writeFile(path, genuine, mode: 0o666)
+    }
+}
+
+/// What must hold of every open session between calls: a suspended one
+/// holds no key at all, and an active one holds its keys in one region and
+/// nothing in the other (a staged reveal is installed or wiped, never left).
+private func checkSessionMemory() {
+    func isZero(_ session: Session, _ region: Int) -> Bool {
+        UnsafeRawBufferPointer(start: session.slot.region(region), count: SessionSlab.regionSize).allSatisfy { $0 == 0 }
+    }
+    let sessions = sessionCache().openSessions()
+    check(sessions.count <= stateFiles, "\(sessions.count) sessions are open over \(stateFiles) key files")
+    for session in sessions {
+        session.keys.readLock()
+        let status = session.status
+        let active = session.active
+        let zero = (isZero(session, 0), isZero(session, 1))
+        session.keys.unlock()
+        switch status {
+        case .suspended:
+            check(zero.0 && zero.1, "a suspended session still holds key bytes")
+        case .active:
+            check(active == 0 ? !zero.0 && zero.1 : zero.0 && !zero.1, "an active session's regions are not one key and one wiped region")
+        case .ended:
+            check(zero.0 && zero.1, "an ended session still holds key bytes")
+        }
+    }
+}
+
+private func runStateOp(_ op: StateOp, _ model: inout StateModel) {
+    switch op {
+    case .roundTrip(let file, let chacha, let plaintext, let keep):
+        let algorithm = chacha ? ALG_CHACHA : ALG_AES
+        let path = stateFilePath(file)
+        let aad = [UInt8(file)]
+        var allowed = model.allowedFailures(file: file)
+        if model.lowBudget { allowed.insert(ENCRYPTION_LIMIT_REACHED) }
+        let sealed = encrypt(algorithm, aad: aad, plaintext: plaintext, .full, path: path, service: stateService(file))
+        checkAeadContract(sealed, .full, "encrypt")
+        guard sealed.rc == OK else {
+            check(allowed.contains(sealed.rc), "encrypt under key file \(file) (\(model.files[file]), policy \(model.policy)): \(statusName(sealed.rc))")
+            return
+        }
+        // Sealed under a DEK this path has held -- never under another
+        // file's, or one nothing wrapped -- unless the harness itself
+        // substituted one.
+        if !model.substituted {
+            guard let decoded = strictDecode(sealed.written) else { finding("encrypt wrote a value that is not strict base64") }
+            check(model.deks[file].contains { oracleOpen(algorithm, dek: $0, aad: aad, decoded: decoded) == plaintext },
+                  "a value sealed under key file \(file) opens under none of the DEKs the file has held")
+        }
+        // The same session, with nothing in between: it must open.
+        let opened = decrypt(algorithm, aad: aad, value: sealed.written, .full, path: path, service: stateService(file))
+        checkAeadContract(opened, .full, "decrypt")
+        check(opened.rc == OK && opened.written == plaintext, "decrypt straight after encrypt under key file \(file): \(statusName(opened.rc))")
+        if keep && model.kept.count < maxKept {
+            model.kept.append(.init(file: file, algorithm: algorithm, plaintext: plaintext, value: sealed.written))
+        }
+    case .openKept(let index):
+        guard index < model.kept.count else { return }
+        let kept = model.kept[index]
+        let opened = decrypt(kept.algorithm, aad: [UInt8(kept.file)], value: kept.value, .full, path: stateFilePath(kept.file), service: stateService(kept.file))
+        checkAeadContract(opened, .full, "decrypt of a kept value")
+        if opened.rc == OK {
+            check(opened.written == kept.plaintext, "a kept value opened to another plaintext")
+            return
+        }
+        var allowed = model.allowedFailures(file: kept.file)
+        // Only when the path has held more than one DEK, or the harness
+        // swapped one in: otherwise a value this process sealed must open.
+        if model.deks[kept.file].count > 1 || model.substituted { allowed.insert(CIPHERTEXT_AUTH_FAILED) }
+        check(allowed.contains(opened.rc), "decrypt of a kept value under key file \(kept.file) (\(model.files[kept.file]), policy \(model.policy)): \(statusName(opened.rc))")
+    case .tick:
+        sessionRefreshTick()
+        check(SessionTestSeams.settle(), "a refresh attempt never finished")
+    case .advance(let seconds):
+        SessionTestSeams.advance(seconds: UInt64(seconds % 1000))
+        model.maySuspend = true
+    case .replace(let file):
+        let dek = (0..<32).map { _ in UInt8.random(in: .min ... .max) }
+        // With its KEK revoked there is nothing to wrap a new DEK under.
+        guard let payload = wrapForStateFile(file, dek) else { return }
+        let temp = stateFilePath(file) + ".new"
+        writeFile(temp, payload, mode: 0o600)
+        check(rename(temp, stateFilePath(file)) == 0, "harness: rename over a key file")
+        model.files[file] = .genuine
+        model.deks[file].append(dek)
+        model.maySuspend = true
+    case .end(let file):
+        if let session = sessionCache().openSessions().first(where: { $0.path == Array(stateFilePath(file).utf8) }) {
+            sessionCache().end(session)
+        }
+    case .failRefreshes(let choice):
+        SessionTestSeams.failWith = forcedFailures[choice]
+        if choice != 0 { model.maySuspend = true }
+    case .hang(let on):
+        SessionTestSeams.setHang(on)
+        model.hanging = on
+        if on { model.maySuspend = true }
+        check(SessionTestSeams.settle(), "a released refresh attempt never finished")
+    case .policy(let policy):
+        SessionTestSeams.policy = policy.load
+        model.policy = policy
+        // A refresh under an invalid policy fails, and one under a stricter
+        // one suspends sooner.
+        model.maySuspend = true
+    case .lowBudget(let on):
+        // Warn at the second encryption of a key, refuse the fifth.
+        SessionTestSeams.budgetLimits = on ? (warnAt: 2, limit: 4) : nil
+        model.lowBudget = on
+    case .lockFails(let on):
+        SessionTestSeams.lockFails = on
+        model.lockFails = on
+    case .freshSlab:
+        // As a process that has mapped no key memory yet: the next open
+        // maps and locks a new slab. Never with an attempt in flight.
+        guard !model.hanging else { return }
+        sessionCache().resetForTests()
+        sessionCache().dropSlabForTests()
+    case .substituteDek(let on):
+        SessionTestSeams.substituteDek = on
+        if on {
+            model.substituted = true
+            model.maySuspend = true // a refresh then reveals "another" DEK: a failure
+        }
+    case .setFile(let file, let state):
+        writeStateFile(file, state, genuine: model.payloads[file])
+        model.files[file] = state
+        model.maySuspend = true
+    case .revokeKek:
+        FuzzKEKStore.removeAll(except: SERVICE)
+        model.kekPresent = false
+        model.maySuspend = true
+    case .provisionKek:
+        let rc = STATES_SERVICE.withCString { hkdfguard_create_kek(servicePtr: $0) }
+        check(rc == OK, "harness: create_kek: \(statusName(rc))")
+        if !model.kekPresent {
+            model.kekPresent = true
+            model.kekReplaced = true
+        }
+    }
+    if !model.hanging {
+        checkSessionMemory()
+    }
+    // Wherever a reveal put the DEK and K_chacha, it was inside the slab.
+    if let slab = sessionCache().existingSlab {
+        for record in SessionTestSeams.probeRecords where record.kind == .staging {
+            guard let address = UnsafeRawPointer(bitPattern: record.address) else { finding("a reveal into a NULL buffer") }
+            check(slab.contains(address, count: record.count), "a reveal wrote key bytes outside the protected slab")
+        }
+    }
+}
+
+private func resetSessionSeams() {
+    SessionTestSeams.setHang(false)
+    check(SessionTestSeams.settle(), "a refresh attempt never finished")
+    SessionTestSeams.failWith = 0
+    SessionTestSeams.policy = nil
+    SessionTestSeams.budgetLimits = nil
+    SessionTestSeams.lockFails = false
+    SessionTestSeams.substituteDek = false
+}
+
+private func runSessionStates(_ data: [UInt8]) {
+    _ = aeadSetupOnce
+    // The revocable service's KEK, whatever the last run did to it, and a
+    // payload under it.
+    let created = STATES_SERVICE.withCString { hkdfguard_create_kek(servicePtr: $0) }
+    check(created == OK, "harness: create_kek: \(statusName(created))")
+    guard let revocable = wrapForStateFile(revocableFile, knownDek) else { finding("harness: no KEK to wrap under") }
+    var model = StateModel(payloads: (0..<stateFiles).map { $0 == revocableFile ? revocable : genuinePayload })
+    for file in 0..<stateFiles { writeStateFile(file, .genuine, genuine: model.payloads[file]) }
+    var input = FuzzInput(data)
+    let ops = (0..<input.choice(maxStateOps + 1)).map { _ in StateOp.decode(&input) }
+    SessionTestSeams.clock = 1_000_000 * nanosecondsPerSecond
+    for op in ops {
+        // A new slab's reveals are judged against that slab: the records
+        // start again with each operation.
+        SessionTestSeams.setProbe(true)
+        runStateOp(op, &model)
+    }
+    SessionTestSeams.setProbe(false)
+    // A clean cache and a slab mapped with nothing failing, so the next run
+    // doesn't depend on this one.
+    resetSessionSeams()
+    sessionCache().resetForTests()
+    sessionCache().dropSlabForTests()
+    SessionTestSeams.clock = nil
+}
+
+private func sessionStatesSeeds() -> [NamedSeed] {
+    var seeds: [NamedSeed] = []
+    func add(_ name: String, _ ops: [StateOp]) {
+        seeds.append(NamedSeed(name) { seed in
+            seed.choice(ops.count)
+            for op in ops { op.encode(seed) }
+        })
+    }
+    func trip(_ file: Int = 0, chacha: Bool = false, keep: Bool = false) -> StateOp {
+        .roundTrip(file: file, chacha: chacha, plaintext: Array("secret-\(file)".utf8), keep: keep)
+    }
+    /// One refresh interval, and the tick that runs what is due.
+    let round: [StateOp] = [.advance(seconds: 61), .tick]
+
+    add("round-trips", [trip(0), trip(1, chacha: true), trip(2), trip(0, chacha: true)])
+    add("refresh-installs-the-same-keys", [trip(keep: true)] + round + [trip(), .openKept(index: 0)] + round + [.openKept(index: 0)])
+    add("refresh-failures-suspend-then-resume", [trip(keep: true), .failRefreshes(choice: 1)] + round + round + round
+        + [trip(), .openKept(index: 0), .failRefreshes(choice: 0)] + round + [trip(), .openKept(index: 0)])
+    for choice in 1..<forcedFailures.count {
+        add("refresh-fails-with-\(choice)", [trip(), .failRefreshes(choice: choice)] + round + round + [trip()])
+    }
+    add("hard-expiry-then-resume", [trip(keep: true), .advance(seconds: 241), trip(), .tick, trip(), .openKept(index: 0)])
+    add("expiry-exact-boundary", [trip(), .advance(seconds: 240), trip(), .advance(seconds: 1), trip()])
+    add("hung-attempt-times-out", [trip(), .hang(true)] + round + round + round + round + [trip(), .hang(false), trip()] + round + [trip()])
+    add("late-result-is-wiped", [trip(), .hang(true)] + round + [.advance(seconds: 61), .hang(false), trip()])
+    add("hung-attempt-of-an-ended-session", [trip(), .hang(true)] + round + [.end(file: 0), .hang(false), trip()])
+    add("replaced-file-ends-the-session", [trip(keep: true), .replace(file: 0)] + round + [trip(keep: true), .openKept(index: 0), .openKept(index: 1)])
+    add("replaced-twice", [trip(1, keep: true), .replace(file: 1)] + round + [trip(1), .replace(file: 1)] + round + [trip(1), .openKept(index: 0)])
+    add("idle-evicted-by-a-tick", [trip(2), .advance(seconds: 901), .tick, trip(2)])
+    add("idle-evicted-by-a-call", [trip(2, keep: true), .advance(seconds: 901), trip(2), .openKept(index: 0)])
+    add("idle-suspended-session", [trip(), .advance(seconds: 241), trip(), .advance(seconds: 700), .tick, trip()])
+    add("ends", [trip(0), trip(1), .end(file: 0), .end(file: 1), .end(file: 2), trip(0), trip(1)])
+    add("decrypt-opens-the-session", [trip(keep: true), .end(file: 0), .openKept(index: 0), .openKept(index: 0)])
+
+    add("policy-invalid-at-open", [.policy(.invalid), trip(), .policy(.none), trip()])
+    add("policy-invalid-at-refresh", [trip(), .policy(.invalid)] + round + round + round + [trip(), .policy(.none)] + round + [trip()])
+    add("policy-fast-and-strict", [trip(), .policy(.fastAndStrict)] + round + [.failRefreshes(choice: 1), .advance(seconds: 1), .tick, trip(),
+                                   .failRefreshes(choice: 0), .advance(seconds: 1), .tick, trip()])
+    add("policy-fail-open", [.policy(.failOpen), trip(keep: true), .failRefreshes(choice: 2)] + round + round + round + round + round
+        + [trip(), .openKept(index: 0)])
+    add("policy-one-session", [.policy(.oneSession), trip(0), trip(1), trip(0), .advance(seconds: 901), trip(1), trip(0), .end(file: 1), trip(0)])
+    add("policy-one-session-suspended-evicted", [.policy(.oneSession), trip(0), .advance(seconds: 241), trip(0), trip(1)])
+    add("policy-short-idle", [.policy(.shortIdle), trip(), .advance(seconds: 1), trip(), .advance(seconds: 2), .tick, trip()])
+
+    add("budget-warns-then-refuses", [.lowBudget(true), trip(keep: true), trip(), trip(), trip(), trip(), trip(), .openKept(index: 0), .lowBudget(false), trip()])
+    add("budget-is-the-keys-not-the-sessions", [.lowBudget(true), trip(), trip(), .end(file: 0), trip(), trip(), trip(), trip(chacha: true)])
+    add("budget-per-algorithm", [.lowBudget(true), trip(), trip(chacha: true), trip(), trip(chacha: true), trip(), trip(chacha: true), trip(), trip(chacha: true), trip(), trip(chacha: true)])
+
+    add("lock-failure-refused", [.freshSlab, .lockFails(true), trip(), trip(1), .lockFails(false), trip()])
+    add("lock-failure-allowed-by-policy", [.freshSlab, .lockFails(true), .policy(.unlockedAllowed), trip(keep: true), trip(1), .openKept(index: 0),
+                                           .policy(.none), trip(2), .lockFails(false), trip(2)])
+    add("fresh-slab-mid-run", [trip(keep: true), .freshSlab, trip(), .openKept(index: 0), .freshSlab, .freshSlab, trip(1)])
+    add("fresh-slab-while-hung", [trip(), .hang(true)] + round + [.freshSlab, .hang(false), trip()])
+
+    add("substituted-dek-at-refresh", [trip(keep: true), .substituteDek(true)] + round + round + round + [trip(), .substituteDek(false)] + round + [trip(), .openKept(index: 0)])
+    add("substituted-dek-at-open", [.substituteDek(true), trip(keep: true), .end(file: 0), .substituteDek(false), trip(), .openKept(index: 0)])
+
+    for state in FileState.allCases where state != .genuine {
+        add("file-\(state)-at-open", [.setFile(file: 0, state: state), trip(), trip(chacha: true), .setFile(file: 0, state: .genuine), trip()])
+        add("file-\(state)-at-refresh", [trip(keep: true), .setFile(file: 0, state: state)] + round + round + round
+            + [trip(), .openKept(index: 0), .setFile(file: 0, state: .genuine)] + round + [trip(), .openKept(index: 0)])
+    }
+    add("file-missing-then-decrypt", [trip(1, keep: true), .end(file: 1), .setFile(file: 1, state: .missing), .openKept(index: 0)])
+    add("kek-revoked-under-a-session", [trip(revocableFile, keep: true), .revokeKek] + round + round + round
+        + [trip(revocableFile), .openKept(index: 0), .provisionKek] + round + [trip(revocableFile), .openKept(index: 0)])
+    add("kek-revoked-before-opening", [.revokeKek, trip(revocableFile), trip(0), .provisionKek, trip(revocableFile), .replace(file: revocableFile), trip(revocableFile)])
+    add("kek-replaced-then-key-file-rewrapped", [trip(revocableFile, keep: true), .revokeKek, .replace(file: revocableFile), .provisionKek,
+                                                 .replace(file: revocableFile)] + round + [trip(revocableFile), .openKept(index: 0)])
+    add("kek-provisioned-twice", [.provisionKek, trip(revocableFile), .provisionKek, trip(revocableFile)])
+    add("everything-at-once", [trip(0, keep: true), trip(1, keep: true), trip(2, keep: true), .lowBudget(true), .policy(.fastAndStrict), .failRefreshes(choice: 3),
+                               .advance(seconds: 2), .tick, .replace(file: 1), .setFile(file: 2, state: .tampered), .advance(seconds: 2), .tick,
+                               .openKept(index: 0), .openKept(index: 1), .openKept(index: 2), .failRefreshes(choice: 0), .policy(.none)] + round
+        + [trip(0), trip(1), trip(2), .openKept(index: 0), .openKept(index: 1), .openKept(index: 2)])
+    return seeds
+}
+
+let sessionStatesTarget = FuzzTarget(name: "session_states", run: runSessionStates, seeds: sessionStatesSeeds)
+
+// MARK: - aead_format
+
+/// What CryptoKit opens `decoded` to under `key` itself: for ChaCha20 the
+/// key is used as given, as aeadOpen is handed K_chacha.
+private func openWithKey(_ algorithm: AeadAlgorithm, key: [UInt8], aad: [UInt8], decoded: Data) -> [UInt8]? {
+    let symmetric = SymmetricKey(data: key)
+    do {
+        switch algorithm {
+        case .aesGcm256: return Array(try AES.GCM.open(AES.GCM.SealedBox(combined: decoded), using: symmetric, authenticating: Data(aad)))
+        case .chachaPoly: return Array(try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: decoded), using: symmetric, authenticating: Data(aad)))
+        }
+    } catch {
+        return nil
+    }
+}
+
+private func runAeadFormat(_ data: [UInt8]) {
+    var input = FuzzInput(data)
+    let algorithm: AeadAlgorithm = input.bool() ? .chachaPoly : .aesGcm256
+    // Mostly a key of the right size, so the sealing and opening are reached.
+    let keyChoice = input.u8()
+    let key = keyChoice < 200 ? input.fixed(32) : input.blob(max: 64)
+    let aad = input.blob(max: 64)
+    let capacity = Int(input.i16())
+    let outNull = input.u8() == 1
+    let mode = input.choice(3)
+    let rest = input.rest()
+    let canary = 32
+
+    // strictBase64Decode against Foundation: only canonical padded text.
+    let decodedText = rest.withUnsafeBytes { strictBase64Decode($0) }
+    check(decodedText == strictDecode(rest), "strictBase64Decode disagrees with Foundation about \(rest.count) bytes of text")
+
+    if mode == 0 {
+        // Seal `rest`.
+        let needed = valueLength(rest.count)
+        var out = [CChar](repeating: CChar(bitPattern: FILL), count: max(capacity, 0) + canary)
+        let sealed = key.withUnsafeBytes { k in
+            aad.withUnsafeBytes { a in
+                rest.withUnsafeBytes { p in
+                    out.withUnsafeMutableBufferPointer { o in
+                        o.baseAddress.map { aeadSeal(algorithm, key: k, aad: a, plaintext: p, into: $0, capacity: capacity) }
+                    }
+                }
+            }
+        }
+        guard let sealed else { finding("harness: no buffer") }
+        let bytes = out.map { UInt8(bitPattern: $0) }
+        check(bytes[max(capacity, 0)...].allSatisfy { $0 == FILL }, "aeadSeal wrote past the capacity \(capacity)")
+        guard key.count == 32, capacity > needed else {
+            check(sealed.status == .unexpectedOutputLength && sealed.length == 0, "aeadSeal with a \(key.count)-byte key and capacity \(capacity) for \(needed): \(sealed)")
+            check(bytes.allSatisfy { $0 == FILL }, "a refused aeadSeal wrote to the buffer")
+            return
+        }
+        check(sealed.status == .success && sealed.length == needed, "aeadSeal: \(sealed)")
+        check(bytes[needed] == 0, "aeadSeal's value is not NUL-terminated")
+        guard let decoded = strictDecode(Array(bytes[0..<needed])) else { finding("aeadSeal wrote text that is not strict padded base64") }
+        check(openWithKey(algorithm, key: key, aad: aad, decoded: decoded) == rest, "CryptoKit does not open aeadSeal's value to the plaintext")
+        return
+    }
+
+    // Open: a value CryptoKit sealed under this key (with one byte changed,
+    // or not), or the input's own bytes as the decoded value.
+    var decoded: Data
+    if mode == 1, key.count == 32 {
+        let symmetric = SymmetricKey(data: key)
+        let combined = algorithm == .aesGcm256
+            ? try? AES.GCM.seal(Data(rest.dropFirst(2)), using: symmetric, authenticating: Data(aad)).combined
+            : try? ChaChaPoly.seal(Data(rest.dropFirst(2)), using: symmetric, authenticating: Data(aad)).combined
+        guard let combined else { finding("harness: CryptoKit could not seal") }
+        decoded = combined
+        if rest.count >= 2, rest[1] != 0 {
+            decoded[Int(rest[0]) % decoded.count] ^= rest[1]
+        }
+    } else {
+        decoded = Data(rest)
+    }
+    let plaintextLength = decoded.count - OVERHEAD
+    var out = [UInt8](repeating: FILL, count: max(capacity, 0) + canary)
+    let opened = key.withUnsafeBytes { k in
+        aad.withUnsafeBytes { a in
+            out.withUnsafeMutableBufferPointer { o in
+                aeadOpen(algorithm, key: k, aad: a, decoded: decoded, into: outNull ? nil : o.baseAddress, capacity: capacity)
+            }
+        }
+    }
+    check(out[max(capacity, 0)...].allSatisfy { $0 == FILL }, "aeadOpen wrote past the capacity \(capacity)")
+    guard key.count == 32, plaintextLength >= 0, capacity >= plaintextLength else {
+        check(opened.status == .unexpectedOutputLength && opened.length == 0, "aeadOpen with a \(key.count)-byte key, \(decoded.count) bytes and capacity \(capacity): \(opened)")
+        check(out.allSatisfy { $0 == FILL }, "a refused aeadOpen wrote to the buffer")
+        return
+    }
+    guard let expected = openWithKey(algorithm, key: key, aad: aad, decoded: decoded) else {
+        check(opened.status == .ciphertextAuthFailed && opened.length == 0, "aeadOpen of a value CryptoKit refuses: \(opened)")
+        check(out.allSatisfy { $0 == FILL }, "aeadOpen released bytes of a value that did not authenticate")
+        return
+    }
+    if outNull && plaintextLength > 0 {
+        check(opened.status == .unexpectedOutputLength, "aeadOpen with plaintext to return and no buffer: \(opened)")
+        return
+    }
+    check(opened.status == .success && opened.length == plaintextLength, "aeadOpen: \(opened)")
+    check(outNull || Array(out[0..<plaintextLength]) == expected, "aeadOpen's plaintext is not CryptoKit's")
+}
+
+private func aeadFormatSeeds() -> [NamedSeed] {
+    var seeds: [NamedSeed] = []
+    func add(_ name: String, chacha: Bool, key: [UInt8]? = nil, aad: [UInt8] = [], capacity: Int16, outNull: Bool = false, mode: Int, _ rest: [UInt8]) {
+        seeds.append(NamedSeed(name) { seed in
+            seed.bool(chacha)
+            if let key { seed.u8(250).blob(key) } else { seed.u8(0).fixed(knownDek) }
+            seed.blob(aad)
+            seed.i16(capacity).u8(outNull ? 1 : 0).choice(mode).rest(rest)
+        })
+    }
+    let text = Array("the quick brown fox".utf8)
+    for (name, chacha) in [("aes", false), ("chacha", true)] {
+        add("\(name)-seal", chacha: chacha, capacity: 1024, mode: 0, text)
+        add("\(name)-seal-empty", chacha: chacha, capacity: 41, mode: 0, [])
+        add("\(name)-seal-aad", chacha: chacha, aad: Array("orders/v1".utf8), capacity: 1024, mode: 0, text)
+        add("\(name)-seal-exact-capacity", chacha: chacha, capacity: Int16(valueLength(text.count) + 1), mode: 0, text)
+        add("\(name)-seal-no-room-for-the-nul", chacha: chacha, capacity: Int16(valueLength(text.count)), mode: 0, text)
+        add("\(name)-seal-capacity-0", chacha: chacha, capacity: 0, mode: 0, text)
+        add("\(name)-seal-capacity-negative", chacha: chacha, capacity: -1, mode: 0, text)
+        for count in [0, 16, 31, 33, 64] {
+            add("\(name)-seal-key-\(count)", chacha: chacha, key: [UInt8](repeating: 7, count: count), capacity: 1024, mode: 0, text)
+            add("\(name)-open-key-\(count)", chacha: chacha, key: [UInt8](repeating: 7, count: count), capacity: 1024, mode: 2, [UInt8](repeating: 0, count: 40))
+        }
+        add("\(name)-open", chacha: chacha, capacity: 1024, mode: 1, [0, 0] + text)
+        add("\(name)-open-aad", chacha: chacha, aad: Array("orders/v1".utf8), capacity: 1024, mode: 1, [0, 0] + text)
+        add("\(name)-open-empty", chacha: chacha, capacity: 0, mode: 1, [0, 0])
+        add("\(name)-open-empty-no-buffer", chacha: chacha, capacity: 0, outNull: true, mode: 1, [0, 0])
+        add("\(name)-open-no-buffer", chacha: chacha, capacity: 1024, outNull: true, mode: 1, [0, 0] + text)
+        add("\(name)-open-exact-capacity", chacha: chacha, capacity: Int16(text.count), mode: 1, [0, 0] + text)
+        add("\(name)-open-one-short", chacha: chacha, capacity: Int16(text.count - 1), mode: 1, [0, 0] + text)
+        add("\(name)-open-capacity-negative", chacha: chacha, capacity: -1, mode: 1, [0, 0] + text)
+        for (what, index) in [("nonce", 0), ("ciphertext", 13), ("tag", 30)] {
+            add("\(name)-open-flipped-\(what)", chacha: chacha, capacity: 1024, mode: 1, [UInt8(index), 0x01] + text)
+        }
+        for count in [0, 1, 27, 28, 29] {
+            add("\(name)-open-raw-\(count)", chacha: chacha, capacity: 1024, mode: 2, [UInt8](repeating: 0x41, count: count))
+        }
+    }
+    // Text, for the decoder: each also seals as a plaintext.
+    for (name, value) in [("canonical", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), ("one-pad", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                          ("two-pads", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="), ("three-pads", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==="),
+                          ("noncanonical-bits", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=="), ("url-alphabet", "AAAA-_AA"), ("pad-inside", "AA=AAAAA"),
+                          ("space", "AAAA AAA"), ("newline", "AAAA\nAAA"), ("not-a-multiple-of-four", "AAAAA"), ("only-pads", "===="), ("plus-slash", "++//")] {
+        add("text-\(name)", chacha: false, capacity: 1024, mode: 0, Array(value.utf8))
+    }
+    add("text-high-bytes", chacha: false, capacity: 1024, mode: 0, [0xFF, 0x80, 0x41, 0x41])
+    return seeds
+}
+
+let aeadFormatTarget = FuzzTarget(name: "aead_format", run: runAeadFormat, seeds: aeadFormatSeeds)

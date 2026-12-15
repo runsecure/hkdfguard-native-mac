@@ -25,6 +25,8 @@ let fuzzTargets: [FuzzTarget] = [
     decryptTarget,
     encryptRoundTripTarget,
     aeadThreadsTarget,
+    sessionStatesTarget,
+    aeadFormatTarget,
 ]
 
 /// Runs `body` with no production policy in effect, whatever this Mac has
