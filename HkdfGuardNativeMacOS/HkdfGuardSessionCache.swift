@@ -364,6 +364,13 @@ private enum SessionEntry {
 }
 
 /// The result of one open, which every caller waiting for it gets.
+///
+/// `wait` has no time limit, as the spec has it (§5.2, "Concurrent first
+/// use"): if the open blocks -- in legacy keychain mode, on a keychain
+/// prompt nobody has answered -- every thread making the first call for the
+/// same triple blocks with it. Deliberate, and documented (README, "Encrypt
+/// and decrypt"; hkdfguard.h): the opening thread is stuck in that call
+/// whatever the others do, and a waiter that gave up could only fail.
 private final class SessionOpening: @unchecked Sendable {
     // @unchecked: `result` is guarded by `lock`.
     private let lock = PThreadMutex()

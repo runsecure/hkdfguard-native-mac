@@ -740,7 +740,10 @@ int hkdfguard_open_file(
 //     caller's job.
 //
 // Both calls are safe from any thread, concurrently, with the same key file
-// or different ones. In a child created with fork(), the parent's sessions
+// or different ones. Threads making the first call for a pair at once wait
+// for one reveal and all get its result; that wait has no time limit, so a
+// reveal that blocks (legacy mode: an unanswered keychain prompt) holds all
+// of them until it returns. In a child created with fork(), the parent's sessions
 // are never used: the child's first call reveals its own (which needs a KEK
 // the child can reach; the keychain and the Secure Enclave are not usable
 // from a forked child that has not called exec).

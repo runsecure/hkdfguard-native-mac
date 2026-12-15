@@ -656,7 +656,15 @@ Enclave. A session is identified by the caller's identity, the service
 (case-insensitively, as everywhere) and the path's bytes exactly as
 passed, so two spellings of one file are two sessions: use one spelling.
 Threads that make the first call at once wait for one reveal, and a failed
-first call caches nothing.
+first call caches nothing. That wait has no time limit: the waiting threads
+return when the reveal does, with its result. A reveal that blocks -- in
+legacy keychain mode, a keychain prompt nobody has answered yet -- therefore
+holds every thread making the first call for that key file, not only the
+one that reached the keychain, until the prompt is answered or dismissed.
+Threads using other key files, or sessions already open, are not affected.
+A service that must not stall this way runs in data-protection mode, or
+with a KEK its own signature is already allowed to use, where there is no
+prompt (see [Access policy and headless use](#access-policy-and-headless-use)).
 
 **A session belongs to the identity that opened it**
 ([ADR-0001](docs/adr/0001-encrypt-decrypt.md), the Linux ADR-0003's
