@@ -199,6 +199,23 @@ hosted scheme and say so in the PR.
 
 Docs: the README "CLI" section and its usage text.
 
+### 3c. Caller identity and unloading (spec revision of 2026-12-14)
+
+ADR-0003 decisions 9 and 10 were added after the first pass. Both are implemented:
+
+- **Caller identity (spec §5.1, §5.4).** `SessionIdentity` and `SessionCacheKey`
+  (`HkdfGuardSessionCache.swift`) hold `(geteuid(), getegid(), sorted getgroups())`, read
+  on every call. The groups go beyond the spec's macOS row; `docs/adr/0001-encrypt-decrypt.md`
+  says why. A refresh attempt (`HkdfGuardSessionRefresh.swift`) first compares the
+  process's credentials with the session's; a mismatch is a failed attempt
+  (`KEK_ACCESS_DENIED`, `last_result` `IDENTITY_CHANGED`) that reads nothing. Records
+  written for a session carry `session_euid` and `session_egid` (`withAuditSessionIdentity`
+  in `HkdfGuardAudit.swift`). `SessionTestSeams.identity` stands in for the process's
+  credentials in tests, which can't change them.
+- **Unloading (spec §5.10).** No pin: dyld does not unload a Swift image.
+  `scripts/verify-unload.sh` confirms it of a built dylib, and CI runs it.
+- The tests are in spec §11.2 under "Caller identity" and "Unloading".
+
 ### 4. Tests (Swift Testing)
 
 Implement every item of spec §11 that applies to macOS, in a new

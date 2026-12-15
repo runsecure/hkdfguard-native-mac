@@ -36,6 +36,7 @@ enum SessionTestSeams {
     nonisolated(unsafe) private static var probe: [RevealProbeRecord]?
     nonisolated(unsafe) private static var keks: [String: KEK] = [:]
     nonisolated(unsafe) private static var policyValue: PolicyLoad?
+    nonisolated(unsafe) private static var identityValue: SessionIdentity?
 
     // MARK: Clock
 
@@ -61,6 +62,16 @@ enum SessionTestSeams {
     static var policy: PolicyLoad? {
         get { lock.withLock { policyValue } }
         set { lock.withLock { policyValue = newValue } }
+    }
+
+    // MARK: Caller identity
+
+    /// The caller identity every call, and every refresh attempt's check,
+    /// sees in place of the process's (spec §11.2 "Caller identity", for
+    /// tests that can't change credentials); nil: the process's.
+    static var identity: SessionIdentity? {
+        get { lock.withLock { identityValue } }
+        set { lock.withLock { identityValue = newValue } }
     }
 
     // MARK: Budget

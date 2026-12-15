@@ -140,11 +140,28 @@ private enum RefreshOutcome {
     case failed(Int32)
 }
 
-/// One refresh attempt (spec §5.4 step 2), on its own thread.
+/// One refresh attempt (spec §5.4 step 2), on its own thread. Every record
+/// it writes names the session's identity.
 private func refreshAttempt(_ cache: SessionCache, _ session: Session, start: UInt64) {
+    session.auditAsSession { refreshAttemptAsSession(cache, session, start: start) }
+    attemptFinished()
+}
+
+private func refreshAttemptAsSession(_ cache: SessionCache, _ session: Session, start: UInt64) {
     #if DEBUG || HKDFGUARD_FUZZING
     SessionTestSeams.maybeHang()
     #endif
+    // The attempt runs with the process's credentials, so it re-checks the
+    // session only while they are the session's own (spec §5.1, §5.4):
+    // otherwise it fails before reading the file or reaching the KEK, and a
+    // process that changed credentials stops using the sessions it opened
+    // before within R x (F + 1).
+    guard processRunsAs(session.identity) else {
+        refreshLog.error("session refresh for service \"\(session.service, privacy: .public)\" skipped: the process no longer runs as the identity that opened the session (euid \(session.identity.euid, privacy: .public), egid \(session.identity.egid, privacy: .public))")
+        auditOperationFailed(.sessionRefresh, service: session.service, code: HKDFGuardStatus.keychainAccessDenied.rawValue)
+        finishAttempt(cache, session, start: start, settings: nil, outcome: .failed(sessionResultIdentityChanged))
+        return
+    }
     let (settings, outcome) = withPolicySnapshot { () -> (SessionPolicy?, RefreshOutcome) in
         guard let settings = currentSessionPolicy() else {
             refreshLog.error("session refresh for service \"\(session.service, privacy: .public)\" can't use the policy: it is invalid")
@@ -154,7 +171,6 @@ private func refreshAttempt(_ cache: SessionCache, _ session: Session, start: UI
         return (settings, revealAgain(session))
     }
     finishAttempt(cache, session, start: start, settings: settings, outcome: outcome)
-    attemptFinished()
 }
 
 private func revealAgain(_ session: Session) -> RefreshOutcome {

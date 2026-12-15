@@ -383,11 +383,14 @@ occurs only with a production policy.
 
 Encrypt and decrypt use these IDs with `op=hkdfguard_encrypt`,
 `op=hkdfguard_decrypt`, or `op=session_refresh` for the refresher. A
-session's reveal fails with the records an unwrap would write (2003, 2004,
-2005), and its key file's refusals with `hkdfguard_open_file`'s (2006 for a
+session's reveal fails with the records an unwrap would write (2000, 2003,
+2004, 2005), and its key file's refusals with `hkdfguard_open_file`'s (2006 for a
 plaintext key; 2003 for an untrusted or malformed file, as the spec asks,
 where `hkdfguard_open_file` itself records nothing for those). A refresh
-writes them at most once per attempt. Successful refreshes, idle evictions
+writes them at most once per attempt, and every record written for a
+session by the refresher names the session's identity as `session_euid`
+and `session_egid`: the record's own `uid` and `euid` are the process's.
+Successful refreshes, idle evictions
 and session ends are not recorded, and no record ever holds a value,
 plaintext, AAD or key.
 
@@ -649,10 +652,37 @@ would, through the same code: the same suite and policy rules, the same
 KEK lookup and fingerprint check, the same status codes. It then keeps the
 DEK in protected memory; that is the pair's *session*. Later calls reuse
 it, reading no file and reaching neither the keychain nor the Secure
-Enclave. A session is identified by the service (case-insensitively, as
-everywhere) and the path's bytes exactly as passed, so two spellings of
-one file are two sessions: use one spelling. Threads that make the first
-call at once wait for one reveal, and a failed first call caches nothing.
+Enclave. A session is identified by the caller's identity, the service
+(case-insensitively, as everywhere) and the path's bytes exactly as
+passed, so two spellings of one file are two sessions: use one spelling.
+Threads that make the first call at once wait for one reveal, and a failed
+first call caches nothing.
+
+**A session belongs to the identity that opened it**
+([ADR-0001](docs/adr/0001-encrypt-decrypt.md), the Linux ADR-0003's
+decision 9). Whether a key file is trusted, which keychain is searched and
+whether a machine KEK's file can be read at all depend on who is calling,
+so the identity is the effective uid, the effective gid and the
+supplementary groups, read on every call. A call under other credentials
+never uses another identity's session; it opens its own, with every check
+made for it, and it counts against `SessionMaxSessions`. The refresher
+runs with the process's credentials: once they no longer match a session's
+identity, its refreshes fail without reading the key file or reaching the
+KEK (event 2000, `result=KEK_ACCESS_DENIED`, then
+`last_result=IDENTITY_CHANGED` in the 2009 that suspends it). So a daemon
+that drops privileges stops using the sessions it opened before within
+`SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)`. A process that
+switches its effective uid only briefly may see a refresh land in the
+switch and fail; it takes `SessionMaxRefreshFailures` in a row to suspend.
+A per-thread identity (`pthread_setugid_np`) is not supported with encrypt
+and decrypt: such a thread gets a session no refresh can ever re-check.
+
+**The library is never unloaded.** Once a process encrypts or decrypts,
+the library's own threads run its code. `dlclose` (or .NET's
+`NativeLibrary.Free`) leaves `libhkdfguard.dylib` loaded, because dyld
+does not unload an image that holds Swift code; the library therefore
+needs no pin of its own. `scripts/verify-unload.sh` confirms it of a built
+dylib, and CI runs it on every macOS it tests.
 
 The Secure Enclave is therefore asked once per session and once per
 refresh, not once per value. The first call's keychain prompt, locked
@@ -691,7 +721,8 @@ What keeps a cached key honest, all set in the
 - **Idle eviction.** A session unused for `SessionIdleSeconds` (900) is
   wiped; the next call reveals it again.
 - **A limit.** A process holds at most `SessionMaxSessions` (8, at most 64)
-  at once; a first call past it returns `-113`.
+  at once, counted per caller identity; a first call past it returns
+  `-113`.
 
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
@@ -1122,7 +1153,7 @@ other setting: with no policy at all, the defaults apply.
 | `SessionMaxRefreshFailures` | integer | 3 | 0–100 | Consecutive refresh failures before a session's keys are wiped (`-112`). 0 keeps them however many fail, and needs `SessionAllowFailOpen` |
 | `SessionAllowFailOpen` | boolean | false | | Allows `SessionMaxRefreshFailures` 0 (event 1010 for each session opened so) |
 | `SessionIdleSeconds` | integer | 900 | 1–86400 | Seconds unused before a session is wiped |
-| `SessionMaxSessions` | integer | 8 | 1–64 | Most key files with a session in one process (`-113` past it) |
+| `SessionMaxSessions` | integer | 8 | 1–64 | Most key files with a session in one process (`-113` past it), counted per caller identity: a process that changes its credentials holds one session per identity for each key file |
 | `SessionRequireLockedMemory` | boolean | true | | Refuse to open a session whose keys can't be locked into RAM (`-118`). False opens it unlocked, with event 1012 |
 
 ```xml
@@ -2728,3 +2759,10 @@ does:
   child must be able to open and refresh sessions of its own.
 - **The clock** is `mach_continuous_time`, Linux's `CLOCK_BOOTTIME`: both
   count sleep.
+- **The caller identity includes the supplementary groups**, as on Linux,
+  where the spec's macOS row names the effective uid and gid alone. A
+  machine KEK's file is readable by root and its `RunnerGroup`, and an
+  account is usually in that group through a supplementary one.
+- **Nothing pins the library.** Linux links with `-z nodelete`; dyld
+  already refuses to unload an image that holds Swift code, which
+  `scripts/verify-unload.sh` checks.

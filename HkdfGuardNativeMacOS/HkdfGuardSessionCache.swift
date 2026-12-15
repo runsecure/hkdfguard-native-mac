@@ -3,14 +3,16 @@
 //  HkdfGuardNativeMacOS
 //
 //  Implicit sessions (docs/specs/aead-sessions-v1.md §5, §6): one per
-//  (normalized service, key file path), holding that key file's DEK and
-//  K_chacha in a protected slot. The same design as hkdfguard-native-linux's
+//  (caller identity, normalized service, key file path), holding that key
+//  file's DEK and K_chacha in a protected slot. The same design as hkdfguard-native-linux's
 //  src/aead/cache.rs, which is the reference.
 //
-//  - Lookup: the service and the path bytes exactly as passed. A hit reads no
-//    file and reaches no provider (it does build one small key: Swift has no
-//    allocation-free way to hash a C string into a Dictionary lookup).
-//  - Open happens once per pair however many threads ask at once: the first
+//  - Lookup: the caller's identity, read on every call (spec §5.1), the
+//    service, and the path bytes exactly as passed. A hit reads no file and
+//    reaches no provider (it does build one small key: Swift has no
+//    allocation-free way to hash a C string into a Dictionary lookup). A
+//    call never finds a session another identity opened.
+//  - Open happens once per triple however many threads ask at once: the first
 //    inserts an "opening" entry the others wait on, and all get its result.
 //    A failed open caches nothing.
 //  - Use: encrypt and decrypt take the session's key lock for reading, only
@@ -35,23 +37,83 @@ import os
 let sessionResultTimeout = Int32.min
 /// `last_result` for a refresh that revealed another DEK.
 let sessionResultDekMismatch = Int32.min + 1
+/// `last_result` for a refresh attempt whose process credentials are no
+/// longer the session's identity (spec §5.4): failed as KEK_ACCESS_DENIED.
+let sessionResultIdentityChanged = Int32.min + 2
 
 /// A code's name in event 2009's `last_result`.
 func sessionResultName(_ code: Int32) -> String {
     switch code {
     case sessionResultTimeout: return "TIMEOUT"
     case sessionResultDekMismatch: return "DEK_MISMATCH"
+    case sessionResultIdentityChanged: return "IDENTITY_CHANGED"
     default: return HKDFGuardStatus(rawValue: code)?.auditName ?? "UNKNOWN(\(code))"
     }
 }
 
 private let sessionLog = Logger(subsystem: "com.hkdfguard", category: "session")
 
+// MARK: - The caller's identity (spec §5.1, ADR-0003 decision 9)
+
+/// Who a session was opened for. Every check a reveal makes depends on it:
+/// whose key file is trusted (the caller's own, or root's), whose keychain
+/// is searched, and whether a machine KEK file can be read at all (root, or
+/// a member of its runner group). So a session is never used by another
+/// identity. Not secret.
+///
+/// The spec's macOS row names the effective uid and gid. The supplementary
+/// groups are here as well, as on Linux, because runner-group access to a
+/// machine KEK file is usually through one of them: without them, a process
+/// that left the group would keep using the session it opened as a member.
+struct SessionIdentity: Hashable, Sendable {
+    let euid: uid_t
+    let egid: gid_t
+    /// Sorted, without duplicates.
+    let groups: [gid_t]
+
+    init(euid: uid_t, egid: gid_t, groups: [gid_t]) {
+        self.euid = euid
+        self.egid = egid
+        self.groups = Array(Set(groups)).sorted()
+    }
+
+    /// The calling thread's: `geteuid`, `getegid` and `getgroups`. nil when
+    /// the groups can't be read, which fails the call (INTERNAL_ERROR).
+    static func current() -> SessionIdentity? {
+        #if DEBUG || HKDFGUARD_FUZZING
+        if let override = SessionTestSeams.identity {
+            return override
+        }
+        #endif
+        // The groups can change between the size query and the read, so
+        // retry until a read fits.
+        for _ in 0..<8 {
+            let wanted = getgroups(0, nil)
+            guard wanted >= 0 else { return nil }
+            var groups = [gid_t](repeating: 0, count: max(Int(wanted), 1))
+            let count = getgroups(Int32(groups.count), &groups)
+            if count >= 0 {
+                return SessionIdentity(euid: geteuid(), egid: getegid(), groups: Array(groups.prefix(Int(count))))
+            }
+            guard errno == EINVAL else { return nil }
+        }
+        return nil
+    }
+}
+
+/// Whether the process's credentials are still `identity`: a refresh attempt
+/// runs with them, so it may re-check the session only if they are (spec
+/// §5.4). An identity that can't be read is not a match.
+func processRunsAs(_ identity: SessionIdentity) -> Bool {
+    SessionIdentity.current() == identity
+}
+
 // MARK: - Sessions
 
-/// (normalized service, path bytes exactly as passed): neither part holds a
-/// NUL, so the pair is unambiguous.
+/// (caller identity, normalized service, path bytes exactly as passed):
+/// neither string holds a NUL, so the triple is unambiguous.
 struct SessionCacheKey: Hashable, Sendable {
+    let identity: SessionIdentity
     let service: String
     let path: [UInt8]
 }
@@ -67,6 +129,8 @@ final class Session: @unchecked Sendable {
     // its section names, as Linux's RwLock/Mutex fields are.
 
     let key: SessionCacheKey
+    /// Who opened it (spec §5.1): its only user, and whom refreshes check for.
+    var identity: SessionIdentity { key.identity }
     var service: String { key.service }
     var path: [UInt8] { key.path }
     /// The path, NUL-terminated, for each read of the key file.
@@ -226,8 +290,16 @@ final class Session: @unchecked Sendable {
         status = .suspended
         keys.unlock()
         let (count, last) = failureState
-        auditSessionSuspended(op, service: service, keyFile: path, reason: .expired,
-                              failures: count, lastResult: sessionResultName(last))
+        auditAsSession {
+            auditSessionSuspended(op, service: service, keyFile: path, reason: .expired,
+                                  failures: count, lastResult: sessionResultName(last))
+        }
+    }
+
+    /// Runs `body`, whose audit records are written on this session's
+    /// behalf, naming its identity (`session_euid`, `session_egid`; spec §10).
+    func auditAsSession<T>(_ body: () -> T) -> T {
+        withAuditSessionIdentity(euid: identity.euid, egid: identity.egid, body)
     }
 
     /// A refresh failed with `code` (spec §5.4 steps 3-4): counted, and at F
@@ -246,8 +318,10 @@ final class Session: @unchecked Sendable {
         slot.wipe(active)
         status = .suspended
         keys.unlock()
-        auditSessionSuspended(.sessionRefresh, service: service, keyFile: path, reason: .refreshFailures,
-                              failures: count, lastResult: sessionResultName(code))
+        auditAsSession {
+            auditSessionSuspended(.sessionRefresh, service: service, keyFile: path, reason: .refreshFailures,
+                                  failures: count, lastResult: sessionResultName(code))
+        }
     }
 
     /// Ends a session already removed from the cache: waits for calls using
@@ -524,10 +598,12 @@ final class SessionCache: @unchecked Sendable {
         slabLock.withLock { slabValue = nil }
     }
 
-    /// The session for a pair, if open, without touching it.
+    /// The session for a pair, if open, without touching it: the calling
+    /// thread's identity's, as a call would look it up.
     func peekForTests(service: String, path: String) -> Session? {
-        entriesLock.withLock {
-            if case .open(let session) = entries[SessionCacheKey(service: service, path: Array(path.utf8))] {
+        guard let identity = SessionIdentity.current() else { return nil }
+        return entriesLock.withLock {
+            if case .open(let session) = entries[SessionCacheKey(identity: identity, service: service, path: Array(path.utf8))] {
                 return session
             }
             return nil

@@ -27,7 +27,9 @@
 //                      eviction; the session and encryption limits; key
 //                      memory that can't be locked; key files replaced,
 //                      damaged or removed; a KEK revoked or replaced under a
-//                      session. A suspended session holds no key bytes, and
+//                      session; the caller's identity changed, so that each
+//                      identity has its own sessions and a refresh under
+//                      other credentials fails. A suspended session holds no key bytes, and
 //                      every reveal goes into the protected slab.
 //  aead_format         aeadSeal, aeadOpen and strictBase64Decode themselves,
 //                      with keys, buffers and texts of any size.
@@ -640,6 +642,17 @@ private let stateFiles = 3
 private let maxStateOps = 48
 private let maxKept = 8
 
+/// The identities a run can switch between: the process's own, another
+/// user, and the same user in another set of groups.
+private let stateIdentities = 3
+
+private func stateIdentity(_ which: Int) -> SessionIdentity? {
+    guard which != 0 else { return nil }
+    let (euid, egid) = (geteuid(), getegid())
+    return which == 1 ? SessionIdentity(euid: euid &+ 1000, egid: egid, groups: [egid])
+        : SessionIdentity(euid: euid, egid: egid, groups: [egid, egid &+ 1000])
+}
+
 private func stateFilePath(_ file: Int) -> String {
     fuzzDirectory + "/aead-state-\(file).bin"
 }
@@ -735,9 +748,13 @@ private enum StateOp {
     case revokeKek
     /// And a new one provisioned under the same service.
     case provisionKek
+    /// The process runs as another identity from now on (0: its own), as
+    /// after a change of credentials.
+    case identity(Int)
 
     static func decode(_ input: inout FuzzInput) -> StateOp {
-        switch input.choice(22) {
+        switch input.choice(23) {
+        case 22: return .identity(input.choice(stateIdentities))
         case 20: return .revokeKek
         case 21: return .provisionKek
         case 0, 1, 2, 3, 4, 5:
@@ -780,6 +797,7 @@ private enum StateOp {
         case .setFile(let file, let state): seed.choice(19).choice(file).choice(state.rawValue)
         case .revokeKek: seed.choice(20)
         case .provisionKek: seed.choice(21)
+        case .identity(let which): seed.choice(22).choice(which)
         }
     }
 }
@@ -818,6 +836,10 @@ private struct StateModel {
     /// a refresh made to fail or hang, a key file changed.
     var maySuspend = false
     var hanging = false
+    /// Which identity the process runs as (`stateIdentity`), and how many
+    /// it has run as: each holds sessions of its own.
+    var identity = 0
+    var identitiesUsed: Set<Int> = [0]
 
     /// The failures a call on `file` may answer with, besides those its
     /// own arguments explain.
@@ -825,7 +847,8 @@ private struct StateModel {
         var allowed: Set<Int32> = []
         if maySuspend { allowed.insert(SESSION_SUSPENDED) }
         if policy == .invalid { allowed.insert(POLICY_INVALID) }
-        if policy == .oneSession { allowed.insert(SESSION_LIMIT_REACHED) }
+        // The default limit is 8, and every identity's sessions count.
+        if policy == .oneSession || identitiesUsed.count * stateFiles > 8 { allowed.insert(SESSION_LIMIT_REACHED) }
         if lockFails && policy != .unlockedAllowed { allowed.insert(MEMORY_PROTECTION_FAILED) }
         if files[file] != .genuine { allowed.insert(files[file].openStatus) }
         if file == revocableFile {
@@ -861,7 +884,9 @@ private func checkSessionMemory() {
         UnsafeRawBufferPointer(start: session.slot.region(region), count: SessionSlab.regionSize).allSatisfy { $0 == 0 }
     }
     let sessions = sessionCache().openSessions()
-    check(sessions.count <= stateFiles, "\(sessions.count) sessions are open over \(stateFiles) key files")
+    check(sessions.count <= stateFiles * stateIdentities, "\(sessions.count) sessions are open over \(stateFiles) key files and \(stateIdentities) identities")
+    // One session at most for each (identity, service, key file).
+    check(Set(sessions.map(\.key)).count == sessions.count, "two sessions are open for one identity and key file")
     for session in sessions {
         session.keys.readLock()
         let status = session.status
@@ -892,6 +917,11 @@ private func runStateOp(_ op: StateOp, _ model: inout StateModel) {
         guard sealed.rc == OK else {
             check(allowed.contains(sealed.rc), "encrypt under key file \(file) (\(model.files[file]), policy \(model.policy)): \(statusName(sealed.rc))")
             return
+        }
+        // The session that sealed it is this identity's own.
+        if let current = SessionIdentity.current() {
+            let mine = sessionCache().openSessions().filter { $0.path == Array(path.utf8) && $0.identity == current }
+            check(mine.count == 1, "\(mine.count) sessions for the calling identity and key file \(file) after an encrypt that worked")
         }
         // Sealed under a DEK this path has held -- never under another
         // file's, or one nothing wrapped -- unless the harness itself
@@ -979,6 +1009,12 @@ private func runStateOp(_ op: StateOp, _ model: inout StateModel) {
         writeStateFile(file, state, genuine: model.payloads[file])
         model.files[file] = state
         model.maySuspend = true
+    case .identity(let which):
+        SessionTestSeams.identity = stateIdentity(which)
+        model.identity = which
+        model.identitiesUsed.insert(which)
+        // Every other identity's sessions now fail their refreshes.
+        model.maySuspend = true
     case .revokeKek:
         FuzzKEKStore.removeAll(except: SERVICE)
         model.kekPresent = false
@@ -1011,6 +1047,7 @@ private func resetSessionSeams() {
     SessionTestSeams.budgetLimits = nil
     SessionTestSeams.lockFails = false
     SessionTestSeams.substituteDek = false
+    SessionTestSeams.identity = nil
 }
 
 private func runSessionStates(_ data: [UInt8]) {
@@ -1108,6 +1145,19 @@ private func sessionStatesSeeds() -> [NamedSeed] {
     add("kek-revoked-before-opening", [.revokeKek, trip(revocableFile), trip(0), .provisionKek, trip(revocableFile), .replace(file: revocableFile), trip(revocableFile)])
     add("kek-replaced-then-key-file-rewrapped", [trip(revocableFile, keep: true), .revokeKek, .replace(file: revocableFile), .provisionKek,
                                                  .replace(file: revocableFile)] + round + [trip(revocableFile), .openKept(index: 0)])
+    // Identities: each has its own sessions; the ones the process no longer
+    // runs as fail their refreshes and are suspended, then resume.
+    add("identity-each-opens-its-own", [trip(0, keep: true), .identity(1), trip(0), .openKept(index: 0), .identity(2), trip(0), .openKept(index: 0),
+                                        .identity(0), trip(0), .openKept(index: 0)])
+    add("identity-changed-suspends-the-old-session", [trip(1, keep: true), .identity(1)] + round + round + round + round
+        + [trip(1), .identity(0), trip(1), .openKept(index: 0)] + round + [trip(1), .openKept(index: 0)])
+    add("identity-every-file-under-each", [.identity(0), trip(0), trip(1), trip(2), .identity(1), trip(0), trip(1), trip(2),
+                                           .identity(2), trip(0), trip(1), trip(2)] + round + [.identity(0), trip(0), trip(1), trip(2)])
+    add("identity-one-session-limit", [.policy(.oneSession), trip(0), .identity(1), trip(0), .identity(0), trip(0)])
+    add("identity-with-a-replaced-key-file", [trip(0, keep: true), .identity(2), trip(0), .replace(file: 0)] + round + [trip(0), .openKept(index: 0),
+                                                                                                                    .identity(0), trip(0), .openKept(index: 0)])
+    add("identity-with-a-revoked-kek", [.identity(1), trip(revocableFile), .revokeKek, .identity(0), trip(revocableFile)] + round + round
+        + [.identity(1), trip(revocableFile), .provisionKek, trip(revocableFile)])
     add("kek-provisioned-twice", [.provisionKek, trip(revocableFile), .provisionKek, trip(revocableFile)])
     add("everything-at-once", [trip(0, keep: true), trip(1, keep: true), trip(2, keep: true), .lowBudget(true), .policy(.fastAndStrict), .failRefreshes(choice: 3),
                                .advance(seconds: 2), .tick, .replace(file: 1), .setFile(file: 2, state: .tampered), .advance(seconds: 2), .tick,

@@ -85,15 +85,14 @@ func hmacSHA256(key: UnsafeRawBufferPointer, message: UnsafeRawBufferPointer) ->
     Array(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key)))
 }
 
-/// Compares two 32-byte buffers without a branch or early exit on their
-/// contents (spec §7.3).
+/// Compares two 32-byte buffers in constant time (spec §7.3), with the
+/// system's own comparison (`timingsafe_bcmp`) rather than a loop the
+/// optimizer is free to rewrite. Only the final yes/no branches, and that
+/// answer is not secret.
 func constantTimeEqual(_ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer) -> Bool {
     guard a.count == b.count else { return false }
-    var difference: UInt8 = 0
-    for i in 0..<a.count {
-        difference |= a[i] ^ b[i]
-    }
-    return difference == 0
+    guard let first = a.baseAddress, let second = b.baseAddress else { return a.isEmpty }
+    return timingsafe_bcmp(first, second, a.count) == 0
 }
 
 // MARK: - Strict base64 (spec §3.4)

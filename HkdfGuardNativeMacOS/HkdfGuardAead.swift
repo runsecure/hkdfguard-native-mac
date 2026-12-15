@@ -51,8 +51,10 @@ private func zeroCallerBuffer(_ out: UnsafeMutableRawPointer?, _ capacity: Int32
 
 /// Finds or opens the session, then runs `body` with the key `algorithm`
 /// uses, under the session's read lock (spec §4.4 encrypt steps 5-6, decrypt
-/// 6-7). A session that ended (idle, or its file replaced) between the
-/// lookup and the lock is looked up again.
+/// 6-7). `key` names the caller's identity as well as the pair (spec §5.1),
+/// so the session found is never another identity's. A session that ended
+/// (idle, or its file replaced) between the lookup and the lock is looked
+/// up again.
 private func withSessionKey<T>(
     _ op: AuditOp, _ key: SessionCacheKey, _ algorithm: AeadAlgorithm,
     _ body: (Session, UnsafeRawBufferPointer) -> (status: HKDFGuardStatus, value: T)
@@ -144,8 +146,12 @@ public func hkdfguard_encrypt(
         return HKDFGuardStatus.outputBufferTooSmall.rawValue
     }
 
-    // 5-8. Session, suspension and expiry, budget, encryption.
-    let key = SessionCacheKey(service: service, path: path)
+    // 5-8. Session, suspension and expiry, budget, encryption. The session
+    // is the caller identity's own (spec §5.1).
+    guard let identity = SessionIdentity.current() else {
+        return fail(.unexpectedOutputLength)
+    }
+    let key = SessionCacheKey(identity: identity, service: service, path: path)
     let (status, length) = withSessionKey(.encrypt, key, algorithm) { session, k -> (status: HKDFGuardStatus, value: Int) in
         switch session.budget(algorithm).consume() {
         case .ok:
@@ -228,7 +234,10 @@ public func hkdfguard_decrypt(
     }
 
     // 6-8. Session, suspension and expiry, decryption.
-    let key = SessionCacheKey(service: service, path: path)
+    guard let identity = SessionIdentity.current() else {
+        return fail(.unexpectedOutputLength)
+    }
+    let key = SessionCacheKey(identity: identity, service: service, path: path)
     let (status, length) = withSessionKey(.decrypt, key, algorithm) { session, k -> (status: HKDFGuardStatus, value: Int) in
         let opened = aeadOpen(algorithm, key: k, aad: aad, decoded: decoded, into: outPtr, capacity: cap)
         if opened.status == .ciphertextAuthFailed {

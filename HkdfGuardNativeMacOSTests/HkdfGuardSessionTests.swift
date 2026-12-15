@@ -249,6 +249,7 @@ final class HkdfGuardSessionTests {
         SessionTestSeams.substituteDek = false
         SessionTestSeams.lockFails = false
         SessionTestSeams.policy = nil
+        SessionTestSeams.identity = nil
         SessionTestSeams.setProbe(false)
     }
 
@@ -1297,6 +1298,175 @@ final class HkdfGuardSessionTests {
         }
         #expect(status == HKDFGuardStatus.invalidInputLength.rawValue)
         #expect(out.allSatisfy { $0 == 0xA5 }, "with no capacity given, nothing is written")
+    }
+
+    // MARK: Caller identity (spec §5.1, §11.2; ADR-0003 decision 9)
+
+    /// An identity that differs from `identity` in its effective uid only.
+    static func otherUser(_ identity: SessionIdentity) -> SessionIdentity {
+        SessionIdentity(euid: identity.euid &+ 1000, egid: identity.egid, groups: identity.groups)
+    }
+
+    @Test func theCallersIdentityIsItsEffectiveUidGidAndSortedGroups() throws {
+        let own = try #require(SessionIdentity.current())
+        #expect(own.euid == geteuid() && own.egid == getegid())
+        var groups = [gid_t](repeating: 0, count: Int(NGROUPS_MAX))
+        let count = getgroups(Int32(groups.count), &groups)
+        try #require(count >= 0)
+        #expect(own.groups == Array(Set(groups.prefix(Int(count)))).sorted())
+        #expect(processRunsAs(own))
+        // The same groups in any order, listed any number of times, are one identity.
+        #expect(SessionIdentity(euid: 1, egid: 2, groups: [5, 3, 5, 1]).groups == [1, 3, 5])
+        #expect(SessionIdentity(euid: 1, egid: 2, groups: [5, 3, 1]) == SessionIdentity(euid: 1, egid: 2, groups: [1, 5, 3, 3]))
+        #expect(!processRunsAs(Self.otherUser(own)))
+        // The seam stands in for the process's credentials everywhere.
+        SessionTestSeams.identity = Self.otherUser(own)
+        #expect(SessionIdentity.current() == Self.otherUser(own))
+        #expect(!processRunsAs(own))
+    }
+
+    @available(macOS 26.0, *)
+    @Test func aCallUnderAnotherIdentityOpensItsOwnSession() throws {
+        let (service, path, _) = try keyFile("identity")
+        let own = try #require(SessionIdentity.current())
+        let value = Self.encrypt(service, path, Self.aes, [9]).bytes
+        let first = try #require(sessionCache().peekForTests(service: service, path: path))
+        #expect(first.identity == own)
+        var (reads, reveals) = (SessionTestSeams.keyFileReads, SessionTestSeams.reveals)
+
+        // Another effective uid, another effective gid, one group more and
+        // (where there is one) one group fewer: none finds the session, and
+        // each opens its own, with the file read and the KEK reached for it.
+        var others = [
+            Self.otherUser(own),
+            SessionIdentity(euid: own.euid, egid: own.egid &+ 1000, groups: own.groups),
+            SessionIdentity(euid: own.euid, egid: own.egid, groups: own.groups + [(own.groups.max() ?? 0) &+ 1000]),
+        ]
+        if !own.groups.isEmpty {
+            others.append(SessionIdentity(euid: own.euid, egid: own.egid, groups: Array(own.groups.dropLast())))
+        }
+        var sessions = [first]
+        for other in others {
+            SessionTestSeams.identity = other
+            #expect(sessionCache().peekForTests(service: service, path: path) == nil, "\(other) found another identity's session")
+            #expect(Self.decrypt(service, path, Self.aes, value).bytes == [9])
+            reads += 1
+            reveals += 1
+            #expect(SessionTestSeams.keyFileReads == reads, "\(other) did not read the key file for itself")
+            #expect(SessionTestSeams.reveals == reveals, "\(other) did not reach the KEK for itself")
+            let session = try #require(sessionCache().peekForTests(service: service, path: path))
+            #expect(session.identity == other)
+            #expect(!sessions.contains { $0 === session })
+            sessions.append(session)
+        }
+        #expect(sessionCache().countForTests == sessions.count)
+        let opened = Self.events(1008, service)
+        #expect(opened.count == sessions.count, "one 1008 for each identity's session")
+        #expect(!opened.contains { $0.contains("session_euid") }, "a call's own record names its caller as uid and euid")
+
+        // Back under the first identity: its session, with nothing read.
+        SessionTestSeams.identity = nil
+        #expect(sessionCache().peekForTests(service: service, path: path) === first)
+        #expect(Self.decrypt(service, path, Self.aes, value).bytes == [9])
+        #expect(SessionTestSeams.keyFileReads == reads && SessionTestSeams.reveals == reveals)
+    }
+
+    @available(macOS 26.0, *)
+    @Test func everyIdentitysSessionCountsAgainstTheLimit() throws {
+        SessionTestSeams.policy = Self.policy { $0.maxSessions = 1 }
+        let (service, path, _) = try keyFile("identity.limit")
+        let own = try #require(SessionIdentity.current())
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0)
+        SessionTestSeams.identity = Self.otherUser(own)
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == HKDFGuardStatus.sessionLimitReached.rawValue)
+        #expect(sessionCache().countForTests == 1)
+        SessionTestSeams.identity = nil
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0)
+    }
+
+    @available(macOS 26.0, *)
+    @Test func aRefreshUnderOtherCredentialsReadsNothingAndSuspendsTheSession() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let (service, path, _) = try keyFile("identity.refresh")
+        let own = try #require(SessionIdentity.current())
+        let opener = Self.otherUser(own)
+
+        // Opened under one identity; then the process runs as another, as
+        // after a privilege drop.
+        SessionTestSeams.identity = opener
+        let value = Self.encrypt(service, path, Self.aes, [7]).bytes
+        let session = try #require(sessionCache().peekForTests(service: service, path: path))
+        SessionTestSeams.identity = nil
+        let (reads, reveals) = (SessionTestSeams.keyFileReads, SessionTestSeams.reveals)
+        for round in 1...2 {
+            Self.refreshRound(60)
+            #expect(session.status == .active, "round \(round)")
+            #expect(session.failureState.failures == UInt32(round))
+        }
+        Self.refreshRound(60)
+        #expect(session.status == .suspended)
+        #expect(Self.slotIsZero(session, region: 0) && Self.slotIsZero(session, region: 1), "suspension didn't wipe the keys")
+        #expect(SessionTestSeams.keyFileReads == reads, "an attempt under other credentials read the key file")
+        #expect(SessionTestSeams.reveals == reveals, "an attempt under other credentials reached the KEK")
+
+        let named = " session_euid=\(opener.euid) session_egid=\(opener.egid) "
+        let denied = Self.events(2000, service)
+        #expect(denied.count == 3, "one record for each attempt: \(denied)")
+        let code = HKDFGuardStatus.keychainAccessDenied.rawValue
+        for record in denied {
+            #expect(record.hasPrefix("[warning] event=2000 op=session_refresh result=KEK_ACCESS_DENIED(\(code)) service=\"\(service)\" uid=\(getuid()) euid=\(geteuid())\(named)"), "\(record)")
+        }
+        let suspended = try #require(Self.events(2009, service).last)
+        #expect(suspended.contains(" reason=refresh_failures failures=3 last_result=IDENTITY_CHANGED"), "\(suspended)")
+        #expect(suspended.contains(named), "\(suspended)")
+
+        // The process's own identity never had that session: it opens one,
+        // with every check made for it, and that one refreshes.
+        #expect(Self.decrypt(service, path, Self.aes, value).bytes == [7])
+        #expect(SessionTestSeams.keyFileReads == reads + 1 && SessionTestSeams.reveals == reveals + 1)
+        let mine = try #require(sessionCache().peekForTests(service: service, path: path))
+        #expect(mine !== session && mine.identity == own)
+        Self.refreshRound(60)
+        #expect(mine.status == .active && mine.failureState.failures == 0)
+        #expect(session.status == .suspended)
+
+        // Running as the opener again: suspended until a refresh, which now
+        // may check for it, succeeds.
+        SessionTestSeams.identity = opener
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == HKDFGuardStatus.sessionSuspended.rawValue)
+        Self.refreshRound(60)
+        #expect(session.status == .active)
+        #expect(Self.decrypt(service, path, Self.aes, value).bytes == [7])
+        let resumed = try #require(Self.events(1009, service).last)
+        #expect(resumed.contains(named), "\(resumed)")
+    }
+
+    @available(macOS 26.0, *)
+    @Test func aSessionExpiringUnderItsOwnIdentityNamesItToo() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let (service, path, _) = try keyFile("identity.expired")
+        let own = try #require(SessionIdentity.current())
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0)
+        SessionTestSeams.advance(seconds: 60 * 4 + 1) // past R x (F + 1), with no tick
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == HKDFGuardStatus.sessionSuspended.rawValue)
+        let suspended = try #require(Self.events(2009, service).last)
+        #expect(suspended.contains(" reason=expired "), "\(suspended)")
+        #expect(suspended.contains(" session_euid=\(own.euid) session_egid=\(own.egid) "), "\(suspended)")
+    }
+
+    @Test func keysAreComparedWholeWhateverTheirBytes() {
+        func equal(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+            a.withUnsafeBytes { x in b.withUnsafeBytes { y in constantTimeEqual(x, y) } }
+        }
+        let key = (0..<32).map { UInt8($0) }
+        #expect(equal(key, key))
+        for index in [0, 15, 31] {
+            var other = key
+            other[index] ^= 0x80
+            #expect(!equal(key, other), "a difference at byte \(index) was missed")
+        }
+        #expect(!equal(key, Array(key.dropLast())))
+        #expect(equal([], []))
     }
 
     @Test func aLockFailureIsNamedByItsErrno() {

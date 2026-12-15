@@ -137,6 +137,22 @@ private func auditKeychainName(_ mode: KeychainMode) -> String {
     }
 }
 
+/// The identity of the encrypt/decrypt session the current thread is
+/// writing records for, if any: see `withAuditSessionIdentity`. A task
+/// local, which a plain thread (the refresher's) has too.
+private enum AuditSessionContext {
+    @TaskLocal static var identity: (euid: uid_t, egid: gid_t)?
+}
+
+/// Runs `body`, adding `session_euid` and `session_egid` to every record it
+/// writes (docs/specs/aead-sessions-v1.md §10). For records written on a
+/// session's behalf: a refresh runs with the process's credentials, which
+/// `uid` and `euid` show, and those need not be the identity the session
+/// belongs to.
+func withAuditSessionIdentity<T>(euid: uid_t, egid: gid_t, _ body: () -> T) -> T {
+    AuditSessionContext.$identity.withValue((euid, egid)) { body() }
+}
+
 /// One record: the event's own fields, who called, the file it is about
 /// (`labelled`, e.g. `key_file=`), then the sentence. A file comes after
 /// who called, not among the event's own fields, as on Linux: a path can be
@@ -144,7 +160,8 @@ private func auditKeychainName(_ mode: KeychainMode) -> String {
 func auditEmit(_ severity: AuditSeverity, _ event: AuditEvent, fields: String, message: String,
                labelled file: (label: String, path: [UInt8])? = nil) {
     let fileField = file.map { " \($0.label)=\(auditQuote($0.path))" } ?? ""
-    let line = "event=\(event.rawValue) \(fields) uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) exe=\(auditExecutable)\(fileField) msg=\(auditQuote(Array(message.utf8)))"
+    let session = AuditSessionContext.identity.map { " session_euid=\($0.euid) session_egid=\($0.egid)" } ?? ""
+    let line = "event=\(event.rawValue) \(fields) uid=\(getuid()) euid=\(geteuid())\(session) pid=\(getpid()) exe=\(auditExecutable)\(fileField) msg=\(auditQuote(Array(message.utf8)))"
     auditLog.log(level: severity.logType, "\(line, privacy: .public)")
     auditCapture.withLock { $0?.append("[\(severity)] " + line) }
 }
