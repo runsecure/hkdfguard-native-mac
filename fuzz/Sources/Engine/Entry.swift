@@ -27,6 +27,9 @@ let fuzzTargets: [FuzzTarget] = [
     aeadThreadsTarget,
     sessionStatesTarget,
     aeadFormatTarget,
+    envelopeTarget,
+    deliveryKeyFileTarget,
+    deliveryStateFileTarget,
 ]
 
 /// Runs `body` with no production policy in effect, whatever this Mac has

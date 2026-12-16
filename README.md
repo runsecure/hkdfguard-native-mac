@@ -373,6 +373,11 @@ Console.app shows the same records live.
 | 1012 | error | Session memory could not be locked into RAM and `SessionRequireLockedMemory` false allowed it; once per process, `reason` the errno's name. |
 | 2009 | fault | A session was suspended: `reason=refresh_failures` or `expired`, `failures`, `last_result` (a code name, or `TIMEOUT` for an attempt that outlived its deadline). |
 | 2010 | fault | A key reached its encryption limit (2^31); once per key per process. |
+| 1013 | default | A delivery key was created (`delivery-key create`): `delivery_key_id`, `kek_fingerprint`, keychain mode. See [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope). |
+| 1014 | error | A delivery key was rotated or retired: `action`, `delivery_key_id`, and for a rotation `previous`. |
+| 1015 | default | A DEK was wrapped from an envelope (`op=wrap_envelope`, `delivery=envelope`): `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, and 1002's `kek_fingerprint` and `payload_sha256`. Written once the key file is in place. |
+| 2012 | error or fault | An envelope was refused: `reason` is one of the [reason codes](#status-codes) `-128` to `-137`, with the envelope's fields when it parsed. `fault` for an unpinned signer, a signature that does not verify, a replay, or a DEK that fails authentication; `error` for the rest. |
+| 2013 | error | The CLI refused a plaintext DEK for a service the policy's `DeliveryRequireSigned` covers. The DEK was not read. |
 | 2011 | error | `hkdfguard_decrypt` authentication failures: the first in a session, then at most once a minute per session, `failures` counting those since the last record. |
 
 The unified log has no "warning" level, so Linux's info / warning / error
@@ -547,7 +552,10 @@ reach `out` only on success; on any failure the whole declared capacity of
 The numbering is the shared HkdfGuard status table, the same on every
 platform; `hkdfguard.h` defines each as an `HKDFGUARD_*` constant. The source
 of record is `hkdfguard-native-linux/include/hkdfguard.h`. Codes not listed
-here are defined there but never returned on macOS.
+here are defined there but never returned on macOS. `-128` to `-138` are
+not returned by any function of the C ABI: they are the reason codes the
+CLI prints, and the audit trail records, for
+[envelope delivery](#delivering-a-dek-in-an-envelope).
 
 | Value | Constant (`HKDFGUARD_…`) | Swift case | Meaning on macOS |
 |------:|---------|---------|---------|
@@ -587,6 +595,17 @@ here are defined there but never returned on macOS.
 | `-116` | `ERR_CIPHERTEXT_MALFORMED` | `ciphertextMalformed` | the value is not strict, padded, standard base64 of at least 28 bytes; refused before the key file is read |
 | `-117` | `ERR_CIPHERTEXT_AUTH_FAILED` | `ciphertextAuthFailed` | the value's tag did not verify: tampered or truncated, or decrypted under another AAD, algorithm or key file |
 | `-118` | `ERR_MEMORY_PROTECTION_FAILED` | `memoryProtectionFailed` | the session's protected memory couldn't be mapped, or locked into RAM while `SessionRequireLockedMemory` is true |
+| `-128` | `ERR_DELIVERY_UNSUPPORTED` | `deliveryUnsupported` | CLI reason code. This macOS can't open envelopes (before 26), or the service is machine-scoped |
+| `-129` | `ERR_DELIVERY_KEY_NOT_FOUND` | `deliveryKeyNotFound` | CLI reason code. The service has no delivery key (or, for `delivery-key retire`, not that previous key) |
+| `-130` | `ERR_ENVELOPE_MALFORMED` | `envelopeMalformed` | CLI reason code. Not an envelope this version understands |
+| `-131` | `ERR_ENVELOPE_WRONG_SERVICE` | `envelopeWrongService` | CLI reason code. Sealed for another service |
+| `-132` | `ERR_ENVELOPE_WRONG_DELIVERY_KEY` | `envelopeWrongDeliveryKey` | CLI reason code. Sealed to a key that is not this service's current or previous delivery key |
+| `-133` | `ERR_ENVELOPE_SIGNER_UNTRUSTED` | `envelopeSignerUntrusted` | CLI reason code. The signer is not pinned for this service in `DeliveryPinnedSigners` |
+| `-134` | `ERR_ENVELOPE_SIGNATURE_INVALID` | `envelopeSignatureInvalid` | CLI reason code. The ML-DSA-87 signature does not verify |
+| `-135` | `ERR_ENVELOPE_EXPIRED` | `envelopeExpired` | CLI reason code. Expired, dated further ahead than `DeliveryClockSkewSeconds`, or a lifetime longer than `DeliveryMaxEnvelopeLifetimeSeconds` |
+| `-136` | `ERR_ENVELOPE_REPLAYED` | `envelopeReplayed` | CLI reason code. Already delivered, or older than one that was |
+| `-137` | `ERR_ENVELOPE_AUTH_FAILED` | `envelopeAuthFailed` | CLI reason code. The DEK failed AES-GCM authentication after decapsulation |
+| `-138` | `ERR_SIGNED_DELIVERY_REQUIRED` | `signedDeliveryRequired` | CLI reason code. A plaintext DEK was refused by `DeliveryRequireSigned` |
 
 ## Encrypt and decrypt
 
@@ -1188,6 +1207,55 @@ holds only these settings is still a policy: once a root process has read
 it, the Mac is in production mode (see
 [When the policy goes away](#when-the-policy-goes-away)).
 
+### Envelope delivery in the policy
+
+Four settings govern [envelope delivery](#delivering-a-dek-in-an-envelope).
+They are the Linux policy's `[delivery]` table, with the same defaults and
+ranges, and they apply to user-scoped services only.
+
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `DeliveryPinnedSigners` | dictionary: service name → array of 1 to 16 fingerprints (64 hex characters) | none | The ML-DSA-87 keys that may sign envelopes for a service. `hkdfguard delivery-signer fingerprint --service-name` prints the entry. A service with no entry accepts no envelope |
+| `DeliveryRequireSigned` | boolean, or array of service names | `false` | The services for which `hkdfguard wrap` refuses `--dek-stdin` and `--dek-file`. `true` is every service |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | integer, 60 to 86400 | 3600 | The longest `expires_at - created_at` accepted |
+| `DeliveryClockSkewSeconds` | integer, 0 to 3600 | 300 | How far ahead of this Mac's clock an envelope's `created_at` may be |
+
+```xml
+<key>DeliveryPinnedSigners</key>
+<dict>
+    <key>com.example.orders</key>
+    <array><string>9b1f…64 hex characters…c2e0</string></array>
+</dict>
+<key>DeliveryRequireSigned</key>
+<array><string>com.example.orders</string></array>
+```
+
+The policy is invalid, and every call fails closed with `POLICY_INVALID`,
+when a setting has the wrong type or is out of range; when a service name
+is not valid or appears twice; when `DeliveryRequireSigned` names a service
+with no pinned signer, or is `true` with none pinned at all (the service
+could then receive no DEK); when it is set on a Mac before macOS 26, which
+can't open an envelope; and when either setting names a machine-scoped
+service, or `DeliveryRequireSigned` is `true` while `MachineServices` lists
+any (they can't receive envelopes). Pinning signers alone is valid on any
+macOS.
+
+Upgrade the library and CLI to 0.9.4 on every Mac **before** installing a
+profile with these settings: an older library treats them as unknown
+settings, and an unknown setting makes the policy invalid.
+
+What the settings do not do:
+
+- **`DeliveryRequireSigned` binds the CLI, not the C ABI.** A program that
+  already holds a DEK and calls `hkdfguard_wrap_dek` is not refused: the
+  library can't tell how that DEK reached the program. The setting is about
+  how an operator or a pipeline hands a DEK to `hkdfguard wrap`. Record 1002
+  carries `delivery=plaintext` for every such wrap, and 1015 for a wrap from
+  an envelope, so the audit trail shows which happened.
+- **A policy puts the Mac in production mode.** Envelope delivery needs
+  pinned signers, so it needs a policy, with everything
+  [When the policy goes away](#when-the-policy-goes-away) says about one.
+
 ### The service account and its runner group
 
 Run the service's LaunchDaemon as a dedicated account that cannot log in,
@@ -1361,8 +1429,10 @@ sudo bash scripts/verify-machine-scope.sh
 Provisions, wraps, and retires KEKs for pipelines. Provisioning and
 wrapping go through the C ABI above only; `retire` additionally deletes the
 keychain item itself, since the library deliberately exports no delete;
-`decrypt` decrypts one value (see [Decrypting a value](#decrypting-a-value)).
-Five commands:
+`decrypt` decrypts one value (see [Decrypting a value](#decrypting-a-value));
+`delivery-key` and `delivery-signer` are for
+[delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope).
+Seven commands:
 
 ```
 hkdfguard provision --service-name|-sn <name>
@@ -1371,7 +1441,8 @@ hkdfguard status --service-name|-sn <name>
 
 hkdfguard wrap --key-file-path|-kf <path> \
                              --service-name|-sn <name> \
-                             ( --dek-stdin | --dek-file <path> ) \
+                             ( --dek-stdin | --dek-file <path> |
+                               --dek-envelope-stdin | --dek-envelope-file <path> ) \
                              [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
 
 hkdfguard retire --service-name|-sn <name> \
@@ -1608,6 +1679,115 @@ printf '%s' "$DEK_B64" | hkdfguard wrap -kf /etc/example/ingest.key -sn com.exam
 hkdfguard retire -sn com.example.ingest -fp <fingerprint printed by provision>
 ```
 
+### Delivering a DEK in an envelope
+
+`--dek-stdin` and `--dek-file` hand `wrap` the DEK in the clear: whatever
+carried it to this Mac (a CI variable, an SSH session, a file on the way)
+saw it. An **envelope** carries it encrypted to a key only this Mac's Secure
+Enclave holds, signed by a key the policy names, valid for minutes and
+accepted once. The format is the one the Linux and Windows tools use
+(`docs/specs/dek-delivery-v1.md`): ML-KEM-1024, AES-256-GCM, ML-DSA-87.
+
+It is for **user-scoped services on macOS 26 or later**. A Mac opens
+envelopes and does not make them: a pipeline seals and signs with the Linux
+or Windows `hkdfguard`, and `seal-dek`, `signer-key` and `attach-signature`
+are refused here.
+
+```
+hkdfguard delivery-key create --service-name|-sn <name> --public-key-out <path>
+hkdfguard delivery-key rotate --service-name|-sn <name> --public-key-out <path>
+hkdfguard delivery-key retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
+hkdfguard delivery-key show   --service-name|-sn <name> ( --public-key-out <path> | --stdout ) [--previous]
+hkdfguard delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
+```
+
+Once, on the pipeline's side (Linux or Windows), make the signer key and
+keep its private half where only the pipeline can use it:
+
+```sh
+hkdfguard signer-key create --private-key-out signer.key --public-key-out signer.pub
+```
+
+Once, on the Mac, as the user the service runs as:
+
+```sh
+hkdfguard provision -sn com.example.orders                  # the KEK, as before
+hkdfguard delivery-key create -sn com.example.orders --public-key-out orders.ek
+# prints the delivery key's fingerprint -- record it, and give orders.ek to the pipeline
+
+hkdfguard delivery-signer fingerprint --public-key signer.pub -sn com.example.orders
+# prints the <key>/<array> entry for DeliveryPinnedSigners; an administrator
+# puts it in the policy (see "Envelope delivery in the policy")
+```
+
+For each delivery, the pipeline seals to that key and the Mac wraps:
+
+```sh
+# Pipeline (Linux or Windows):
+printf '%s' "$DEK_B64" | hkdfguard seal-dek --service-name com.example.orders \
+    --to orders.ek --to-fingerprint <fingerprint from delivery-key create> \
+    --expires-in 15m --dek-stdin --sign-key signer.key --out dek.envelope
+
+# Mac:
+hkdfguard wrap -kf ~/Library/Orders/orders.key -sn com.example.orders \
+    --dek-envelope-file dek.envelope -fp <KEK fingerprint from provision>
+```
+
+`wrap` checks the envelope in a fixed order and stops at the first failure,
+naming it by reason code (exit 1, nothing written): well-formed; sealed for
+this service; sealed to this service's current or previous delivery key;
+signed by a pinned signer; the signature verifies; within its lifetime; not
+delivered before. Only then is the Secure Enclave asked to open it and the
+DEK wrapped under the KEK. The DEK is decrypted inside the library, into a
+locked page with guard pages either side, and is never in the CLI's own
+memory, on its command line or in a file. `--fingerprint`, `--group` and
+`--force` work as they do for a plaintext DEK. The envelope is recorded as
+delivered once the key file is in place; if writing the key file fails, the
+same envelope can be delivered again.
+
+To change the delivery key, `rotate` makes a new one and keeps the old as
+the *previous* key, so envelopes already sealed to it still open; once the
+pipeline seals to the new key, `retire` removes the previous one by its
+fingerprint. A service has at most two. `show` writes the public half
+again; `hkdfguard retire` of the KEK removes the service's delivery keys
+and replay state with it.
+
+Where things are kept: the delivery key is a Secure Enclave key whose
+handle is a keychain item beside the service's KEK (same service, accounts
+`delivery-key-v1` and `delivery-key-prev-v1`, same keychain mode); the
+replay state and a lock are in `~/Library/Application
+Support/HkdfGuard/delivery/` (mode 0700, files 0600).
+
+What to know before relying on it:
+
+- **Machine-scoped services can't receive envelopes.** Their `wrap` runs
+  through a root LaunchDaemon job, and envelope delivery is built for a
+  service that launches and runs as a logged-in user. They keep
+  `--dek-stdin` and `--dek-file`.
+- **`DeliveryRequireSigned` does not bind programs that call the C ABI**
+  (see [Envelope delivery in the policy](#envelope-delivery-in-the-policy)).
+- **Deliver a service's envelopes in the order they were sealed.** Accepting
+  one refuses every envelope created before it. Two sealed in the same
+  second are both accepted, in either order.
+- **The replay state is the user's own file.** The user the service runs as
+  can delete it, and an envelope that has not expired could then be
+  delivered again -- by that user, to that user's own service, giving the
+  DEK it already had. Lifetimes of minutes bound it; `--expires-in` is the
+  pipeline's to keep short and `DeliveryMaxEnvelopeLifetimeSeconds` the
+  policy's.
+- **A signer key signs envelopes and nothing else.** Give it no other use.
+- **In legacy keychain mode a delivery key can be planted**, as a KEK can
+  ([A KEK item can be planted ahead of time](#a-kek-item-can-be-planted-ahead-of-time)):
+  another process of the same user could create the item first, with a key
+  it also holds. `create` says when it found a key instead of making one;
+  pin the fingerprint it prints in the pipeline (`--to-fingerprint`).
+- **A delivery key does not survive a restore to another Mac**, as a KEK
+  does not: it is bound to this Secure Enclave. Create a new one and pin its
+  fingerprint in the pipeline.
+- **CryptoKit's own copies can't be wiped.** The shared secret, the derived
+  key and the cipher's key schedule live in CryptoKit's memory until it
+  releases them. The DEK's own page is wiped before the call returns.
+
 ### Decrypting a value
 
 `decrypt` decrypts one value, as `hkdfguard_encrypt` or a port writes it,
@@ -1683,6 +1863,10 @@ All library targets build from the same Swift sources in
 | `HkdfGuardHardening.swift` | `hkdfguard_harden_process` |
 | `HkdfGuardKeyFile.swift` | `hkdfguard_open_file` and the file and folder trust checks |
 | `HkdfGuardAead.swift` | `hkdfguard_encrypt` and `hkdfguard_decrypt`, in the spec's order of checks |
+| `HkdfGuardDelivery.swift` | Envelope delivery: delivery keys, the envelope checks in the spec's order, and the Swift-only entry points the CLI calls (not part of the C ABI) |
+| `HkdfGuardDeliveryFormat.swift` | The envelope, stored delivery key and replay state formats |
+| `HkdfGuardDeliveryStore.swift` | Where delivery keys and replay state are kept: the keychain item, the Secure Enclave key, the state folder and its lock, the DEK's page |
+| `HkdfGuardDeliveryTestSeams.swift` | Delivery's test seams; Debug and fuzz builds only |
 | `HkdfGuardAeadFormat.swift` | The value format: seal and open, the ChaCha subkey, strict base64, encryption budgets, the session clock |
 | `HkdfGuardSessionCache.swift` | Sessions: find-or-open, the reveal into a slot, idle eviction, fork |
 | `HkdfGuardSessionRefresh.swift` | The refresher thread and its attempts |
@@ -2015,8 +2199,8 @@ version, run the full suite on real hardware (see
 [Continuous integration](#continuous-integration)), then push a signed tag:
 
 ```sh
-git tag -s v0.9.3 -m v0.9.3   # must equal v<MARKETING_VERSION>
-git push origin v0.9.3
+git tag -s v0.9.4 -m v0.9.4   # must equal v<MARKETING_VERSION>
+git push origin v0.9.4
 ```
 
 The workflow checks that the tag matches `MARKETING_VERSION` and is on
@@ -2027,7 +2211,7 @@ To build and publish one by hand instead (the workflow runs the same
 steps):
 
 ```sh
-VERSION=v0.9.3   # must equal MARKETING_VERSION in the Xcode project
+VERSION=v0.9.4   # must equal MARKETING_VERSION in the Xcode project
 
 HKDFGUARD_RELEASE=1 \
 HKDFGUARD_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
@@ -2137,7 +2321,7 @@ package first, and install only if every check passes:
 
 ```sh
 set -e
-VERSION=v0.9.3
+VERSION=v0.9.4
 TEAM_ID=MFW3T8R8J3                        # the Team that signs this project's releases
 EXPECTED=<the SHA-256 from the release notes>
 PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
@@ -2652,6 +2836,23 @@ Thirteen Swift Testing suites. The four largest:
   and the session policy (`HkdfGuardSessionPolicyTests`). The CLI suite
   runs `decrypt` over the vectors' `cli` section from an argument, stdin
   and a file, and on a pseudo-terminal.
+- **Envelope delivery** (`HkdfGuardDeliveryTests.swift`, spec
+  `docs/specs/dek-delivery-v1.md` §12) runs on macOS 26 with software
+  delivery keys in memory, so the checks need no Secure Enclave: the Linux
+  repository's envelope vectors (every valid one opens to its DEK, every
+  invalid one is refused with its reason), the check order and its audit
+  records, proof by counters that no refusal before the decryption touches
+  the delivery key or the KEK, the three time conditions at their
+  boundaries, the replay state, the stored formats, the policy's settings
+  and invalidating rules, and the DEK's page. `HkdfGuardDeliveryEnclaveTests`
+  adds what needs a real KEK (a full delivery, a delivery key's life, and a
+  delivery key in the Secure Enclave itself), and
+  `HkdfGuardDeliveryAlgorithmTests` runs the operating system's ML-KEM-1024
+  and ML-DSA-87 against the ACVP files in `hkdfguard-native-linux`, when it
+  is checked out beside this repository. A whole delivery through the CLI
+  needs a policy that pins a signer, and the policy is root's: that
+  walk-through is run by hand, as in
+  [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope).
 
 Smaller suites cover the audit records (`HkdfGuardAuditTests`), process
 hardening (`HkdfGuardHardenProcessTests`), the setup gate
@@ -2751,6 +2952,26 @@ ML-KEM-1024 KEK suite with the policy's `KekSuite` and `RequirePostQuantum`
 (the Linux and Windows tools provision only the P-256 construction).
 `decrypt` is shared, with the same flags, AAD rules, output modes, exit
 codes and messages.
+
+Envelope delivery ([Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope))
+reads the same envelopes, with the same checks in the same order, reason
+codes, audit events and policy settings. It differs where macOS does:
+
+- **The delivery key is a Secure Enclave key**, not a seed wrapped under the
+  KEK, so its private half never exists in the process's memory. It is kept
+  as a keychain item beside the KEK, not as a file.
+- **User scope only.** Linux delivers to machine services; here a
+  machine-scoped service named in a delivery setting invalidates the policy.
+- **No sealing commands.** `seal-dek`, `signer-key` and `attach-signature`
+  are Linux's and Windows's; a Mac receives.
+- **Fixed locations, one lock.** The state folder is under the user's
+  Library folder, with one lock per user where Linux has two.
+- **No build feature.** Delivery is always compiled in, and needs macOS 26
+  at run time; before that every delivery command answers
+  `DELIVERY_UNSUPPORTED` and plaintext delivery works as before.
+- **No dedicated stack.** Linux runs the cryptography on a stack it wipes;
+  CryptoKit's own copies of the shared secret and derived key can't be wiped
+  from outside it.
 
 Encrypt and decrypt in the library differ from Linux's only where macOS
 does:

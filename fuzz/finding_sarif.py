@@ -41,6 +41,9 @@ SOURCES = {
     "aead_threads": "Aead",
     "session_states": "Aead",
     "aead_format": "Aead",
+    "envelope": "Delivery",
+    "delivery_key_file": "Delivery",
+    "delivery_state_file": "Delivery",
 }
 # A finding's input is at most libFuzzer's -max_len (campaign.sh: 4096).
 MAX_INPUT_BYTES = 64 * 1024

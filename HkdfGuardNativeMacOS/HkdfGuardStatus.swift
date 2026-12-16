@@ -238,6 +238,44 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
     /// could not be mapped, or locked into RAM while
     /// `SessionRequireLockedMemory` is true (the default).
     case memoryProtectionFailed = -118
+
+    // MARK: Envelope delivery (-128..-143) — common to all platforms. No C
+    // function returns any of these: they are the reason codes of the
+    // command-line tool's `wrap --dek-envelope-*` and `delivery-key`
+    // (docs/specs/dek-delivery-v1.md §10), in its messages and in audit
+    // event 2012.
+
+    /// HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: this macOS has no ML-KEM or
+    /// ML-DSA (before 26), or the service is machine-scoped.
+    case deliveryUnsupported = -128
+    /// HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND: the service has no delivery key.
+    case deliveryKeyNotFound = -129
+    /// HKDFGUARD_ERR_ENVELOPE_MALFORMED: not an envelope this version
+    /// understands.
+    case envelopeMalformed = -130
+    /// HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE: sealed for another service.
+    case envelopeWrongService = -131
+    /// HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY: sealed to a key that is
+    /// not this service's current or previous one.
+    case envelopeWrongDeliveryKey = -132
+    /// HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED: the signer is not pinned for
+    /// this service.
+    case envelopeSignerUntrusted = -133
+    /// HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID: the signature does not
+    /// verify.
+    case envelopeSignatureInvalid = -134
+    /// HKDFGUARD_ERR_ENVELOPE_EXPIRED: expired, not yet valid, or a lifetime
+    /// longer than the policy allows.
+    case envelopeExpired = -135
+    /// HKDFGUARD_ERR_ENVELOPE_REPLAYED: already accepted, or older than one
+    /// already accepted.
+    case envelopeReplayed = -136
+    /// HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: the DEK failed AES-GCM
+    /// authentication after decapsulation.
+    case envelopeAuthFailed = -137
+    /// HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: a plaintext DEK was refused
+    /// by the policy's `DeliveryRequireSigned`.
+    case signedDeliveryRequired = -138
 }
 
 extension HKDFGuardStatus {
@@ -282,6 +320,17 @@ extension HKDFGuardStatus {
         case .ciphertextMalformed: return "ERR_CIPHERTEXT_MALFORMED"
         case .ciphertextAuthFailed: return "ERR_CIPHERTEXT_AUTH_FAILED"
         case .memoryProtectionFailed: return "ERR_MEMORY_PROTECTION_FAILED"
+        case .deliveryUnsupported: return "ERR_DELIVERY_UNSUPPORTED"
+        case .deliveryKeyNotFound: return "ERR_DELIVERY_KEY_NOT_FOUND"
+        case .envelopeMalformed: return "ERR_ENVELOPE_MALFORMED"
+        case .envelopeWrongService: return "ERR_ENVELOPE_WRONG_SERVICE"
+        case .envelopeWrongDeliveryKey: return "ERR_ENVELOPE_WRONG_DELIVERY_KEY"
+        case .envelopeSignerUntrusted: return "ERR_ENVELOPE_SIGNER_UNTRUSTED"
+        case .envelopeSignatureInvalid: return "ERR_ENVELOPE_SIGNATURE_INVALID"
+        case .envelopeExpired: return "ERR_ENVELOPE_EXPIRED"
+        case .envelopeReplayed: return "ERR_ENVELOPE_REPLAYED"
+        case .envelopeAuthFailed: return "ERR_ENVELOPE_AUTH_FAILED"
+        case .signedDeliveryRequired: return "ERR_SIGNED_DELIVERY_REQUIRED"
         }
     }
 

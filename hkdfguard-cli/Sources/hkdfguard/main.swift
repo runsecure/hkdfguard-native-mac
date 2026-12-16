@@ -1,4 +1,5 @@
-// CLI tool with five commands:
+// CLI tool with seven commands (`delivery-key` and `delivery-signer`, and
+// `wrap`'s envelope sources, are in Delivery.swift):
 //
 //   provision  creates the persistent Secure Enclave KEK for a service if it
 //              does not exist yet. The ONLY command that creates keys.
@@ -26,6 +27,9 @@
 //              Go, Java, Node or Python port, with a key file's DEK, through
 //              hkdfguard_decrypt (docs/specs/aead-sessions-v1.md section 15).
 //              It never handles the DEK itself.
+//   delivery-key     creates, rotates, retires and shows the key a pipeline
+//              seals DEK envelopes to (docs/specs/dek-delivery-v1.md).
+//   delivery-signer  prints an envelope signer's fingerprint.
 //
 // Calls into the HkdfGuard library through its stable C ABI (`provision`:
 // `hkdfguard_kek_exists`, then `hkdfguard_create_kek`; `wrap`:
@@ -302,6 +306,17 @@ let statusDescriptions: [Int32: String] = [
     -116: "value is not a valid encrypted value", // ERR_CIPHERTEXT_MALFORMED
     -117: "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value was altered", // ERR_CIPHERTEXT_AUTH_FAILED
     -118: "the session's key memory could not be locked into RAM as the policy requires (see SessionRequireLockedMemory)", // ERR_MEMORY_PROTECTION_FAILED
+    -128: "envelope delivery is not available here: it needs macOS 26 or later and a user-scoped service", // ERR_DELIVERY_UNSUPPORTED
+    -129: "no delivery key exists for this service -- run `\(programName) delivery-key create` first", // ERR_DELIVERY_KEY_NOT_FOUND
+    -130: "the input is not a well-formed DEK envelope", // ERR_ENVELOPE_MALFORMED
+    -131: "the envelope was sealed for a different service", // ERR_ENVELOPE_WRONG_SERVICE
+    -132: "the envelope was sealed to a delivery key that is not this service's current or previous one", // ERR_ENVELOPE_WRONG_DELIVERY_KEY
+    -133: "the envelope's signer is not one the policy pins for this service (DeliveryPinnedSigners)", // ERR_ENVELOPE_SIGNER_UNTRUSTED
+    -134: "the envelope's signature does not verify", // ERR_ENVELOPE_SIGNATURE_INVALID
+    -135: "the envelope has expired, is dated in the future, or allows a longer lifetime than the policy does", // ERR_ENVELOPE_EXPIRED
+    -136: "the envelope has been delivered before, or is older than one already delivered", // ERR_ENVELOPE_REPLAYED
+    -137: "the envelope's contents failed authentication", // ERR_ENVELOPE_AUTH_FAILED
+    -138: "the policy requires this service's DEK to arrive in a signed envelope (DeliveryRequireSigned): use --dek-envelope-stdin or --dek-envelope-file", // ERR_SIGNED_DELIVERY_REQUIRED
 ]
 
 // Each code's HKDFGUARD_ERR_* name without the HKDFGUARD_ prefix, for
@@ -345,6 +360,17 @@ let statusNames: [Int32: String] = [
     -116: "ERR_CIPHERTEXT_MALFORMED",
     -117: "ERR_CIPHERTEXT_AUTH_FAILED",
     -118: "ERR_MEMORY_PROTECTION_FAILED",
+    -128: "ERR_DELIVERY_UNSUPPORTED",
+    -129: "ERR_DELIVERY_KEY_NOT_FOUND",
+    -130: "ERR_ENVELOPE_MALFORMED",
+    -131: "ERR_ENVELOPE_WRONG_SERVICE",
+    -132: "ERR_ENVELOPE_WRONG_DELIVERY_KEY",
+    -133: "ERR_ENVELOPE_SIGNER_UNTRUSTED",
+    -134: "ERR_ENVELOPE_SIGNATURE_INVALID",
+    -135: "ERR_ENVELOPE_EXPIRED",
+    -136: "ERR_ENVELOPE_REPLAYED",
+    -137: "ERR_ENVELOPE_AUTH_FAILED",
+    -138: "ERR_SIGNED_DELIVERY_REQUIRED",
 ]
 
 func describeStatus(_ code: Int32) -> String {
@@ -364,11 +390,23 @@ let initialWrappedCapacity = 512
 enum DekSource {
     case stdin               // --dek-stdin
     case file(String)        // --dek-file <path>
+    case envelopeStdin       // --dek-envelope-stdin (see Delivery.swift)
+    case envelopeFile(String) // --dek-envelope-file <path>
 
     var flag: String {
         switch self {
         case .stdin: return "--dek-stdin"
         case .file: return "--dek-file"
+        case .envelopeStdin: return "--dek-envelope-stdin"
+        case .envelopeFile: return "--dek-envelope-file"
+        }
+    }
+
+    /// A signed, encrypted envelope, not a plaintext DEK.
+    var isEnvelope: Bool {
+        switch self {
+        case .stdin, .file: return false
+        case .envelopeStdin, .envelopeFile: return true
         }
     }
 }
@@ -406,11 +444,14 @@ enum Command {
     case retire(RetireArgs)
     case status(serviceName: String)
     case decrypt(DecryptArgs)
+    case deliveryKey(DeliveryKeyArgs)       // see Delivery.swift
+    case deliverySigner(DeliverySignerArgs) // see Delivery.swift
     case systemJob(folder: String) // internal: see MachineScope.swift
     case help
 }
 
 let dekSourceFlags = "--dek-stdin | --dek-file <path>"
+let envelopeSourceFlags = "--dek-envelope-stdin | --dek-envelope-file <path>"
 
 // Writes `text` to standard error with write(2). FileHandle.standardError
 // raises an Objective-C exception, which Swift can't catch, when descriptor
@@ -433,10 +474,17 @@ func printUsage() {
         Usage:
           \(programName) provision --service-name|-sn <name>
           \(programName) wrap --key-file-path|-kf <path> --service-name|-sn <name> \\
-                                    ( \(dekSourceFlags) ) [--group|-g <name>]
+                                    ( \(dekSourceFlags) |
+                                      \(envelopeSourceFlags) ) [--group|-g <name>]
                                     [--fingerprint|-fp <hex>] [--force|-f]
           \(programName) retire --service-name|-sn <name> ( --fingerprint|-fp <hex> | --corrupt )
           \(programName) status --service-name|-sn <name>
+          \(programName) delivery-key create --service-name|-sn <name> --public-key-out <path>
+          \(programName) delivery-key rotate --service-name|-sn <name> --public-key-out <path>
+          \(programName) delivery-key retire --service-name|-sn <name> --fingerprint|-fp <hex>
+          \(programName) delivery-key show --service-name|-sn <name> \\
+                                    ( --public-key-out <path> | --stdout ) [--previous]
+          \(programName) delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
           \(programName) decrypt --key-file-path|-kf <path> --service-name|-sn <name> \\
                                     --algorithm|-alg <aesgcm256|chachapoly> \\
                                     ( --value|-v <base64> | --value-stdin | --value-file <path> ) \\
@@ -465,6 +513,18 @@ func printUsage() {
                       one the library refuses for its ownership or permissions is not.
           status     report the KEK's scope (and keychain mode), whether it exists,
                       and its fingerprint. Read-only: never creates or deletes anything.
+          delivery-key  manage the key a pipeline seals DEK envelopes to: an ML-KEM-1024
+                      key in the Secure Enclave, for a user-scoped service on macOS 26
+                      or later. create makes it if there is none and writes its public
+                      half (1568 raw bytes) to <path>; rotate makes a new one and keeps
+                      the old as the previous key, still accepted; retire deletes the
+                      previous key, by its fingerprint; show writes the public half
+                      again. Each prints the key's fingerprint -- pin it in the
+                      pipeline. This Mac opens envelopes and does not make them: seal
+                      with the Linux or Windows tool.
+          delivery-signer fingerprint  print the fingerprint of an ML-DSA-87 signer's
+                      public key (2592 raw bytes, or its DER SubjectPublicKeyInfo); with
+                      --service-name, the entry for the policy's DeliveryPinnedSigners.
           decrypt    decrypt one value written by hkdfguard_encrypt or by a .NET, Go, Java,
                       Node or Python port, with the DEK wrapped in <path>, and print the
                       plaintext. Never handles the DEK itself: the library reveals it.
@@ -481,6 +541,12 @@ func printUsage() {
           --dek-stdin         read the base64 DEK from standard input
           --dek-file <path>   read the base64 DEK from a file (a regular file, not a
                       symlink, owned by you or root, no group or other access)
+          --dek-envelope-stdin  read a signed, ML-KEM-encrypted DEK envelope (raw bytes)
+                      from standard input, in place of a plaintext DEK: it must be
+                      sealed to this service's delivery key, signed by a signer the
+                      policy pins, unexpired and not delivered before
+          --dek-envelope-file <path>  the same, from a file (a regular file, not a
+                      symlink; it holds no secret, so its permissions are not checked)
           --group|-g <name>   also let this group read the file (mode 0640): a dedicated
                       group for the service that unwraps it, which you belong to;
                       broad groups (staff, everyone, admin, wheel, ...) are refused
@@ -568,7 +634,7 @@ func setOnce(_ flag: inout Bool, _ name: String) throws {
     flag = true
 }
 
-let subcommandList = "`provision`, `wrap`, `retire`, `status` or `decrypt`"
+let subcommandList = "`provision`, `wrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"
 
 func parseArgs(_ arguments: [String]) throws -> Command {
     var rest = Array(arguments.dropFirst()) // skip argv[0]
@@ -594,6 +660,13 @@ func parseArgs(_ arguments: [String]) throws -> Command {
         return try parseRetire(rest)
     case "status":
         return try parseStatus(rest)
+    case "delivery-key":
+        return try parseDeliveryKey(rest)
+    case "delivery-signer":
+        return try parseDeliverySigner(rest)
+    case "seal-dek", "signer-key", "attach-signature":
+        // The Linux and Windows tools' commands for making an envelope.
+        throw CLIError("`\(command)` is not available on macOS: a Mac opens DEK envelopes and does not make them; seal and sign envelopes with the Linux or Windows hkdfguard tool")
     case "decrypt":
         // argv[0] and the subcommand precede `rest`.
         return try parseDecrypt(rest, rawArgumentOffset: 2)
@@ -721,8 +794,11 @@ func parseWrap(_ arguments: [String]) throws -> Command {
     // the kind of ambiguity that leads to wrapping the wrong key. The Linux
     // tool's message.
     func setSource(_ source: DekSource) throws {
-        guard dekSource == nil else {
-            throw CLIError("give exactly one of --dek-stdin or --dek-file")
+        if let first = dekSource {
+            // Two plaintext sources keep the Linux tool's message.
+            throw CLIError(first.isEnvelope || source.isEnvelope
+                ? "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file"
+                : "give exactly one of --dek-stdin or --dek-file")
         }
         dekSource = source
     }
@@ -750,6 +826,11 @@ func parseWrap(_ arguments: [String]) throws -> Command {
         case "--dek-file":
             let value = try flagValue(arg, "--dek-file", &iterator)
             try setSource(.file(value))
+        case "--dek-envelope-stdin":
+            try setSource(.envelopeStdin)
+        case "--dek-envelope-file":
+            let value = try flagValue(arg, "--dek-envelope-file", &iterator)
+            try setSource(.envelopeFile(value))
         case "--dek", "-d":
             // Rejected explicitly, with the reason, rather than falling
             // through to a generic "unrecognized argument" -- anyone
@@ -770,7 +851,7 @@ func parseWrap(_ arguments: [String]) throws -> Command {
     guard let keyFilePath else { throw CLIError("wrap: missing required --key-file-path|-kf") }
     guard let serviceName else { throw CLIError("wrap: missing required --service-name|-sn") }
     guard let dekSource else {
-        throw CLIError("wrap: missing required --dek-stdin or --dek-file <path>")
+        throw CLIError("wrap: missing required --dek-stdin or --dek-file <path> (or, for a signed envelope, --dek-envelope-stdin or --dek-envelope-file <path>)")
     }
 
     return .wrap(
@@ -1850,6 +1931,9 @@ func withSuppliedDek<T>(_ source: DekSource, _ body: (UnsafeRawBufferPointer) th
     case .file(let path):
         fd = try openDekFile(path)
         what = path
+    case .envelopeStdin, .envelopeFile:
+        // An envelope's DEK is opened inside the library (see Delivery.swift).
+        throw CLIError("internal error: \(flag) is not a plaintext DEK source")
     }
     defer {
         if case .file = source { close(fd) }
@@ -2536,10 +2620,12 @@ func runRetire(_ args: RetireArgs) throws {
         auditKekRetired(service: service, fingerprint: fingerprint, scope: keychainModeName())
         print("retired KEK for service \"\(service)\" (fingerprint \(hexString(fingerprint)), keychain: \(keychainModeName()))")
         print("no payload wrapped under it unwraps now -- unless the keychain is restored from a backup or APFS snapshot taken before this retire")
+        try removeDeliveryKeysAfterRetire(service: service)
     case .corrupt:
         try retireCorruptKEK(service: service)
         auditKekRetired(service: service, fingerprint: [], scope: keychainModeName())
         print("retired corrupt KEK item for service \"\(service)\" (keychain: \(keychainModeName())); service \"\(service)\" can now be provisioned again")
+        try removeDeliveryKeysAfterRetire(service: service)
     }
 }
 
@@ -2689,6 +2775,19 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
     }
 
+    // Envelope delivery (docs/specs/dek-delivery-v1.md). A machine-scoped
+    // service takes a plaintext DEK only. For a user-scoped one, a plaintext
+    // DEK is refused here when the policy's DeliveryRequireSigned covers the
+    // service: before the DEK is read and before the key file's path is
+    // looked at.
+    let envelope = args.dekSource.isEnvelope
+    if machine && envelope {
+        throw CLIError("\(args.dekSource.flag): envelope delivery is for user-scoped services, and the policy lists \"\(args.serviceName.lowercased())\" in MachineServices; a machine-scoped service takes \(dekSourceFlags) (ERR_DELIVERY_UNSUPPORTED, -128)")
+    }
+    if !machine && !envelope {
+        try refusePlaintextIfSignedDeliveryIsRequired(service: args.serviceName.lowercased())
+    }
+
     // The key file's folder must be a real folder with no symbolic link in
     // it (openRealFolder), checked before any Secure Enclave or
     // keychain work. It is held open, and every filesystem call below goes
@@ -2735,10 +2834,28 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     // zeroes every copy it made (raw input, decoded bytes) as soon as wrapDek
     // returns the wrapped form -- before the file write and the --force
     // secure overwrite below.
-    let wrapped = try withSuppliedDek(args.dekSource) { dek in
-        machine
-            ? try wrapDekInSystemContext(service: args.serviceName.lowercased(), dek: dek)
-            : try wrapDek(service: args.serviceName, dek: dek)
+    //
+    // An envelope's DEK is never in this tool's hands at all: the library
+    // checks the envelope, opens it and returns the wrapped form, and holds
+    // the delivery lock under `pending` until the key file is written
+    // (commit: the envelope is recorded as delivered) or is not (abandon:
+    // it can be delivered again).
+    var pending: Int64?
+    defer {
+        if let pending { _ = hkdfguardDeliveryAbandon(pending) }
+    }
+    let wrapped: [UInt8]
+    if envelope {
+        let bytes = try readEnvelope(args.dekSource)
+        let opened = try wrapEnvelope(service: args.serviceName.lowercased(), envelope: bytes)
+        pending = opened.handle
+        wrapped = opened.payload
+    } else {
+        wrapped = try withSuppliedDek(args.dekSource) { dek in
+            machine
+                ? try wrapDekInSystemContext(service: args.serviceName.lowercased(), dek: dek)
+                : try wrapDek(service: args.serviceName, dek: dek)
+        }
     }
 
     // The KEK this payload was actually sealed to, as the library embedded
@@ -2770,6 +2887,16 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     }
 
     try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
+
+    // The key file is in place: record the envelope as delivered, so it is
+    // refused if it arrives again.
+    if let handle = pending {
+        pending = nil
+        let rc = hkdfguardDeliveryCommit(handle)
+        guard rc == HKDFGuardStatus.success.rawValue else {
+            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
+        }
+    }
 
     // The Linux tool's wording for who can read it.
     let access = group.map { "owner read/write + \($0.name) read-only" } ?? "owner read/write"
@@ -3222,6 +3349,10 @@ do {
         runOrExit { try runStatus(serviceName: serviceName) }
     case .decrypt(let args):
         runOrExit { try runDecrypt(args) }
+    case .deliveryKey(let args):
+        runOrExit { try runDeliveryKey(args) }
+    case .deliverySigner(let args):
+        runOrExit { try runDeliverySigner(args) }
     case .systemJob(let folder):
         runOrExit { try runSystemJobSide(folder: folder) }
     }

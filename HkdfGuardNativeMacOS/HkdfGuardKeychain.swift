@@ -58,12 +58,15 @@ private func detectKeychainMode() -> KeychainMode {
 }
 
 /// The attributes every keychain query/add for a service's KEK item shares,
-/// including the ones that select the keychain `mode` puts it in.
-private func keychainItemAttributes(service: String, mode: KeychainMode) -> [String: Any] {
+/// including the ones that select the keychain `mode` puts it in. `account`
+/// is the KEK's, or a delivery key's (HkdfGuardDeliveryStore.swift), which
+/// lives beside it.
+func keychainItemAttributes(service: String, mode: KeychainMode,
+                            account: String = hkdfguardKeychainAccount) -> [String: Any] {
     var attributes: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
-        kSecAttrAccount as String: hkdfguardKeychainAccount,
+        kSecAttrAccount as String: account,
         // Explicit in both modes so a query can never match an iCloud-synced
         // item, and so the intent is visible rather than a default.
         kSecAttrSynchronizable as String: false,
@@ -104,7 +107,7 @@ private func keychainItemAttributes(service: String, mode: KeychainMode) -> [Str
 ///   deliberate: this library serves unattended services. It means the
 ///   protection boundary is "which processes may read the keychain item"
 ///   (the keychain mode's job), not "a human approved this use".
-private func makeAccessControl() -> SecAccessControl? {
+func makeAccessControl() -> SecAccessControl? { // internal: a delivery key is made under it too
     var error: Unmanaged<CFError>?
     return SecAccessControlCreateWithFlags(
         nil,

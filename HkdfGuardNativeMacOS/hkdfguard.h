@@ -94,6 +94,8 @@ extern "C" {
  *    -80 ..  -95   Linux-specific
  *    -96 .. -111   macOS-specific
  *   -112 .. -127   encrypt and decrypt (common to all platforms; -119..-127 reserved)
+ *   -128 .. -143   envelope delivery (the command-line tool's reason codes: no
+ *                  function returns one; -139..-143 reserved)
  *
  * Every code in a platform band refines one common code, named in its
  * comment: a caller that doesn't care about the detail can treat it as that
@@ -165,6 +167,26 @@ extern "C" {
 #define HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED (-117)   /* tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK */
 #define HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED (-118) /* key memory could not be locked, or put in isolated memory (secretmem / VBS enclave), and the policy requires it; on macOS: mlock failed and SessionRequireLockedMemory is true */
 /* -119..-127 reserved. */
+
+/* ---- Envelope delivery (-128..-143), common to all platforms ----
+ * Reason codes of the `hkdfguard` command-line tool's signed, ML-KEM-
+ * encrypted DEK delivery (`wrap --dek-envelope-*`, `delivery-key`;
+ * docs/specs/dek-delivery-v1.md). NO FUNCTION IN THIS HEADER RETURNS ANY OF
+ * THEM: envelope delivery is a feature of the tool, not of the C ABI. They
+ * are defined here so that the tool's messages and the audit records (the
+ * `reason` of event 2012) use one name and one number on every platform. */
+#define HKDFGUARD_ERR_DELIVERY_UNSUPPORTED (-128)        /* CLI reason code: no function returns it. This macOS cannot do envelope delivery (before 26), or the service is machine-scoped */
+#define HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND (-129)      /* CLI reason code: no function returns it. The service has no delivery key */
+#define HKDFGUARD_ERR_ENVELOPE_MALFORMED (-130)          /* CLI reason code: no function returns it. Not an envelope this version understands */
+#define HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE (-131)      /* CLI reason code: no function returns it. Sealed for another service */
+#define HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY (-132) /* CLI reason code: no function returns it. Sealed to a key that is not this service's current or previous one */
+#define HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED (-133)   /* CLI reason code: no function returns it. The signer is not pinned for this service */
+#define HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID (-134)  /* CLI reason code: no function returns it. The signature does not verify */
+#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Expired, not yet valid, or a lifetime longer than the policy allows */
+#define HKDFGUARD_ERR_ENVELOPE_REPLAYED (-136)           /* CLI reason code: no function returns it. Already accepted, or older than one already accepted */
+#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK failed AES-GCM authentication after decapsulation */
+#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK was refused by the policy's DeliveryRequireSigned */
+/* -139..-143 reserved. */
 
 /*
  * How macOS reports the common codes:

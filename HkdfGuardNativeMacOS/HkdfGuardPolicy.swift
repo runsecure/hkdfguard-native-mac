@@ -57,6 +57,73 @@ struct MachinePolicy: Equatable {
     var machineServices: [String: MachineServiceSettings]
     var suites = SuitePolicy()
     var sessions = SessionPolicy()
+    var delivery = DeliveryPolicy()
+}
+
+/// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6): who may sign
+/// a DEK envelope for a service, how old one may be, and for which services
+/// the command-line tool refuses a plaintext DEK. The same settings,
+/// defaults and ranges as Linux's `[delivery]` table. Only user-scoped
+/// services appear here: a machine-scoped one named in either setting makes
+/// the policy invalid.
+struct DeliveryPolicy: Equatable {
+    /// T, `DeliveryMaxEnvelopeLifetimeSeconds`: the longest
+    /// `expires_at - created_at` accepted, 60-86400.
+    var maxEnvelopeLifetimeSeconds: UInt32 = 3_600
+    /// S, `DeliveryClockSkewSeconds`: how far in the future `created_at`
+    /// may be, 0-3600.
+    var clockSkewSeconds: UInt32 = 300
+    /// `DeliveryRequireSigned`.
+    var requireSigned: RequireSigned = .nobody
+    /// `DeliveryPinnedSigners`: normalized service name -> the SHA-256
+    /// fingerprints (32 bytes each) of the ML-DSA-87 keys that may sign its
+    /// envelopes.
+    var pinnedSigners: [String: [Data]] = [:]
+
+    enum RequireSigned: Equatable {
+        case nobody
+        case everyService
+        case services(Set<String>)
+    }
+
+    static let lifetimeRange: ClosedRange<UInt32> = 60...86_400
+    static let skewRange: ClosedRange<UInt32> = 0...3_600
+    static let maxSignersPerService = 16
+
+    /// Whether the command-line tool must refuse a plaintext DEK for
+    /// `service` (normalized).
+    func requiresSigned(_ service: String) -> Bool {
+        switch requireSigned {
+        case .nobody: return false
+        case .everyService: return true
+        case .services(let names): return names.contains(service)
+        }
+    }
+}
+
+/// The delivery policy in effect; nil when the policy is invalid. With no
+/// policy at all nothing is pinned, so plaintext delivery works and every
+/// envelope is refused.
+func currentDeliveryPolicy() -> DeliveryPolicy? {
+    switch currentMachinePolicy() {
+    case .none:
+        return DeliveryPolicy()
+    case .invalid:
+        return nil
+    case .loaded(let policy):
+        return policy.delivery
+    }
+}
+
+/// Whether this Mac can open DEK envelopes: macOS 26 or later, where
+/// CryptoKit has ML-KEM-1024, ML-DSA-87 and Secure Enclave ML-KEM keys.
+/// `MachineScopeTestOverrides.withoutMLKEM` makes a newer Mac answer as an
+/// older one does.
+func deliverySupportedHere() -> Bool {
+    guard !MachineScopeTestOverrides.withoutMLKEM, #available(macOS 26.0, *) else {
+        return false
+    }
+    return true
 }
 
 /// How `hkdfguard_encrypt` and `hkdfguard_decrypt` keep a key file's DEK
@@ -214,6 +281,8 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             "MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum",
             "SessionRefreshSeconds", "SessionMaxRefreshFailures", "SessionAllowFailOpen", "SessionIdleSeconds",
             "SessionMaxSessions", "SessionRequireLockedMemory",
+            "DeliveryMaxEnvelopeLifetimeSeconds", "DeliveryClockSkewSeconds", "DeliveryRequireSigned",
+            "DeliveryPinnedSigners",
         ]
         if let unknown = Set(values.keys).subtracting(known).sorted().first {
             throw PolicyError(reason: "unknown setting \"\(unknown)\"")
@@ -265,7 +334,8 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             deploymentAdminGroup: try group(values["DeploymentAdminGroup"], "DeploymentAdminGroup"),
             machineServices: services,
             suites: suites,
-            sessions: try parseSessionPolicy(values)))
+            sessions: try parseSessionPolicy(values),
+            delivery: try parseDeliveryPolicy(values, machineServices: Set(services.keys))))
     } catch let error as PolicyError {
         return .invalid("\(source): \(error.reason)")
     } catch {
@@ -317,6 +387,145 @@ private func parseSessionPolicy(_ values: [String: Any]) throws -> SessionPolicy
         throw PolicyError(reason: "SessionMaxRefreshFailures 0 (fail-open: keys are kept however many refreshes fail) needs SessionAllowFailOpen true")
     }
     return sessions
+}
+
+/// A plist `<integer>` in `range`, or nil when `key` is absent. A plist
+/// <integer> only: NSNumber would also pass a <real> or a <true/>.
+private func policyInteger(_ values: [String: Any], _ key: String, _ range: ClosedRange<UInt32>) throws -> UInt32? {
+    guard let raw = values[key] else {
+        return nil
+    }
+    let object = raw as CFTypeRef
+    guard CFGetTypeID(object) == CFNumberGetTypeID(), let number = raw as? NSNumber,
+          !CFNumberIsFloatType(number as CFNumber) else {
+        throw PolicyError(reason: "\(key) must be an integer")
+    }
+    let value = number.int64Value
+    guard value >= Int64(range.lowerBound), value <= Int64(range.upperBound) else {
+        throw PolicyError(reason: "\(key) must be between \(range.lowerBound) and \(range.upperBound)")
+    }
+    return UInt32(value)
+}
+
+/// A service name as the policy spells it, normalized as `MachineServices`
+/// names are; nil when it is not a valid service name.
+private func normalizedPolicyService(_ name: String) -> String? {
+    guard validServiceName(service: name) else {
+        return nil
+    }
+    return String(decoding: name.utf8.map { (0x41...0x5A).contains($0) ? $0 + 0x20 : $0 }, as: UTF8.self)
+}
+
+/// 64 hex characters, either case, as 32 bytes; nil for anything else.
+func parseFingerprintHex(_ text: String) -> Data? {
+    let digits = Array(text.utf8)
+    guard digits.count == hkdfguardFingerprintLength * 2 else {
+        return nil
+    }
+    func nibble(_ c: UInt8) -> UInt8? {
+        switch c {
+        case 0x30...0x39: return c - 0x30
+        case 0x41...0x46: return c - 0x41 + 10
+        case 0x61...0x66: return c - 0x61 + 10
+        default: return nil
+        }
+    }
+    var bytes = Data(capacity: hkdfguardFingerprintLength)
+    for index in stride(from: 0, to: digits.count, by: 2) {
+        guard let high = nibble(digits[index]), let low = nibble(digits[index + 1]) else {
+            return nil
+        }
+        bytes.append(high << 4 | low)
+    }
+    return bytes
+}
+
+/// The `Delivery*` settings of a policy, defaulted where absent
+/// (docs/specs/dek-delivery-v1.md §6). Strict, as the rest of the policy is:
+/// each rule broken makes the whole policy invalid, with a reason naming the
+/// setting and the service. `machineServices` are the normalized names of
+/// the policy's machine-scoped services, which can't receive an envelope.
+private func parseDeliveryPolicy(_ values: [String: Any], machineServices: Set<String>) throws -> DeliveryPolicy {
+    var delivery = DeliveryPolicy()
+    if let t = try policyInteger(values, "DeliveryMaxEnvelopeLifetimeSeconds", DeliveryPolicy.lifetimeRange) {
+        delivery.maxEnvelopeLifetimeSeconds = t
+    }
+    if let s = try policyInteger(values, "DeliveryClockSkewSeconds", DeliveryPolicy.skewRange) {
+        delivery.clockSkewSeconds = s
+    }
+
+    if let raw = values["DeliveryPinnedSigners"] {
+        guard let table = raw as? [String: Any] else {
+            throw PolicyError(reason: "DeliveryPinnedSigners must be a dictionary keyed by service name")
+        }
+        for name in table.keys.sorted() {
+            guard let service = normalizedPolicyService(name) else {
+                throw PolicyError(reason: "DeliveryPinnedSigners: \"\(name)\" is not a valid service name")
+            }
+            guard delivery.pinnedSigners[service] == nil else {
+                throw PolicyError(reason: "DeliveryPinnedSigners names \"\(service)\" twice (service names are case-insensitive)")
+            }
+            guard !machineServices.contains(service) else {
+                throw PolicyError(reason: "DeliveryPinnedSigners names \"\(service)\", a machine-scoped service (MachineServices): envelope delivery is for user-scoped services only")
+            }
+            guard let list = table[name] as? [Any], let texts = list as? [String] else {
+                throw PolicyError(reason: "DeliveryPinnedSigners.\(name) must be an array of signer fingerprints")
+            }
+            guard !texts.isEmpty, texts.count <= DeliveryPolicy.maxSignersPerService else {
+                throw PolicyError(reason: "DeliveryPinnedSigners.\(name) must hold 1 to \(DeliveryPolicy.maxSignersPerService) signer fingerprints, not \(texts.count)")
+            }
+            var signers: [Data] = []
+            for text in texts {
+                guard let fingerprint = parseFingerprintHex(text) else {
+                    throw PolicyError(reason: "DeliveryPinnedSigners.\(name): a signer fingerprint must be 64 hex characters")
+                }
+                guard !signers.contains(fingerprint) else {
+                    throw PolicyError(reason: "DeliveryPinnedSigners.\(name) lists the same signer fingerprint twice")
+                }
+                signers.append(fingerprint)
+            }
+            delivery.pinnedSigners[service] = signers
+        }
+    }
+
+    if let raw = values["DeliveryRequireSigned"] {
+        if CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let flag = raw as? Bool {
+            if flag {
+                guard !delivery.pinnedSigners.isEmpty else {
+                    throw PolicyError(reason: "DeliveryRequireSigned true needs DeliveryPinnedSigners: with no signer pinned, no service could receive a DEK at all")
+                }
+                guard machineServices.isEmpty else {
+                    throw PolicyError(reason: "DeliveryRequireSigned true would cover the machine-scoped services (MachineServices), which can't receive an envelope: list the user-scoped services by name instead")
+                }
+                delivery.requireSigned = .everyService
+            }
+        } else if let list = raw as? [Any], let names = list as? [String] {
+            var services = Set<String>()
+            for name in names {
+                guard let service = normalizedPolicyService(name) else {
+                    throw PolicyError(reason: "DeliveryRequireSigned: \"\(name)\" is not a valid service name")
+                }
+                guard services.insert(service).inserted else {
+                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\" twice (service names are case-insensitive)")
+                }
+                guard !machineServices.contains(service) else {
+                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\", a machine-scoped service (MachineServices): envelope delivery is for user-scoped services only")
+                }
+                guard delivery.pinnedSigners[service] != nil else {
+                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\", which has no entry in DeliveryPinnedSigners: it could receive no DEK at all")
+                }
+            }
+            if !services.isEmpty {
+                delivery.requireSigned = .services(services)
+            }
+        } else {
+            throw PolicyError(reason: "DeliveryRequireSigned must be a boolean or an array of service names")
+        }
+    }
+    if delivery.requireSigned != .nobody, !deliverySupportedHere() {
+        throw PolicyError(reason: "DeliveryRequireSigned is set, but this macOS cannot open DEK envelopes: that needs macOS 26 or later")
+    }
+    return delivery
 }
 
 /// Reads all of `fd`, refusing more than `limit` bytes. nil on a read
