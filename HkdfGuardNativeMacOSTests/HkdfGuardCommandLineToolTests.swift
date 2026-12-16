@@ -910,6 +910,14 @@ struct HkdfGuardCommandLineToolTests {
 
     /// Deletes what `delivery-key` stored for `service`, for the reason and
     /// in the way `deleteKEK` does.
+    /// The delivery lock of the user running the tests: the folder exists
+    /// once any delivery command has run (wrap with an envelope, delivery-key).
+    private static func deliveryLockPath() -> String? {
+        guard let home = getpwuid(geteuid())?.pointee.pw_dir else { return nil }
+        let path = String(cString: home) + "/Library/Application Support/HkdfGuard/delivery/.lock"
+        return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
     private static func deleteDeliveryKeys(service: String) {
         for account in ["delivery-key-v1", "delivery-key-prev-v1"] {
             let process = Process()
@@ -1124,6 +1132,74 @@ struct HkdfGuardCommandLineToolTests {
         #expect(show.stdout.isEmpty)
     }
 
+    @Test func cliDeliveryCommandsPrintUsageOnHelpAndRefuseWhatTheyDoNotKnow() throws {
+        for argv in [
+            ["delivery-key", "--help"], ["delivery-key", "create", "-h"],
+            ["delivery-signer", "-h"], ["delivery-signer", "fingerprint", "--help"],
+        ] {
+            let result = try Self.runCLI(argv)
+            #expect(result.exitCode == 0, "\(argv): \(result.stderr)")
+            // Usage goes to stderr, as for every other command.
+            #expect(result.stderr.contains("delivery-key create") && result.stderr.contains("delivery-signer fingerprint"), "\(argv)")
+        }
+        let unknown = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", "k.pub", "--to-fingerprint", "x"])
+        #expect(unknown.exitCode == 2)
+        #expect(unknown.stderr.contains("unrecognized argument for `delivery-signer fingerprint`: --to-fingerprint"), "\(unknown.stderr)")
+    }
+
+    /// Runs the CLI with `stdin` as its standard input.
+    private static func runCLI(_ arguments: [String], stdinHandle: FileHandle) throws -> (exitCode: Int32, stderr: String) {
+        try toolsBuilt.get()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cliExecutablePath)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        process.standardInput = stdinHandle
+        process.standardOutput = FileHandle.nullDevice
+        let stderrPipe = Pipe()
+        process.standardError = stderrPipe
+        try process.run()
+        let stderr = drainInBackground(stderrPipe.fileHandleForReading)
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: stderr(), as: UTF8.self))
+    }
+
+    @Test func cliReadsNoEnvelopeFromATerminalOrFromStandardInputItCannotRead() throws {
+        let service = "com.hkdfguard.tests.cli.delivery.stdin"
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let argv = ["wrap", "-kf", folder + "/wrapped.key", "-sn", service, "--dek-envelope-stdin"]
+
+        // A terminal: an envelope is binary, and is never typed.
+        let primary = posix_openpt(O_RDWR | O_NOCTTY)
+        #expect(primary >= 0)
+        defer { close(primary) }
+        #expect(grantpt(primary) == 0 && unlockpt(primary) == 0)
+        let terminal = open(String(cString: ptsname(primary)), O_RDWR | O_NOCTTY)
+        #expect(terminal >= 0)
+        let typed = try Self.runCLI(argv, stdinHandle: FileHandle(fileDescriptor: terminal, closeOnDealloc: true))
+        #expect(typed.exitCode == 1)
+        #expect(typed.stderr.contains("refusing to read an envelope from an interactive terminal"), "\(typed.stderr)")
+
+        // A folder: opened, but not readable as a stream.
+        let folderFd = open(folder, O_RDONLY | O_CLOEXEC)
+        #expect(folderFd >= 0)
+        let unreadable = try Self.runCLI(argv, stdinHandle: FileHandle(fileDescriptor: folderFd, closeOnDealloc: true))
+        #expect(unreadable.exitCode == 1)
+        #expect(unreadable.stderr.contains("--dek-envelope-stdin: failed to read standard input"), "\(unreadable.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: folder + "/wrapped.key"))
+    }
+
+    @Test func cliDeliveryKeyRefusesAnOutputPathItCannotExamine() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let file = folder + "/file"
+        try Data([1]).write(to: URL(fileURLWithPath: file))
+        let result = try Self.runCLI(["delivery-key", "create", "-sn", "com.hkdfguard.tests.cli.delivery.notdir", "--public-key-out", file + "/key.pub"])
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("--public-key-out: cannot examine \(file)/key.pub: Not a directory"), "\(result.stderr)")
+    }
+
     @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
     func cliDeliveryKeyLifeOnARealKey() throws {
         let service = "com.hkdfguard.tests.cli.delivery.lifecycle"
@@ -1159,6 +1235,24 @@ struct HkdfGuardCommandLineToolTests {
         #expect(again.stdout == firstFingerprint + "\n")
         #expect(again.stderr.contains("already has a delivery key"), "\(again.stderr)")
         #expect(try fingerprint(ofKeyAt: folder + "/again.pub") == firstFingerprint)
+
+        // The key exists, and its public half cannot be written: the answer says how to get it.
+        let readOnly = folder + "/read-only"
+        try FileManager.default.createDirectory(atPath: readOnly, withIntermediateDirectories: false)
+        chmod(readOnly, 0o500)
+        defer { chmod(readOnly, 0o700) }
+        let unwritable = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", readOnly + "/key.pub"])
+        #expect(unwritable.exitCode == 1)
+        #expect(unwritable.stderr.contains("failed to create \(readOnly)/key.pub: Permission denied"), "\(unwritable.stderr)")
+        #expect(unwritable.stderr.contains("the delivery key exists (fingerprint \(firstFingerprint))"), "\(unwritable.stderr)")
+        // A write cut short (RLIMIT_FSIZE) leaves no partial file behind.
+        let cut = folder + "/cut.pub"
+        let limited = try Self.run(
+            URL(fileURLWithPath: "/bin/sh"),
+            ["-c", "ulimit -f 0 && exec \"$0\" delivery-key create -sn \"$1\" --public-key-out \"$2\"", Self.cliExecutablePath, service, cut])
+        #expect(limited.exitCode == 1, "\(limited.stderr)")
+        #expect(limited.stderr.contains("File too large") && limited.stderr.contains("the delivery key exists"), "\(limited.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: cut))
 
         // show: to a file, and as base64 on stdout with the fingerprint on stderr.
         let shown = try Self.runCLI(["delivery-key", "show", "-sn", service, "--public-key-out", folder + "/shown.pub"])
@@ -1208,9 +1302,25 @@ struct HkdfGuardCommandLineToolTests {
         #expect(junk.stderr.contains("(ERR_ENVELOPE_MALFORMED, -130)"), "\(junk.stderr)")
         #expect(!FileManager.default.fileExists(atPath: folder + "/wrapped.key"))
 
-        // Retiring the KEK takes the delivery key with it.
+        // A rotation whose public key cannot be written: the new key is in place, and the answer says so.
+        let rotatedUnwritten = try Self.runCLI(["delivery-key", "rotate", "-sn", service, "--public-key-out", readOnly + "/rotated.pub"])
+        #expect(rotatedUnwritten.exitCode == 1)
+        #expect(rotatedUnwritten.stderr.contains("the new delivery key exists (fingerprint "), "\(rotatedUnwritten.stderr)")
+
+        // Retiring the KEK takes the delivery keys with it. With the delivery
+        // lock held elsewhere for longer than its 30-second wait, the replay
+        // state cannot be removed: the KEK is still retired, and the answer
+        // says what was left.
+        let lockPath = try #require(Self.deliveryLockPath())
+        let lock = open(lockPath, O_RDONLY | O_CLOEXEC)
+        #expect(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0, "the delivery lock could not be taken")
         let retireKek = try Self.runCLI(["retire", "-sn", service, "-fp", kekFingerprint])
-        #expect(retireKek.exitCode == 0, "\(retireKek.stderr)")
+        flock(lock, LOCK_UN)
+        close(lock)
+        #expect(retireKek.exitCode == 1, "\(retireKek.stderr)")
+        #expect(retireKek.stdout.contains("retired KEK for service"), "\(retireKek.stdout)")
+        #expect(retireKek.stderr.contains("the KEK was retired, but the service's delivery keys or replay state could not all be removed"), "\(retireKek.stderr)")
+        #expect(retireKek.stderr.contains("(ERR_FILE_IO,"), "\(retireKek.stderr)")
         let gone = try Self.runCLI(["delivery-key", "show", "-sn", service, "--stdout"])
         #expect(gone.exitCode == 1)
         #expect(gone.stderr.contains("(ERR_DELIVERY_KEY_NOT_FOUND, -129)"), "\(gone.stderr)")

@@ -387,27 +387,40 @@ let dekLen = 32
 let initialWrappedCapacity = 512
 
 // Where the DEK comes from. Exactly one must be given (see parseArgs).
-enum DekSource {
+/// Where `wrap` takes a plaintext DEK from.
+enum PlaintextDekSource {
     case stdin               // --dek-stdin
     case file(String)        // --dek-file <path>
-    case envelopeStdin       // --dek-envelope-stdin (see Delivery.swift)
-    case envelopeFile(String) // --dek-envelope-file <path>
 
     var flag: String {
         switch self {
         case .stdin: return "--dek-stdin"
         case .file: return "--dek-file"
-        case .envelopeStdin: return "--dek-envelope-stdin"
-        case .envelopeFile: return "--dek-envelope-file"
         }
     }
+}
+
+/// Where `wrap` takes a signed, encrypted envelope from (see Delivery.swift).
+enum EnvelopeSource {
+    case stdin               // --dek-envelope-stdin
+    case file(String)        // --dek-envelope-file <path>
+
+    var flag: String {
+        switch self {
+        case .stdin: return "--dek-envelope-stdin"
+        case .file: return "--dek-envelope-file"
+        }
+    }
+}
+
+enum DekSource {
+    case plaintext(PlaintextDekSource)
+    case envelope(EnvelopeSource)
 
     /// A signed, encrypted envelope, not a plaintext DEK.
     var isEnvelope: Bool {
-        switch self {
-        case .stdin, .file: return false
-        case .envelopeStdin, .envelopeFile: return true
-        }
+        if case .envelope = self { return true }
+        return false
     }
 }
 
@@ -822,15 +835,15 @@ func parseWrap(_ arguments: [String]) throws -> Command {
             let value = try flagValue(arg, "--group", &iterator)
             try setOnce(&groupName, "--group", value)
         case "--dek-stdin":
-            try setSource(.stdin)
+            try setSource(.plaintext(.stdin))
         case "--dek-file":
             let value = try flagValue(arg, "--dek-file", &iterator)
-            try setSource(.file(value))
+            try setSource(.plaintext(.file(value)))
         case "--dek-envelope-stdin":
-            try setSource(.envelopeStdin)
+            try setSource(.envelope(.stdin))
         case "--dek-envelope-file":
             let value = try flagValue(arg, "--dek-envelope-file", &iterator)
-            try setSource(.envelopeFile(value))
+            try setSource(.envelope(.file(value)))
         case "--dek", "-d":
             // Rejected explicitly, with the reason, rather than falling
             // through to a generic "unrecognized argument" -- anyone
@@ -1897,7 +1910,7 @@ func decodeBase64ConstantTime(_ text: UnsafeRawBufferPointer, into out: UnsafeMu
 //   index range over the raw bytes, and decoding writes straight into the
 //   locked allocation.
 // - Zeroed (memset_s) on every path before it is unlocked and freed.
-func withSuppliedDek<T>(_ source: DekSource, _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
+func withSuppliedDek<T>(_ source: PlaintextDekSource, _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
     let inputCapacity = maxDekInputLength + 1
     let pageSize = Int(getpagesize())
     let byteCount = (inputCapacity + dekLen + pageSize - 1) / pageSize * pageSize
@@ -1931,9 +1944,6 @@ func withSuppliedDek<T>(_ source: DekSource, _ body: (UnsafeRawBufferPointer) th
     case .file(let path):
         fd = try openDekFile(path)
         what = path
-    case .envelopeStdin, .envelopeFile:
-        // An envelope's DEK is opened inside the library (see Delivery.swift).
-        throw CLIError("internal error: \(flag) is not a plaintext DEK source")
     }
     defer {
         if case .file = source { close(fd) }
@@ -2781,8 +2791,8 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     // service: before the DEK is read and before the key file's path is
     // looked at.
     let envelope = args.dekSource.isEnvelope
-    if machine && envelope {
-        throw CLIError("\(args.dekSource.flag): envelope delivery is for user-scoped services, and the policy lists \"\(args.serviceName.lowercased())\" in MachineServices; a machine-scoped service takes \(dekSourceFlags) (ERR_DELIVERY_UNSUPPORTED, -128)")
+    if machine, case .envelope(let source) = args.dekSource {
+        throw CLIError("\(source.flag): envelope delivery is for user-scoped services, and the policy lists \"\(args.serviceName.lowercased())\" in MachineServices; a machine-scoped service takes \(dekSourceFlags) (ERR_DELIVERY_UNSUPPORTED, -128)")
     }
     if !machine && !envelope {
         try refusePlaintextIfSignedDeliveryIsRequired(service: args.serviceName.lowercased())
@@ -2845,13 +2855,14 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         if let pending { _ = hkdfguardDeliveryAbandon(pending) }
     }
     let wrapped: [UInt8]
-    if envelope {
-        let bytes = try readEnvelope(args.dekSource)
+    switch args.dekSource {
+    case .envelope(let source):
+        let bytes = try readEnvelope(source)
         let opened = try wrapEnvelope(service: args.serviceName.lowercased(), envelope: bytes)
         pending = opened.handle
         wrapped = opened.payload
-    } else {
-        wrapped = try withSuppliedDek(args.dekSource) { dek in
+    case .plaintext(let source):
+        wrapped = try withSuppliedDek(source) { dek in
             machine
                 ? try wrapDekInSystemContext(service: args.serviceName.lowercased(), dek: dek)
                 : try wrapDek(service: args.serviceName, dek: dek)

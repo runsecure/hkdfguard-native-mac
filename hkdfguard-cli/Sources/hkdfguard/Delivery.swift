@@ -115,15 +115,6 @@ enum DeliveryKeyAction {
     case rotate(publicKeyOut: String)
     case retire(fingerprint: [UInt8])
     case show(output: DeliveryKeyOutput, previous: Bool)
-
-    var name: String {
-        switch self {
-        case .create: return "create"
-        case .rotate: return "rotate"
-        case .retire: return "retire"
-        case .show: return "show"
-        }
-    }
 }
 
 struct DeliveryKeyArgs {
@@ -253,8 +244,8 @@ func readBounded(fd: Int32, limit: Int, flag: String, what: String) throws -> [U
     var total = 0
     while total < limit {
         let n = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress! + total, limit - total) }
-        if n < 0 {
-            if errno == EINTR { continue }
+        if n < 0 && errno == EINTR { continue }
+        guard n >= 0 else {
             throw CLIError("\(flag): failed to read \(what): \(String(cString: strerror(errno)))")
         }
         if n == 0 { break }
@@ -286,19 +277,17 @@ func openPublicInputFile(_ path: String, flag: String) throws -> Int32 {
 
 // The envelope, as raw bytes: not base64, and no trailing newline stripped.
 // The library decides whether it is one.
-func readEnvelope(_ source: DekSource) throws -> [UInt8] {
+func readEnvelope(_ source: EnvelopeSource) throws -> [UInt8] {
     switch source {
-    case .envelopeStdin:
+    case .stdin:
         guard isatty(STDIN_FILENO) != 1 else {
             throw CLIError("\(source.flag): refusing to read an envelope from an interactive terminal: it is binary; pipe it in, or use --dek-envelope-file <path>")
         }
         return try readBounded(fd: STDIN_FILENO, limit: maxEnvelopeReadLength, flag: source.flag, what: "standard input")
-    case .envelopeFile(let path):
+    case .file(let path):
         let fd = try openPublicInputFile(path, flag: source.flag)
         defer { close(fd) }
         return try readBounded(fd: fd, limit: maxEnvelopeReadLength, flag: source.flag, what: path)
-    case .stdin, .file:
-        throw CLIError("internal error: \(source.flag) is not an envelope")
     }
 }
 
@@ -371,23 +360,24 @@ func requireFreeOutputPath(_ path: String, flag: String) throws {
 
 // Writes a public key file: mode 0644, never replacing a file.
 func writePublicKeyFile(_ path: String, bytes: [UInt8], flag: String) throws {
+    // O_EXCL: a file that appeared since requireFreeOutputPath looked is
+    // never replaced ("File exists").
     let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
     guard fd >= 0 else {
-        let code = errno
-        throw CLIError(code == EEXIST
-            ? "\(flag): \(path) already exists; a public key file is never replaced"
-            : "\(flag): failed to create \(path): \(String(cString: strerror(code)))")
+        throw CLIError("\(flag): failed to create \(path): \(String(cString: strerror(errno)))")
     }
-    defer { close(fd) }
-    do {
-        guard fchmod(fd, 0o644) == 0 else {
-            throw CLIError("\(flag): failed to set the mode of \(path): \(String(cString: strerror(errno)))")
-        }
-        try bytes.withUnsafeBufferPointer { try writeAll(fd: fd, bytes: $0, context: path) }
-    } catch {
-        unlink(path)
-        throw error
+    // A file that was not written in full is removed: no partial key is left.
+    var written = false
+    defer {
+        close(fd)
+        if !written { unlink(path) }
     }
+    // 0644 whatever the umask. On a file this process has just created this
+    // does not fail; were it to, the file would keep the stricter mode the
+    // umask gave it, which is no less safe for a public key.
+    _ = fchmod(fd, 0o644)
+    try bytes.withUnsafeBufferPointer { try writeAll(fd: fd, bytes: $0, context: path) }
+    written = true
 }
 
 func deliveryKeyFingerprint(_ encapsulationKey: [UInt8]) -> String {

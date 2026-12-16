@@ -42,11 +42,9 @@ func deliveryNow() -> UInt64 {
         return forced
     }
     #endif
-    var now = timespec()
-    guard clock_gettime(CLOCK_REALTIME, &now) == 0, now.tv_sec > 0 else {
-        return 0 // no usable clock: every envelope then reads as not yet valid
-    }
-    return UInt64(now.tv_sec)
+    // With no usable clock (-1) this is 0, and every envelope reads as not
+    // yet valid.
+    return UInt64(max(0, time(nil)))
 }
 
 private func hexText<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Element == UInt8 {
@@ -56,26 +54,23 @@ private func hexText<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Elem
 /// Step 0 for every delivery operation: the policy is valid, the service is
 /// user-scoped, and this Mac can open envelopes. The caller holds a policy
 /// snapshot.
-private func deliveryPreflight(service: String) -> Result<DeliveryPolicy, DeliveryFailure> {
-    switch kekScope(service: service) {
-    case .policyInvalid:
-        return .failure(DeliveryFailure(.policyInvalid, "the hkdfguard policy can't be used"))
-    case .machine:
+private func deliveryPreflight(service: String) -> Result<(policy: DeliveryPolicy, algorithms: DeliveryAlgorithms), DeliveryFailure> {
+    // `kekScope` logs why an invalid policy is invalid; the policy read just
+    // after it is the same snapshot, and is nil for exactly that policy.
+    if case .machine = kekScope(service: service) {
         return .failure(DeliveryFailure(
             .deliveryUnsupported,
             "service \"\(service)\" is machine-scoped (the policy's MachineServices lists it), and envelope delivery is for user-scoped services only; deliver its DEK with --dek-stdin or --dek-file"))
-    case .user:
-        break
     }
     guard let policy = currentDeliveryPolicy() else {
         return .failure(DeliveryFailure(.policyInvalid, "the hkdfguard policy can't be used"))
     }
-    guard deliverySupportedHere() else {
+    guard let algorithms = deliveryAlgorithms() else {
         return .failure(DeliveryFailure(
             .deliveryUnsupported,
             "this macOS cannot open DEK envelopes: ML-KEM and ML-DSA need macOS 26 or later"))
     }
-    return .success(policy)
+    return .success((policy, algorithms))
 }
 
 /// A slot's stored delivery key; nil when the slot is empty.
@@ -115,9 +110,10 @@ struct DeliveryKeyResult: Equatable {
 }
 
 /// Generates a delivery key and encodes it for storage.
-@available(macOS 26.0, *)
-private func generateStoredDeliveryKey() -> Result<(key: StoredDeliveryKey, bytes: [UInt8]), DeliveryFailure> {
-    guard let generated = currentDeliveryKeyProvider().generate() else {
+private func generateStoredDeliveryKey(
+    _ keys: any DeliveryKeyProvider
+) -> Result<(key: StoredDeliveryKey, bytes: [UInt8]), DeliveryFailure> {
+    guard let generated = keys.generate() else {
         return .failure(DeliveryFailure(
             .keyGenerationFailed,
             "the Secure Enclave could not make an ML-KEM-1024 delivery key, or the key it made did not decapsulate its own ciphertext"))
@@ -165,11 +161,10 @@ private func requireKEK(service: String) -> Result<KEK, DeliveryFailure> {
 /// Creates the service's delivery key, or returns the one it has.
 func deliveryKeyCreate(service: String) -> Result<DeliveryKeyResult, DeliveryFailure> {
     gatedSetup { withPolicySnapshot { () -> Result<DeliveryKeyResult, DeliveryFailure> in
-        if case .failure(let failure) = deliveryPreflight(service: service) {
-            return .failure(failure)
-        }
-        guard #available(macOS 26.0, *) else {
-            return .failure(DeliveryFailure(.deliveryUnsupported, "this macOS cannot open DEK envelopes"))
+        let algorithms: DeliveryAlgorithms
+        switch deliveryPreflight(service: service) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let ready): algorithms = ready.algorithms
         }
         let kek: KEK
         switch requireKEK(service: service) {
@@ -201,7 +196,7 @@ func deliveryKeyCreate(service: String) -> Result<DeliveryKeyResult, DeliveryFai
         }
 
         var generated: (key: StoredDeliveryKey, bytes: [UInt8])
-        switch generateStoredDeliveryKey() {
+        switch generateStoredDeliveryKey(algorithms.keys) {
         case .failure(let failure): return .failure(failure)
         case .success(let made): generated = made
         }
@@ -235,11 +230,10 @@ func deliveryKeyCreate(service: String) -> Result<DeliveryKeyResult, DeliveryFai
 /// crash completes it.
 func deliveryKeyRotate(service: String) -> Result<DeliveryKeyResult, DeliveryFailure> {
     gatedSetup { withPolicySnapshot { () -> Result<DeliveryKeyResult, DeliveryFailure> in
-        if case .failure(let failure) = deliveryPreflight(service: service) {
-            return .failure(failure)
-        }
-        guard #available(macOS 26.0, *) else {
-            return .failure(DeliveryFailure(.deliveryUnsupported, "this macOS cannot open DEK envelopes"))
+        let algorithms: DeliveryAlgorithms
+        switch deliveryPreflight(service: service) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let ready): algorithms = ready.algorithms
         }
         if case .failure(let failure) = requireKEK(service: service) {
             return .failure(failure)
@@ -282,11 +276,11 @@ func deliveryKeyRotate(service: String) -> Result<DeliveryKeyResult, DeliveryFai
                 }
                 // An interrupted rotation: its first step is done.
             } else {
-                guard var bytes = encodeStoredDeliveryKey(current) else {
-                    return .failure(DeliveryFailure(.unexpectedOutputLength, "the current delivery key could not be encoded"))
-                }
+                // A key that was decoded encodes; were it not to, nothing
+                // is stored and the rotation stops here.
+                var bytes = encodeStoredDeliveryKey(current) ?? []
                 defer { secureZero(&bytes) }
-                switch store.add(service: service, slot: .previous, bytes: bytes) {
+                switch bytes.isEmpty ? .failed : store.add(service: service, slot: .previous, bytes: bytes) {
                 case .done:
                     break
                 case .accessDenied:
@@ -300,7 +294,7 @@ func deliveryKeyRotate(service: String) -> Result<DeliveryKeyResult, DeliveryFai
         // Step 2: a new current key replaces the old one, which the previous
         // slot now holds.
         var generated: (key: StoredDeliveryKey, bytes: [UInt8])
-        switch generateStoredDeliveryKey() {
+        switch generateStoredDeliveryKey(algorithms.keys) {
         case .failure(let failure): return .failure(failure)
         case .success(let made): generated = made
         }
@@ -424,11 +418,8 @@ func deliveryRemoveService(service: String) -> DeliveryFailure? {
     }
     // The state folder is only opened, and so made, when it is already
     // there: a user who never received an envelope has none.
-    guard let path = deliveryStateFolderPath() else {
-        return first
-    }
     var info = stat()
-    guard lstat(path, &info) == 0 else {
+    guard let path = deliveryStateFolderPath(), lstat(path, &info) == 0 else {
         return first
     }
     switch openDeliveryStateFolder() {
@@ -511,12 +502,10 @@ private func wrapEnvelopeUnderPolicy(
 ) -> Result<PendingDelivery, DeliveryFailure> {
     // Step 0.
     let policy: DeliveryPolicy
+    let algorithms: DeliveryAlgorithms
     switch deliveryPreflight(service: service) {
     case .failure(let failure): return .failure(failure)
-    case .success(let loaded): policy = loaded
-    }
-    guard #available(macOS 26.0, *) else {
-        return .failure(DeliveryFailure(.deliveryUnsupported, "this macOS cannot open DEK envelopes"))
+    case .success(let ready): (policy, algorithms) = ready
     }
 
     // Step 1: structure.
@@ -575,8 +564,7 @@ private func wrapEnvelopeUnderPolicy(
     }
 
     // Step 5: the signature, pure ML-DSA-87 with an empty context, over M.
-    guard let signerKey = try? MLDSA87.PublicKey(rawRepresentation: Data(envelope.signerPublicKey)),
-          signerKey.isValidSignature(Data(envelope.signature), for: Data(envelope.signedMessage)) else {
+    guard algorithms.signatureIsValid(envelope) else {
         return .failure(DeliveryFailure(.envelopeSignatureInvalid, "the envelope's signature does not verify"))
     }
 
@@ -620,7 +608,7 @@ private func wrapEnvelopeUnderPolicy(
     DeliveryTestSeams.counters?.notePrivateKeyLoad()
     #endif
     let loaded: LoadedDeliveryKey
-    switch currentDeliveryKeyProvider().load(blob: deliveryKey.blob) {
+    switch algorithms.keys.load(blob: deliveryKey.blob) {
     case .key(let key):
         loaded = key
     case .corrupt:
@@ -661,13 +649,9 @@ private func wrapEnvelopeUnderPolicy(
                 ? "no KEK exists for service \"\(service)\"; run provision first"
                 : "the KEK for service \"\(service)\" could not be used"))
     }
-    guard let suites = currentSuitePolicy() else {
-        return .failure(DeliveryFailure(.policyInvalid, "the hkdfguard policy can't be used"))
-    }
-    if let refusal = suiteRefusal(kek, suites, service: service) {
-        return .failure(DeliveryFailure(
-            HKDFGuardStatus(rawValue: refusal) ?? .keychainAccessDenied,
-            "the policy's RequirePostQuantum refuses this service's P-256 KEK"))
+    // The policy is the snapshot step 0 read, so it has suite settings.
+    guard let suites = currentSuitePolicy(), suiteRefusal(kek, suites, service: service) == nil else {
+        return .failure(DeliveryFailure(.keychainAccessDenied, "the policy's RequirePostQuantum refuses this service's P-256 KEK"))
     }
     let (sealStatus, maybePayload) = sealDek(UnsafeRawBufferPointer(page.dek), kek: kek, service: service)
     page.wipe()
@@ -699,14 +683,11 @@ private func decryptEnvelopeDek(_ envelope: DeliveryEnvelope, key: LoadedDeliver
     let derived = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: envelope.kdfInput, using: sharedSecret))
     let ciphertext = envelope.encryptedDek.prefix(hkdfguardDekLength)
     let tag = envelope.encryptedDek.suffix(deliveryEncryptedDekLength - hkdfguardDekLength)
-    guard let nonce = try? AES.GCM.Nonce(data: envelope.nonce),
-          let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag) else {
-        return DeliveryFailure(.unexpectedOutputLength, "the envelope's fixed-length fields did not form a sealed box")
-    }
     // ML-KEM rejects implicitly: a damaged ciphertext gives another secret,
     // so it shows up here, as a tag that does not verify.
     var plaintext: Data
     do {
+        let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: envelope.nonce), ciphertext: ciphertext, tag: tag)
         plaintext = try AES.GCM.open(box, using: derived, authenticating: envelope.associatedData)
     } catch {
         return DeliveryFailure(
@@ -714,14 +695,9 @@ private func decryptEnvelopeDek(_ envelope: DeliveryEnvelope, key: LoadedDeliver
             "the envelope's DEK failed authentication after decapsulation: the envelope was damaged, or was not sealed to this delivery key")
     }
     defer { secureZero(&plaintext) } // in place: `plaintext` is the only reference to these bytes
-    guard plaintext.count == hkdfguardDekLength else {
-        return DeliveryFailure(.unexpectedOutputLength, "the envelope did not hold a 32-byte DEK")
-    }
-    plaintext.withUnsafeBytes { raw in
-        if let source = raw.baseAddress {
-            page.dek.copyMemory(from: UnsafeRawBufferPointer(start: source, count: hkdfguardDekLength))
-        }
-    }
+    // As long as the ciphertext, which the parser made 32 bytes; the copy is
+    // bounds-checked against the page's 32.
+    page.dek.copyBytes(from: plaintext)
     return nil
 }
 
@@ -731,9 +707,7 @@ private func decryptEnvelopeDek(_ envelope: DeliveryEnvelope, key: LoadedDeliver
 func deliveryCommit(_ pending: PendingDelivery) -> DeliveryFailure? {
     let envelope = pending.envelope
     let recorded = pending.state.recording(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: deliveryNow())
-    guard recorded.entries.count <= replayStateMaxEntries else {
-        return DeliveryFailure(.envelopeReplayed, "the replay state has no room to record this envelope")
-    }
+    // Step 7 refused the envelope if recording it would not fit.
     if let failure = pending.folder.writeState(recorded, service: pending.service) {
         auditOperationFailed(.wrapEnvelope, service: pending.service, code: failure.status.rawValue)
         return DeliveryFailure(failure)
@@ -768,6 +742,13 @@ private func deliveryReport(_ failure: DeliveryFailure) -> Int32 {
 private func deliverySucceeded() -> Int32 {
     deliveryLastDetail.withLock { $0 = "" }
     return HKDFGuardStatus.success.rawValue
+}
+
+/// An entry point's answer once its results are copied out. They are
+/// fixed-length values the formats have already checked, so `copied` is
+/// false only if one of those checks is ever lost.
+private func deliveryCopied(_ copied: Bool) -> Int32 {
+    copied ? deliverySucceeded() : deliveryReport(DeliveryFailure(.unexpectedOutputLength, "a result has an unexpected length"))
 }
 
 private func deliveryService(_ servicePtr: UnsafePointer<CChar>?) -> String? {
@@ -809,11 +790,8 @@ public func hkdfguardDeliveryKeyCreate(
         auditOperationFailed(.deliveryKeyCreate, service: service, code: failure.status.rawValue)
         return deliveryReport(failure)
     case .success(let result):
-        guard copyOut(result.encapsulationKey, to: outKey, count: mlkem1024PublicKeyLength) else {
-            return deliveryReport(DeliveryFailure(.unexpectedOutputLength, "the encapsulation key has an unexpected length"))
-        }
         outCreated.pointee = result.created ? 1 : 0
-        return deliverySucceeded()
+        return deliveryCopied(copyOut(result.encapsulationKey, to: outKey, count: mlkem1024PublicKeyLength))
     }
 }
 
@@ -837,11 +815,9 @@ public func hkdfguardDeliveryKeyRotate(
         auditOperationFailed(.deliveryKeyRotate, service: service, code: failure.status.rawValue)
         return deliveryReport(failure)
     case .success(let result):
-        guard copyOut(result.encapsulationKey, to: outKey, count: mlkem1024PublicKeyLength),
-              copyOut(result.previousKeyID, to: outPreviousID, count: deliveryKeyIDLength) else {
-            return deliveryReport(DeliveryFailure(.unexpectedOutputLength, "the rotation's results have an unexpected length"))
-        }
-        return deliverySucceeded()
+        return deliveryCopied(
+            copyOut(result.encapsulationKey, to: outKey, count: mlkem1024PublicKeyLength)
+                && copyOut(result.previousKeyID, to: outPreviousID, count: deliveryKeyIDLength))
     }
 }
 
@@ -881,10 +857,7 @@ public func hkdfguardDeliveryKeyShow(
     case .failure(let failure):
         return deliveryReport(failure)
     case .success(let key):
-        guard copyOut(key, to: outKey, count: mlkem1024PublicKeyLength) else {
-            return deliveryReport(DeliveryFailure(.unexpectedOutputLength, "the encapsulation key has an unexpected length"))
-        }
-        return deliverySucceeded()
+        return deliveryCopied(copyOut(key, to: outKey, count: mlkem1024PublicKeyLength))
     }
 }
 
@@ -929,17 +902,18 @@ public func hkdfguardDeliveryWrapEnvelope(
     case .failure(let failure):
         return deliveryReport(failure)
     case .success(let pending):
-        guard copyOut(pending.payload, to: outPayload, count: hkdfguardWrappedLength) else {
-            return deliveryReport(DeliveryFailure(.unexpectedOutputLength, "the wrapped payload has an unexpected length"))
+        // No handle without the payload: the delivery is then let go.
+        let copied = copyOut(pending.payload, to: outPayload, count: hkdfguardWrappedLength)
+        if copied {
+            outPayloadLength.pointee = Int32(hkdfguardWrappedLength)
+            outHandle.pointee = pendingDeliveries.withLock { table -> Int64 in
+                let handle = table.next
+                table.next += 1
+                table.open[handle] = pending
+                return handle
+            }
         }
-        outPayloadLength.pointee = Int32(hkdfguardWrappedLength)
-        outHandle.pointee = pendingDeliveries.withLock { table -> Int64 in
-            let handle = table.next
-            table.next += 1
-            table.open[handle] = pending
-            return handle
-        }
-        return deliverySucceeded()
+        return deliveryCopied(copied)
     }
 }
 

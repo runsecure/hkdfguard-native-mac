@@ -23,6 +23,14 @@ enum DeliveryTestSeams {
     /// `true`: delivery keys are software keys (their stored "blob" is the
     /// key's seed), so no Secure Enclave is needed.
     @TaskLocal static var softwareKeys = false
+    /// What makes and loads delivery keys' private halves, in place of the
+    /// Secure Enclave and of `softwareKeys`: a test's own, to fail on demand.
+    @TaskLocal static var provider: (any DeliveryKeyProvider)?
+    /// The user whose home folder the state folder is looked up in, when
+    /// `stateFolder` is nil; a user ID nobody has makes it unfindable.
+    @TaskLocal static var user: uid_t?
+    /// `true`: the page for a delivered DEK can't be locked into RAM.
+    @TaskLocal static var dekPageCannotBeLocked = false
     /// The folder the lock and the replay state live in, in place of the
     /// user's Library folder.
     @TaskLocal static var stateFolder: String?

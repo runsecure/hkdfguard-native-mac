@@ -70,8 +70,6 @@ struct DeliveryEnvelope: Equatable {
     let encryptedDek: [UInt8]
     let signature: [UInt8]
 
-    private var serviceLength: Int { service.utf8.count }
-
     /// Every byte from `magic` through `kem_ciphertext`.
     var header: [UInt8] {
         Array(bytes.prefix(bytes.count - deliverySignatureLength - deliveryEncryptedDekLength - deliveryNonceLength))
@@ -168,10 +166,7 @@ func parseDeliveryEnvelope(_ bytes: [UInt8]) -> EnvelopeParse {
     let kemCiphertext = take(mlkem1024CiphertextLength)
     let nonce = take(deliveryNonceLength)
     let encryptedDek = take(deliveryEncryptedDekLength)
-    let signature = take(deliverySignatureLength)
-    guard offset == bytes.count else {
-        return .malformed("its fields do not add up to its length") // unreachable: the length was checked above
-    }
+    let signature = take(deliverySignatureLength) // the last field: the length was checked above
     return .envelope(DeliveryEnvelope(
         bytes: bytes, service: service, deliveryKeyID: deliveryKeyID, signerPublicKey: signerPublicKey,
         envelopeID: envelopeID, createdAt: createdAt, expiresAt: expiresAt, kemCiphertext: kemCiphertext,

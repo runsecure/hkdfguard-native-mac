@@ -77,6 +77,15 @@ struct KeychainDeliveryKeyStore: DeliveryKeyStore {
     }
 
     func load(service: String, slot: DeliveryKeySlot) -> DeliveryKeyLookup {
+        load(service: service, slot: slot, copyMatching: SecItemCopyMatching)
+    }
+
+    /// `copyMatching` is `SecItemCopyMatching` everywhere but in a test of
+    /// what its failures are turned into.
+    func load(
+        service: String, slot: DeliveryKeySlot,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) -> DeliveryKeyLookup {
         // As for a KEK: in legacy mode the search list spans more than one
         // keychain, and more than one item is refused instead of chosen from.
         if case .legacy = mode {
@@ -84,7 +93,7 @@ struct KeychainDeliveryKeyStore: DeliveryKeyStore {
             count[kSecMatchLimit as String] = kSecMatchLimitAll
             count[kSecReturnPersistentRef as String] = true
             var found: CFTypeRef?
-            if SecItemCopyMatching(count as CFDictionary, &found) == errSecSuccess,
+            if copyMatching(count as CFDictionary, &found) == errSecSuccess,
                let refs = found as? [Data], refs.count > 1 {
                 machineLog.error("\(service, privacy: .public): \(refs.count) keychains in the search list hold a delivery key item (\(slot.account, privacy: .public)) for this service; refusing to choose one")
                 return .failed
@@ -94,7 +103,7 @@ struct KeychainDeliveryKeyStore: DeliveryKeyStore {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        switch SecItemCopyMatching(query as CFDictionary, &item) {
+        switch copyMatching(query as CFDictionary, &item) {
         case errSecSuccess:
             guard var data = takeKeychainSecret(item) else { return .failed }
             defer { secureZero(&data) }
@@ -133,15 +142,35 @@ final class MemoryDeliveryKeyStore: DeliveryKeyStore, @unchecked Sendable {
     // @unchecked: `items` is guarded by `lock`.
     private let lock = PThreadMutex()
     private var items: [String: [UInt8]] = [:]
+    private var lookupFault: (@Sendable (DeliveryKeySlot) -> DeliveryKeyLookup?)?
+    private var writeFault: (@Sendable (Write, DeliveryKeySlot) -> DeliveryKeyWrite?)?
+
+    enum Write: Sendable {
+        case add, replace, remove
+    }
+
+    /// What a test makes the keychain's failures look like: each closure is
+    /// asked before the operation, and what it answers (when not nil) is
+    /// returned in place of doing it. No arguments: no more faults.
+    func setFaults(
+        lookup: (@Sendable (DeliveryKeySlot) -> DeliveryKeyLookup?)? = nil,
+        write: (@Sendable (Write, DeliveryKeySlot) -> DeliveryKeyWrite?)? = nil
+    ) {
+        lock.withLock {
+            lookupFault = lookup
+            writeFault = write
+        }
+    }
 
     private func key(_ service: String, _ slot: DeliveryKeySlot) -> String { "\(slot.account)/\(service)" }
 
     func load(service: String, slot: DeliveryKeySlot) -> DeliveryKeyLookup {
-        lock.withLock { items[key(service, slot)].map { .found($0) } ?? .notFound }
+        lock.withLock { lookupFault?(slot) ?? items[key(service, slot)].map { .found($0) } ?? .notFound }
     }
 
     func add(service: String, slot: DeliveryKeySlot, bytes: [UInt8]) -> DeliveryKeyWrite {
         lock.withLock {
+            if let fault = writeFault?(.add, slot) { return fault }
             guard items[key(service, slot)] == nil else { return .duplicate }
             items[key(service, slot)] = bytes
             return .done
@@ -150,6 +179,7 @@ final class MemoryDeliveryKeyStore: DeliveryKeyStore, @unchecked Sendable {
 
     func replace(service: String, slot: DeliveryKeySlot, bytes: [UInt8]) -> DeliveryKeyWrite {
         lock.withLock {
+            if let fault = writeFault?(.replace, slot) { return fault }
             guard items[key(service, slot)] != nil else { return .failed }
             items[key(service, slot)] = bytes
             return .done
@@ -158,6 +188,7 @@ final class MemoryDeliveryKeyStore: DeliveryKeyStore, @unchecked Sendable {
 
     func remove(service: String, slot: DeliveryKeySlot) -> DeliveryKeyWrite {
         lock.withLock {
+            if let fault = writeFault?(.remove, slot) { return fault }
             items[key(service, slot)] = nil
             return .done
         }
@@ -203,7 +234,7 @@ enum DeliveryKeyLoad {
 
 /// Makes and loads delivery keys' private halves: the Secure Enclave, or for
 /// the tests and the fuzz build software keys whose "blob" is their seed.
-protocol DeliveryKeyProvider {
+protocol DeliveryKeyProvider: Sendable {
     /// A new key, checked to decapsulate what is encapsulated to it; nil if
     /// it can't be made.
     func generate() -> (blob: [UInt8], encapsulationKey: [UInt8])?
@@ -213,18 +244,21 @@ protocol DeliveryKeyProvider {
 @available(macOS 26.0, *)
 struct SecureEnclaveDeliveryKeyProvider: DeliveryKeyProvider {
     func generate() -> (blob: [UInt8], encapsulationKey: [UInt8])? {
+        generate(accessControl: makeAccessControl())
+    }
+
+    /// `accessControl` is nil when the access control could not be made.
+    func generate(accessControl: SecAccessControl?) -> (blob: [UInt8], encapsulationKey: [UInt8])? {
         // As `newMLKEM1024KEK` does: a key that does not give back a secret
         // just encapsulated to it is never stored.
         guard SecureEnclave.isAvailable,
-              let access = makeAccessControl(),
-              let key = try? SecureEnclave.MLKEM1024.PrivateKey(accessControl: access),
+              let accessControl,
+              let key = try? SecureEnclave.MLKEM1024.PrivateKey(accessControl: accessControl),
               let encapsulation = try? key.publicKey.encapsulate(),
               encapsulation.encapsulated.count == mlkem1024CiphertextLength,
-              (try? key.decapsulate(encapsulation.encapsulated)) == encapsulation.sharedSecret else {
-            return nil
-        }
-        let encapsulationKey = [UInt8](key.publicKey.rawRepresentation)
-        guard encapsulationKey.count == mlkem1024PublicKeyLength else {
+              (try? key.decapsulate(encapsulation.encapsulated)) == encapsulation.sharedSecret,
+              case let encapsulationKey = [UInt8](key.publicKey.rawRepresentation),
+              encapsulationKey.count == mlkem1024PublicKeyLength else {
             return nil
         }
         var blob = key.dataRepresentation
@@ -267,10 +301,36 @@ func currentDeliveryKeyProvider() -> any DeliveryKeyProvider {
     #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return SoftwareDeliveryKeyProvider()
     #elseif DEBUG
+    if let provider = DeliveryTestSeams.provider {
+        return provider
+    }
     return DeliveryTestSeams.softwareKeys ? SoftwareDeliveryKeyProvider() : SecureEnclaveDeliveryKeyProvider()
     #else
     return SecureEnclaveDeliveryKeyProvider()
     #endif
+}
+
+/// What envelope delivery needs of macOS 26: delivery keys, and ML-DSA-87
+/// verification. Handed out by `deliveryAlgorithms`, so that no operation
+/// has an availability check of its own.
+struct DeliveryAlgorithms {
+    let keys: any DeliveryKeyProvider
+    /// Step 5 of spec §7.1: pure ML-DSA-87 with an empty context, over `M`.
+    let signatureIsValid: (DeliveryEnvelope) -> Bool
+}
+
+/// Nil where this Mac cannot open envelopes (`deliverySupportedHere`).
+func deliveryAlgorithms() -> DeliveryAlgorithms? {
+    guard deliverySupportedHere(), #available(macOS 26.0, *) else {
+        return nil
+    }
+    return DeliveryAlgorithms(keys: currentDeliveryKeyProvider(), signatureIsValid: envelopeSignatureIsValid)
+}
+
+@available(macOS 26.0, *)
+private func envelopeSignatureIsValid(_ envelope: DeliveryEnvelope) -> Bool {
+    let signer = try? MLDSA87.PublicKey(rawRepresentation: Data(envelope.signerPublicKey))
+    return signer?.isValidSignature(Data(envelope.signature), for: Data(envelope.signedMessage)) ?? false
 }
 
 // MARK: - The state folder, its lock and the replay state
@@ -297,18 +357,26 @@ func deliveryStateFolderPath() -> String? {
         return forced
     }
     #endif
+    #if DEBUG || HKDFGUARD_FUZZING
+    let user = DeliveryTestSeams.user ?? geteuid()
+    #else
+    let user = geteuid()
+    #endif
+    return homeFolder(of: user).map { $0 + "/Library/Application Support/HkdfGuard/delivery" }
+}
+
+/// The home folder the directory records for `user`: an absolute path, or
+/// nil when the directory has no such user or no usable folder for them.
+func homeFolder(of user: uid_t) -> String? {
     var entry = passwd()
     var result: UnsafeMutablePointer<passwd>?
     var buffer = [CChar](repeating: 0, count: 16 * 1024)
-    guard getpwuid_r(geteuid(), &entry, &buffer, buffer.count, &result) == 0, result != nil,
-          let home = entry.pw_dir else {
+    guard getpwuid_r(user, &entry, &buffer, buffer.count, &result) == 0, result != nil,
+          let home = entry.pw_dir, case let path = String(cString: home),
+          path.hasPrefix("/"), path.count > 1 else {
         return nil
     }
-    let path = String(cString: home)
-    guard path.hasPrefix("/"), path.count > 1 else {
-        return nil
-    }
-    return path + "/Library/Application Support/HkdfGuard/delivery"
+    return path
 }
 
 /// The delivery folder, opened and checked, with the delivery lock held.
@@ -349,10 +417,7 @@ final class DeliveryStateFolder: @unchecked Sendable {
         }
         defer { close(stateFd) }
         var info = stat()
-        guard fstat(stateFd, &info) == 0 else {
-            return .failure(DeliveryStoreFailure(status: .fileIO, detail: "the replay state \(path)/\(name) can't be examined (\(errnoText(errno)))"))
-        }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
+        guard fstat(stateFd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
               info.st_mode & (S_IRWXG | S_IRWXO) == 0, !aclGrantsAnything(fd: stateFd) else {
             return .failure(DeliveryStoreFailure(
                 status: .fileInsecure,
@@ -386,29 +451,16 @@ final class DeliveryStateFolder: @unchecked Sendable {
             close(tempFd)
             if !written { _ = unlinkat(fd, temporary, 0) }
         }
-        guard fchmod(tempFd, 0o600) == 0 else {
-            return DeliveryStoreFailure(status: .fileIO, detail: "the replay state's mode can't be set (\(errnoText(errno)))")
-        }
-        var offset = 0
-        while offset < bytes.count {
-            let remaining = Array(bytes[offset...])
-            let count = remaining.withUnsafeBytes { write(tempFd, $0.baseAddress, $0.count) }
-            if count < 0 && errno == EINTR { continue }
-            guard count > 0 else {
-                return DeliveryStoreFailure(status: .fileIO, detail: "the replay state can't be written in \(path) (\(errnoText(errno)))")
-            }
-            offset += count
-        }
-        guard fcntl(tempFd, F_FULLFSYNC) == 0 || fsync(tempFd) == 0 else {
-            return DeliveryStoreFailure(status: .fileIO, detail: "the replay state can't be flushed to storage (\(errnoText(errno)))")
-        }
-        guard renameat(fd, temporary, fd, name) == 0 else {
-            return DeliveryStoreFailure(status: .fileIO, detail: "the replay state can't be put in place in \(path) (\(errnoText(errno)))")
+        // The mode is set on the descriptor, whatever the umask; the file is
+        // flushed to storage and renamed over the old state, and the folder
+        // is flushed. Until the rename, a failure leaves the old state.
+        guard fchmod(tempFd, 0o600) == 0, writeAll(fd: tempFd, bytes),
+              fcntl(tempFd, F_FULLFSYNC) == 0 || fsync(tempFd) == 0,
+              renameat(fd, temporary, fd, name) == 0,
+              fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else {
+            return DeliveryStoreFailure(status: .fileIO, detail: "the replay state can't be written in \(path) (\(errnoText(errno)))")
         }
         written = true
-        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else {
-            return DeliveryStoreFailure(status: .fileIO, detail: "the folder \(path) can't be flushed to storage (\(errnoText(errno)))")
-        }
         return nil
     }
 
@@ -423,8 +475,22 @@ final class DeliveryStateFolder: @unchecked Sendable {
     }
 }
 
-/// Opens `name` in `parent` as a folder, making it (mode 0700, set on the
-/// descriptor and not by the umask) if it is not there. Never follows a link.
+/// Writes all of `bytes` to `fd`; false, with `errno` set, when it can't.
+func writeAll(fd: Int32, _ bytes: [UInt8]) -> Bool {
+    var offset = 0
+    while offset < bytes.count {
+        let count = bytes[offset...].withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        if count < 0 && errno == EINTR { continue }
+        guard count > 0 else {
+            return false
+        }
+        offset += count
+    }
+    return true
+}
+
+/// Opens `name` in `parent` as a folder, making it (mode 0700) if it is not
+/// there. Never follows a link.
 private func openFolderCreatingIt(parent: Int32, name: String) -> Int32? {
     let created = mkdirat(parent, name, 0o700) == 0
     guard created || errno == EEXIST else {
@@ -434,9 +500,10 @@ private func openFolderCreatingIt(parent: Int32, name: String) -> Int32? {
     guard fd >= 0 else {
         return nil
     }
-    if created, fchmod(fd, 0o700) != 0 {
-        close(fd)
-        return nil
+    if created {
+        // Whatever the umask took away. The result is not looked at: the
+        // caller checks the owner and the mode of the folder it ends up with.
+        _ = fchmod(fd, 0o700)
     }
     return fd
 }
@@ -487,16 +554,14 @@ func openDeliveryStateFolder(timeout: Double = deliveryLockTimeoutSeconds) -> Re
     let clock = ContinuousClock()
     let deadline = clock.now + .milliseconds(Int64(timeout * 1_000))
     while flock(lockFd, LOCK_EX | LOCK_NB) != 0 {
+        // Held by someone else (EWOULDBLOCK) or interrupted: wait and try
+        // again, until the deadline. Anything else will not get better.
         let code = errno
-        guard code == EWOULDBLOCK || code == EINTR else {
-            close(lockFd)
-            return .failure(DeliveryStoreFailure(status: .fileIO, detail: "the delivery lock \(lockPath) can't be taken (\(errnoText(code)))"))
-        }
-        guard clock.now < deadline else {
+        guard code == EWOULDBLOCK || code == EINTR, clock.now < deadline else {
             close(lockFd)
             return .failure(DeliveryStoreFailure(
                 status: .fileIO,
-                detail: "another hkdfguard command has held the delivery lock \(lockPath) for more than \(Int(timeout)) seconds; try again when it has finished"))
+                detail: "the delivery lock \(lockPath) could not be taken within \(Int(timeout)) seconds (\(errnoText(code))); if another hkdfguard command holds it, try again when it has finished"))
         }
         usleep(20_000)
     }
@@ -521,19 +586,19 @@ final class DeliveryDekPage {
     /// locked: MEMORY_PROTECTION_FAILED.
     static func make() -> DeliveryDekPage? {
         let page = Int(getpagesize())
-        guard page >= hkdfguardDekLength else {
-            return nil
-        }
         let total = 3 * page
-        let raw = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        guard let raw, raw != MAP_FAILED else {
-            return nil
-        }
-        guard mprotect(raw, page, PROT_NONE) == 0,
+        #if DEBUG || HKDFGUARD_FUZZING
+        let lockable = !DeliveryTestSeams.dekPageCannotBeLocked
+        #else
+        let lockable = true
+        #endif
+        let mapped = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        guard let raw = mapped, raw != MAP_FAILED,
+              mprotect(raw, page, PROT_NONE) == 0,
               mprotect(raw + 2 * page, page, PROT_NONE) == 0,
               minherit(raw, total, Int32(VM_INHERIT_NONE)) == 0,
-              mlock(raw + page, page) == 0 else {
-            munmap(raw, total)
+              lockable, mlock(raw + page, page) == 0 else {
+            if let mapped, mapped != MAP_FAILED { munmap(mapped, total) }
             return nil
         }
         return DeliveryDekPage(mapping: raw, mappingLength: total, base: raw + page, length: page)
