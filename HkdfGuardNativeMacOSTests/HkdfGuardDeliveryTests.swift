@@ -1251,6 +1251,18 @@ struct HkdfGuardDeliveryPolicyTests {
         return "(valid)"
     }
 
+    /// Whether this Mac opens envelopes (macOS 26 and later). Before it, a
+    /// policy that requires signed envelopes is refused (rule 6 below).
+    static var envelopesOpenHere: Bool { deliverySupportedHere() }
+    static let cannotOpen = "this macOS cannot open DEK envelopes"
+
+    /// A policy that requires signed envelopes and is otherwise right: valid
+    /// where envelopes open, refused by rule 6 where they don't.
+    static func validWhereEnvelopesOpen(_ values: [String: Any]) -> Bool {
+        let reason = reason(values)
+        return envelopesOpenHere ? reason == "(valid)" : reason.contains(cannotOpen)
+    }
+
     @Test func theSettingsDefaultWhenAbsent() {
         #expect(Self.delivery([:]) == DeliveryPolicy())
         let defaults = DeliveryPolicy()
@@ -1320,6 +1332,12 @@ struct HkdfGuardDeliveryPolicyTests {
 
     @Test func requireSignedNamesServicesOrCoversThemAll() throws {
         let pins: [String: Any] = ["svc": [Self.fingerprint], "other.svc": [Self.other]]
+        guard Self.envelopesOpenHere else {
+            // Before macOS 26 neither form loads (rule 6).
+            #expect(Self.reason(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": ["SVC"]]).contains(Self.cannotOpen))
+            #expect(Self.reason(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": true]).contains(Self.cannotOpen))
+            return
+        }
         let named = try #require(Self.delivery(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": ["SVC"]]))
         #expect(named.requireSigned == .services(["svc"]))
         #expect(named.requiresSigned("svc"))
@@ -1361,14 +1379,14 @@ struct HkdfGuardDeliveryPolicyTests {
         #expect(Self.reason(with(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": true]))
             .contains("DeliveryRequireSigned true would cover the machine-scoped services"))
         // Machine services beside user-scoped delivery settings are fine.
-        #expect(Self.reason(with(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": ["svc"]])) == "(valid)")
+        #expect(Self.validWhereEnvelopesOpen(with(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": ["svc"]])))
     }
 
     @Test func theDeliverySettingsAreKnownSettings() {
         // A misspelt one is refused as every unknown setting is.
         #expect(Self.reason(["DeliveryPinnedSigner": ["svc": [Self.fingerprint]]]).contains("DeliveryPinnedSigner"))
-        #expect(Self.reason(["DeliveryMaxEnvelopeLifetimeSeconds": 600, "DeliveryClockSkewSeconds": 10,
-                             "DeliveryPinnedSigners": ["svc": [Self.fingerprint]], "DeliveryRequireSigned": ["svc"]]) == "(valid)")
+        #expect(Self.validWhereEnvelopesOpen(["DeliveryMaxEnvelopeLifetimeSeconds": 600, "DeliveryClockSkewSeconds": 10,
+                                              "DeliveryPinnedSigners": ["svc": [Self.fingerprint]], "DeliveryRequireSigned": ["svc"]]))
     }
 }
 
