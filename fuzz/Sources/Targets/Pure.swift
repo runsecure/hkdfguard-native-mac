@@ -107,8 +107,10 @@ let hashToCurveTarget = FuzzTarget(name: "hash_to_curve", run: { data in
 
         let expanded = expandMessageXMD(message: message, dst: dst, length: length)
         check(expanded.count == length, "expandMessageXMD returned \(expanded.count) bytes for \(length)")
-        if length > 0 && length < 8160 {
+        if length >= 16 && length < 8160 {
             // The length is hashed in: a longer output is not an extension.
+            // From 16 bytes, where the two agreeing by chance (2^-8 a byte)
+            // is 2^-128: at 1 byte, one input in 256 would be a false finding.
             let longer = expandMessageXMD(message: message, dst: dst, length: length + 1)
             check(longer.count == length + 1 && longer.prefix(length) != expanded, "expandMessageXMD's output for \(length + 1) extends its output for \(length)")
         }

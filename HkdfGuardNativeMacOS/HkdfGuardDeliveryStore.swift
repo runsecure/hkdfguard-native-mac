@@ -286,8 +286,14 @@ struct SoftwareDeliveryKeyProvider: DeliveryKeyProvider {
         return ([UInt8](key.seedRepresentation), [UInt8](key.publicKey.rawRepresentation))
     }
 
+    /// A FIPS 203 seed is d || z, 64 bytes; any 64 bytes are one.
+    static let seedLength = 64
+
     func load(blob: [UInt8]) -> DeliveryKeyLoad {
-        guard let key = try? MLKEM1024.PrivateKey(seedRepresentation: Data(blob), publicKey: nil) else {
+        // The length first: macOS 26's CryptoKit traps on a seed of another
+        // length (a `try!` inside it) where macOS 27's throws.
+        guard blob.count == Self.seedLength,
+              let key = try? MLKEM1024.PrivateKey(seedRepresentation: Data(blob), publicKey: nil) else {
             return .corrupt
         }
         return .key(LoadedDeliveryKey(key: key, encapsulationKey: [UInt8](key.publicKey.rawRepresentation)))
