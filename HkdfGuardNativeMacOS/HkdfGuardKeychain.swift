@@ -264,7 +264,7 @@ private func loadKEKDataRepresentation(service: String, mode: KeychainMode) -> K
 /// it returned are out of reach.
 func takeKeychainSecret(_ item: CFTypeRef?) -> Data? {
     guard let item, CFGetTypeID(item) == CFDataGetTypeID() else { return nil }
-    let keychainData = unsafeBitCast(item, to: CFData.self)
+    let keychainData = unsafeDowncast(item, to: CFData.self)
     let count = CFDataGetLength(keychainData)
     guard count > 0, let source = CFDataGetBytePtr(keychainData) else { return Data() }
     let copy = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: MemoryLayout<UInt>.alignment)
