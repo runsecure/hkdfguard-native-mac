@@ -754,15 +754,20 @@ func machinePolicyJSON() -> Data? {
 }
 
 /// The `session` object of `hkdfguard_machine_policy`'s JSON: the settings
-/// `hkdfguard_encrypt` and `hkdfguard_decrypt` run under, by their plist
-/// names.
+/// the AEAD calls and the wrapped-key calls run under, by their plist names.
+/// The DEK age limits appear only when the policy sets them: absent, there
+/// is no limit.
 private func sessionPolicyJSON(_ sessions: SessionPolicy) -> [String: Any] {
-    [
+    var object: [String: Any] = [
         "SessionRefreshSeconds": Int(sessions.refreshSeconds),
         "SessionMaxRefreshFailures": Int(sessions.maxRefreshFailures),
         "SessionAllowFailOpen": sessions.allowFailOpen,
         "SessionIdleSeconds": Int(sessions.idleSeconds),
         "SessionMaxSessions": Int(sessions.maxSessions),
+        "SessionMaxWrappedSessions": Int(sessions.maxWrappedSessions),
         "SessionRequireLockedMemory": sessions.requireLockedMemory,
     ]
+    object["PayloadEncryptMaxAgeSeconds"] = sessions.ages.encryptMaxAge.map { Int($0) }
+    object["PayloadMaxAgeSeconds"] = sessions.ages.maxAge.map { Int($0) }
+    return object
 }

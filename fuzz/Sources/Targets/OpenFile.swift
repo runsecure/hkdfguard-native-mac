@@ -302,16 +302,16 @@ let openFileTarget = FuzzTarget(name: "open_file", run: { data in
     for (index, mode) in modes.enumerated() {
         add("genuine-mode-\(String(mode, radix: 8))", .content(bytes: [], mode: index, genuinePrefix: true))
     }
-    for cap in [125, 124, 126, 0, 1, -1, Int(Int16.min), Int(Int16.max)] {
+    for cap in [133, 132, 134, 0, 1, -1, Int(Int16.min), Int(Int16.max)] {
         add("genuine-cap-\(cap)", .content(bytes: [], mode: 0, genuinePrefix: true), Call(cap: Int16(cap)))
         add("genuine-cap-\(cap)-out-null", .content(bytes: [], mode: 0, genuinePrefix: true), Call(cap: Int16(cap), outNull: true))
         add("plaintext-cap-\(cap)", .content(bytes: knownDek, mode: 0, genuinePrefix: false), Call(cap: Int16(cap)))
     }
-    add("genuine-out-len-null", .content(bytes: [], mode: 0, genuinePrefix: true), Call(cap: 125, outLenNull: true))
+    add("genuine-out-len-null", .content(bytes: [], mode: 0, genuinePrefix: true), Call(cap: 133, outLenNull: true))
     for extra in [1, 2, 200] {
         add("genuine-then-\(extra)", .content(bytes: [UInt8](repeating: 7, count: extra), mode: 0, genuinePrefix: true))
     }
-    for length in [0, 1, 31, 32, 33, 43, 44, 45, 63, 64, 65, 96, 97, 124, 125, 126, 400] {
+    for length in [0, 1, 31, 32, 33, 43, 44, 45, 63, 64, 65, 96, 97, 124, 125, 126, 132, 133, 134, 400] {
         add("zeros-\(length)", .content(bytes: [UInt8](repeating: 0, count: length), mode: 0, genuinePrefix: false))
         add("ones-\(length)", .content(bytes: [UInt8](repeating: 0xFF, count: length), mode: 0, genuinePrefix: false))
         add("letters-\(length)", .content(bytes: [UInt8](repeating: 0x41, count: length), mode: 0, genuinePrefix: false))

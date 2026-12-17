@@ -653,7 +653,12 @@ private func wrapEnvelopeUnderPolicy(
     guard let suites = currentSuitePolicy(), suiteRefusal(kek, suites, service: service) == nil else {
         return .failure(DeliveryFailure(.keychainAccessDenied, "the policy's RequirePostQuantum refuses this service's P-256 KEK"))
     }
-    let (sealStatus, maybePayload) = sealDek(UnsafeRawBufferPointer(page.dek), kek: kek, service: service)
+    // A first wrap (spec aead-sessions-v1 §17.1): the DEK's age starts now.
+    // The envelope's created_at is the sender's claim, and is not used.
+    guard let createdAt = firstWrapTime() else {
+        return .failure(DeliveryFailure(.unexpectedOutputLength, "this Mac's clock is not set (it reads before 2026-01-01), so the DEK's creation time would be wrong"))
+    }
+    let (sealStatus, maybePayload) = sealDek(UnsafeRawBufferPointer(page.dek), kek: kek, service: service, createdAt: createdAt)
     page.wipe()
     guard let payload = maybePayload else {
         return .failure(DeliveryFailure(
@@ -875,7 +880,7 @@ public func hkdfguardDeliveryRemoveService(_ servicePtr: UnsafePointer<CChar>?) 
 }
 
 /// Steps 0 to 9 of spec §7.1 for the `envelopeLength` bytes at `envelope`.
-/// On success the 125-byte wrapped payload is written to `outPayload`, its
+/// On success the 133-byte wrapped payload is written to `outPayload`, its
 /// length to `outPayloadLength`, and to `outHandle` a handle that holds the
 /// delivery lock: give it to `commit` once the key file is written, or to
 /// `abandon` if it is not. The plaintext DEK never leaves this library.

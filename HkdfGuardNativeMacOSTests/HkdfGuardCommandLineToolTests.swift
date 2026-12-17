@@ -453,7 +453,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(permissions == 0o600)
 
         let wrapped = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(wrapped.count == 125) // 32-byte KEK fingerprint + 1-byte suite id + 32-byte salt + 12-byte nonce + 32-byte ciphertext + 16-byte tag
+        #expect(wrapped.count == 133) // 32-byte KEK fingerprint + 1-byte suite id + 32-byte salt + 12-byte nonce + 8-byte dek_created_at + 32-byte ciphertext + 16-byte tag
     }
 
     // MARK: - hkdfguard_open_file against the CLI's own files
@@ -473,7 +473,7 @@ struct HkdfGuardCommandLineToolTests {
     @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
     func cliWrappedFileIsReadByOpenFile() throws {
         // The file format contract between the CLI (writer) and the library
-        // (reader): whatever `wrap` writes -- 0600, fsynced, 125 bytes --
+        // (reader): whatever `wrap` writes -- 0600, fsynced, 133 bytes --
         // hkdfguard_open_file accepts byte for byte.
         let service = "com.hkdfguard.tests.cli.openfile"
         defer { Self.deleteKEK(service: service) }
@@ -841,7 +841,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(result.exitCode == 0, "CLI failed: \(result.stderr)")
         #expect(!result.stderr.contains("could not lock"), "the DEK buffer's mlock must succeed; stderr: \(result.stderr)")
         let wrapped = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(wrapped.count == 125)
+        #expect(wrapped.count == 133)
     }
 
     @Test(.enabled(if: legacyCrossProcessRoundTripEnabled && SecureEnclave.isAvailable, interactiveKeychainAndSecureEnclaveComment))
@@ -879,7 +879,7 @@ struct HkdfGuardCommandLineToolTests {
         let result = try Self.runCLI(["wrap", "--key-file-path", keyFilePath, "--service-name", service, "--dek-file", dekFilePath])
         #expect(result.exitCode == 0, "CLI failed: \(result.stderr)")
         let wrapped = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(wrapped.count == 125)
+        #expect(wrapped.count == 133)
     }
 
     @Test func cliRejectsDekAsCommandLineArgument() throws {
@@ -1365,7 +1365,7 @@ struct HkdfGuardCommandLineToolTests {
     }
 
     @Test func cliForceRefusesAFileOverTheSizeCapAndLeavesItIntact() throws {
-        // A wrapped key is 125 bytes; anything over 64 KiB at the key path
+        // A wrapped key is 133 bytes; anything over 64 KiB at the key path
         // isn't one, and --force refuses it in the Linux tool's words --
         // before any Secure Enclave or keychain work, so no KEK is needed.
         let keyFilePath = Self.makeTempFilePath()
@@ -1388,9 +1388,9 @@ struct HkdfGuardCommandLineToolTests {
         // some other small file (a machine KEK, the policy, /etc/sudoers).
         // Refused before any Secure Enclave or keychain work, so no KEK is
         // needed.
-        var looksLikeOne = Data(repeating: 0xAB, count: 125)
+        var looksLikeOne = Data(repeating: 0xAB, count: 133)
         looksLikeOne[32] = 0x7F // a wrapped key's length, but no suite this library implements
-        var zeroFingerprint = Data(repeating: 0, count: 125)
+        var zeroFingerprint = Data(repeating: 0, count: 133)
         zeroFingerprint[32] = 0x01 // a known suite, but a fingerprint of all zeros
         let cases: [(contents: Data, message: String)] = [
             (Data("do not destroy me".utf8), "is not a wrapped key (it is 17 bytes"),
@@ -1438,7 +1438,7 @@ struct HkdfGuardCommandLineToolTests {
         )
         #expect(first.exitCode == 0, "CLI failed: \(first.stderr)")
         let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(original.count == 125)
+        #expect(original.count == 133)
 
         let held = open(keyFilePath, O_RDONLY)
         try #require(held >= 0)
@@ -1451,10 +1451,10 @@ struct HkdfGuardCommandLineToolTests {
         )
         #expect(result.exitCode == 0, "CLI --force failed: \(result.stderr)")
 
-        // The replacement: a fresh 125-byte, 0600 file holding the new DEK,
+        // The replacement: a fresh 133-byte, 0600 file holding the new DEK,
         // and no temporary file left beside it.
         let replacement = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(replacement.count == 125)
+        #expect(replacement.count == 133)
         #expect(replacement != original, "the key file still holds the old payload")
         #expect(replacement.prefix(32) == original.prefix(32), "the new payload is not wrapped under the same KEK")
         // Unwrapping it here reads, in this process, a KEK the CLI created:
@@ -1632,7 +1632,7 @@ struct HkdfGuardCommandLineToolTests {
         let padded = Data((Data(Self.randomDEK()).base64EncodedString() + "\r\n").utf8)
         let result = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: padded)
         #expect(result.exitCode == 0, "CLI failed: \(result.stderr)")
-        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)).count == 125)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)).count == 133)
     }
 
     @Test func cliRejectsDekInputWithAnyPaddingButOneTrailingNewline() throws {
@@ -2111,7 +2111,7 @@ struct HkdfGuardCommandLineToolTests {
     @Test func cliRejectsMissingCommand() throws {
         let result = try Self.runCLI([])
         #expect(result.exitCode == 2)
-        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"), "\(result.stderr)")
+        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"), "\(result.stderr)")
     }
 
     @Test func cliRejectsUnknownCommand() throws {
@@ -2227,7 +2227,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(wrap.stdout.contains("keychain: data-protection"), "stdout: \(wrap.stdout)")
 
         let wrapped = try Array(Data(contentsOf: URL(fileURLWithPath: keyFilePath)))
-        #expect(wrapped.count == 125)
+        #expect(wrapped.count == 133)
         let recovered = Self.unwrapInApplicationCode(wrapped, service: service)
         #expect(recovered.status == 0, "unwrap in the entitled host failed with \(recovered.status)")
         #expect(recovered.dek == dek)
@@ -2955,10 +2955,118 @@ struct HkdfGuardCommandLineToolTests {
         #expect(source.contains("case .decrypt(let args):\n        runOrExit { try runDecrypt(args) }"))
     }
 
+    // MARK: - rewrap (docs/specs/aead-sessions-v1.md section 17.6)
+
+    @Test func cliRewrapNeedsAWrappedKeyAtThePath() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let service = "com.hkdfguard.tests.cli.rewrap.missing"
+        let missing = try Self.runCLI(["rewrap", "-kf", folder + "/missing.key", "-sn", service])
+        #expect(missing.exitCode == 1, "\(missing.stderr)")
+        #expect(missing.stderr.contains("ERR_FILE_NOT_FOUND"), "\(missing.stderr)")
+        let notAKey = folder + "/notes.txt"
+        try Data(repeating: 0x41, count: 40).write(to: URL(fileURLWithPath: notAKey))
+        let refused = try Self.runCLI(["rewrap", "-kf", notAKey, "-sn", service])
+        #expect(refused.exitCode == 1, "\(refused.stderr)")
+        #expect(refused.stderr.contains("is not a wrapped key"), "\(refused.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: notAKey)) == Data(repeating: 0x41, count: 40))
+        let invalidService = try Self.runCLI(["rewrap", "-kf", notAKey, "-sn", "bad name"])
+        #expect(invalidService.exitCode == 1, "\(invalidService.stderr)")
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapReplacesTheKeyFileKeepingItsDekAgeOwnerGroupAndMode() throws {
+        let service = "com.hkdfguard.tests.cli.rewrap"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+
+        // Another group this account is in, and the group-readable mode:
+        // both kept.
+        var folderInfo = stat()
+        #expect(stat(folder, &folderInfo) == 0)
+        var gids = [gid_t](repeating: 0, count: 64)
+        let count = getgroups(Int32(gids.count), &gids)
+        let otherGroup = gids.prefix(max(0, Int(count))).first { $0 != folderInfo.st_gid }
+        if let otherGroup {
+            #expect(chown(keyFilePath, uid_t.max, otherGroup) == 0)
+        }
+        #expect(chmod(keyFilePath, 0o640) == 0)
+        var before = stat()
+        #expect(stat(keyFilePath, &before) == 0)
+
+        let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let fingerprint = original.prefix(32).map { String(format: "%02x", $0) }.joined()
+        #expect(result.stdout.contains("re-wrapped \(keyFilePath) (service \"\(service)\"): old KEK \(fingerprint), new KEK \(fingerprint), dek_created_at 20"), "\(result.stdout)")
+        let replacement = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        #expect(replacement.count == 133 && replacement != original)
+        #expect(replacement.prefix(33) == original.prefix(33), "the same KEK and suite")
+        #expect(replacement[77..<85] == original[77..<85], "the same dek_created_at")
+        var after = stat()
+        #expect(stat(keyFilePath, &after) == 0)
+        #expect(after.st_mode & 0o7777 == 0o640 && after.st_uid == before.st_uid && after.st_gid == before.st_gid)
+        #expect(after.st_ino != before.st_ino, "replaced, not rewritten in place")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+        if Self.legacyCrossProcessRoundTripEnabled {
+            #expect(Self.unwrapInApplicationCode(Array(replacement), service: service).dek
+                    == Self.unwrapInApplicationCode(Array(original), service: service).dek)
+        }
+
+        // Owner-only stays owner-only.
+        #expect(chmod(keyFilePath, 0o600) == 0)
+        let again = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service.uppercased()])
+        #expect(again.exitCode == 0, "\(again.stderr)")
+        #expect(stat(keyFilePath, &after) == 0 && after.st_mode & 0o7777 == 0o600)
+
+        // The library's refusals name their code, and leave the file as it was.
+        let current = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        let noKEK = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", "com.hkdfguard.tests.cli.rewrap.nokek"])
+        #expect(noKEK.exitCode == 1 && noKEK.stderr.contains("ERR_KEK_NOT_FOUND"), "\(noKEK.stderr)")
+        #expect(chmod(keyFilePath, 0o660) == 0)
+        let untrusted = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(untrusted.exitCode == 1 && untrusted.stderr.contains("ERR_FILE_UNTRUSTED"), "\(untrusted.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == current)
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapLeavesTheFileWhenItCannotGiveItsGroupBack() throws {
+        // A key file whose group this account is not in (wheel, from
+        // /private/tmp), in a folder that now gives new files another group:
+        // the new file can't be given the old one's group, so nothing is
+        // replaced.
+        var gids = [gid_t](repeating: 0, count: 64)
+        let count = getgroups(Int32(gids.count), &gids)
+        guard geteuid() != 0, !gids.prefix(max(0, Int(count))).contains(0) else { return }
+        let service = "com.hkdfguard.tests.cli.rewrap.group"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = "/private/tmp/hkdfguard.rewrap.\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        var info = stat()
+        #expect(stat(keyFilePath, &info) == 0 && info.st_gid == 0, "the folder did not give its file wheel")
+        #expect(chown(folder, uid_t.max, getegid()) == 0)
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(result.stderr.contains("its owner (uid \(geteuid())) and group (gid 0) back"), "\(result.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+    }
+
     // MARK: - Argument paths the tests above don't take
 
     @Test func cliEveryCommandPrintsUsageOnHelp() throws {
-        for command in ["provision", "wrap", "retire", "status", "decrypt"] {
+        for command in ["provision", "wrap", "rewrap", "retire", "status", "decrypt"] {
             for flag in ["--help", "-h"] {
                 let result = try Self.runCLI([command, flag])
                 #expect(result.exitCode == 0, "\(command) \(flag): exit \(result.exitCode)")
@@ -2977,6 +3085,15 @@ struct HkdfGuardCommandLineToolTests {
             (["status", "-sn", service, "--frobnicate"], "unrecognized argument for `status`: --frobnicate"),
             (["retire", "-sn", service, "--frobnicate"], "unrecognized argument for `retire`: --frobnicate"),
             (["provision", "-sn", service, "--frobnicate"], "unrecognized argument for `provision`: --frobnicate"),
+            (["rewrap", "-sn", service, "--frobnicate"], "unrecognized argument for `rewrap`: --frobnicate"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "--force"], "--force is not valid for `rewrap`: it re-wraps the key file's own DEK, in place"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-g", "staff"], "-g is not valid for `rewrap`"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "--dek-stdin"], "--dek-stdin is not valid for `rewrap`"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-kf", "b.key"], "give --key-file-path at most once"),
+            (["rewrap", "-sn", service, "-sn", service, "-kf", "a.key"], "give --service-name at most once"),
+            (["rewrap", "-sn", service], "rewrap: missing required --key-file-path|-kf"),
+            (["rewrap", "-kf", "a.key"], "rewrap: missing required --service-name|-sn"),
+            (["rewrap", "-kf"], "-kf requires a value"),
             (["status", service], "unrecognized argument for `status`: \(service)"),
             (["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-v", "AAAA", "--aad-hex"], "--aad-hex requires a value (\"\" for none)"),
             (["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-v", "AAAA", "--aad-hex", "--raw"], "--aad-hex requires a value, but the next argument is \"--raw\""),

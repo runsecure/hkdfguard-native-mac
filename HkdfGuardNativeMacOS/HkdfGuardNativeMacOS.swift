@@ -44,22 +44,40 @@ private let hkdfguardNonceLength = 12
 /// AES-GCM tag length.
 private let hkdfguardGCMTagLength = 16
 
+/// `dek_created_at`: when the DEK was first wrapped, in seconds since the
+/// Unix epoch, as an unsigned 64-bit little-endian integer
+/// (docs/specs/aead-sessions-v1.md §17.1, ADR-0005 decision 11).
+private let hkdfguardCreatedAtLength = 8
+
 /// The exact length of every wrapped payload:
-///   fingerprint || suite id || salt || nonce || ciphertext (DEK length) || tag
-/// = 32 + 1 + 32 + 12 + 32 + 16 = 125 bytes. Known up front, so both wrap and
-/// unwrap can reject a wrong-sized buffer before any keychain or Secure
-/// Enclave work.
+///   fingerprint || suite id || salt || nonce || dek_created_at
+///   || ciphertext (DEK length) || tag
+/// = 32 + 1 + 32 + 12 + 8 + 32 + 16 = 133 bytes. Known up front, so both
+/// wrap and unwrap can reject a wrong-sized buffer before any keychain or
+/// Secure Enclave work.
 let hkdfguardWrappedLength =
     hkdfguardFingerprintLength + hkdfguardSuiteIdLength + hkdfguardSaltLength + hkdfguardNonceLength
-    + hkdfguardDekLength + hkdfguardGCMTagLength
+    + hkdfguardCreatedAtLength + hkdfguardDekLength + hkdfguardGCMTagLength
 
 /// Offsets of each field within a payload. Everything before the
 /// ciphertext is the header, authenticated as a whole (see `wrapDekCore`).
 let hkdfguardSuiteIdOffset = hkdfguardFingerprintLength
 let hkdfguardSaltOffset = hkdfguardSuiteIdOffset + hkdfguardSuiteIdLength
 let hkdfguardNonceOffset = hkdfguardSaltOffset + hkdfguardSaltLength
-private let hkdfguardCiphertextOffset = hkdfguardNonceOffset + hkdfguardNonceLength
+let hkdfguardCreatedAtOffset = hkdfguardNonceOffset + hkdfguardNonceLength
+private let hkdfguardCiphertextOffset = hkdfguardCreatedAtOffset + hkdfguardCreatedAtLength
 private let hkdfguardHeaderLength = hkdfguardCiphertextOffset
+
+/// The `dek_created_at` a payload's header carries, NOT authenticated: for
+/// audit records and display of a payload this library has just produced
+/// or opened. Every decision uses the value `openPayload` returns, read
+/// only after the payload authenticated. nil for a buffer that isn't a
+/// payload's length.
+func payloadDekCreatedAt<Bytes: Collection>(_ payload: Bytes) -> UInt64? where Bytes.Element == UInt8 {
+    guard payload.count == hkdfguardWrappedLength else { return nil }
+    return payload.dropFirst(hkdfguardCreatedAtOffset).prefix(hkdfguardCreatedAtLength).reversed()
+        .reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+}
 private let hkdfguardCiphertextLength = hkdfguardDekLength + hkdfguardGCMTagLength
 
 /// HKDF `info` prefix and the salt-to-point hash's RFC 9380 domain
@@ -153,6 +171,8 @@ func secureZero(_ bytes: inout [UInt8]) {
 //                  [suite id, 1 byte: the KEK's `KEKSuite`]
 //                  [salt, 32 random bytes]
 //                  [nonce, 12 random bytes]
+//                  [dek_created_at, 8 bytes: u64 little-endian, seconds
+//                   since the Unix epoch, set only on the DEK's first wrap]
 //                  [AES-256-GCM ciphertext || 16-byte tag, 48 bytes]
 //
 // For suite 0x01 the Secure Enclave computes
@@ -164,11 +184,11 @@ func secureZero(_ bytes: inout [UInt8]) {
 // needs the KEK's private key as much as unwrapping does, so only this
 // host -- not anyone who has seen the public key -- can create a payload.
 //
-// The header (fingerprint || suite id || salt || nonce: every byte before
-// the ciphertext) is bound twice: into the key, through HKDF's
+// The header (fingerprint || suite id || salt || nonce || dek_created_at:
+// every byte before the ciphertext) is bound twice: into the key, through HKDF's
 // `info` with the service name, and into the tag, as the AEAD's additional
-// authenticated data. Neither the fingerprint nor the suite byte can be
-// rewritten, and a payload sealed for one service cannot be opened under
+// authenticated data. Neither the fingerprint, the suite byte nor the
+// creation time can be rewritten, and a payload sealed for one service cannot be opened under
 // another even when (by misuse) both resolve to the same KEK.
 //
 // The fingerprint identifies *which* KEK this payload was wrapped under —
@@ -195,19 +215,13 @@ private func wrapDekUnderPolicy(
     outPtr: UnsafeMutablePointer<UInt8>,
     outLen: UnsafeMutablePointer<Int32>
 ) -> Int32 {
-    let (getStatus, maybeKEK) = getKEK(service: service)
-    guard let kek = maybeKEK else {
-        return getStatus
+    // A first wrap: the DEK starts its life now (spec §17.1), whatever the
+    // caller's DEK really is.
+    guard let createdAt = firstWrapTime() else {
+        return HKDFGuardStatus.unexpectedOutputLength.rawValue
     }
-    guard let suites = currentSuitePolicy() else {
-        return HKDFGuardStatus.policyInvalid.rawValue
-    }
-    if let refusal = suiteRefusal(kek, suites, service: service) {
-        return refusal
-    }
-
-    let (sealStatus, maybePayload) = sealDek(
-        UnsafeRawBufferPointer(start: dekPtr, count: Int(dekLen)), kek: kek, service: service)
+    let (sealStatus, maybePayload) = sealUnderCurrentKEK(
+        service: service, dek: UnsafeRawBufferPointer(start: dekPtr, count: Int(dekLen)), createdAt: createdAt)
     guard let payload = maybePayload else {
         return sealStatus
     }
@@ -220,9 +234,31 @@ private func wrapDekUnderPolicy(
     return HKDFGuardStatus.success.rawValue
 }
 
+/// Seals `dek` under the KEK `service` resolves to now, with
+/// `hkdfguard_wrap_dek`'s checks: the KEK must exist and its suite be one
+/// the policy permits. Shared by wrap and re-wrap. The caller holds a policy
+/// snapshot.
+func sealUnderCurrentKEK(service: String, dek: UnsafeRawBufferPointer, createdAt: UInt64) -> (status: Int32, payload: Data?) {
+    let (getStatus, maybeKEK) = getKEK(service: service)
+    guard let kek = maybeKEK else {
+        return (getStatus, nil)
+    }
+    guard let suites = currentSuitePolicy() else {
+        return (HKDFGuardStatus.policyInvalid.rawValue, nil)
+    }
+    if let refusal = suiteRefusal(kek, suites, service: service) {
+        return (refusal, nil)
+    }
+    return sealDek(dek, kek: kek, service: service, createdAt: createdAt)
+}
+
 /// Seals `dek` into a payload under `kek`, in `kek`'s suite. Internal so
 /// the tests can seal under a KEK that isn't in a keychain.
-func sealDek(_ dek: UnsafeRawBufferPointer, kek: KEK, service: String) -> (status: Int32, payload: Data?) {
+///
+/// `createdAt` is the payload's `dek_created_at` (spec §17.1): the time of
+/// the DEK's first wrap, from `firstWrapTime()`, or for a re-wrap the
+/// authenticated value of the payload being replaced. Never a caller's.
+func sealDek(_ dek: UnsafeRawBufferPointer, kek: KEK, service: String, createdAt: UInt64) -> (status: Int32, payload: Data?) {
     guard let salt = randomBytes(hkdfguardSaltLength),
           let nonceBytes = randomBytes(hkdfguardNonceLength),
           let nonce = try? AES.GCM.Nonce(data: nonceBytes) else {
@@ -233,6 +269,7 @@ func sealDek(_ dek: UnsafeRawBufferPointer, kek: KEK, service: String) -> (statu
     header.append(kek.suite.rawValue)
     header.append(salt)
     header.append(nonceBytes)
+    withUnsafeBytes(of: createdAt.littleEndian) { header.append(contentsOf: $0) }
     guard header.count == hkdfguardHeaderLength else {
         return (HKDFGuardStatus.unexpectedOutputLength.rawValue, nil)
     }
@@ -581,8 +618,8 @@ private func writtenPayload(_ status: Int32, _ outPtr: UnsafeMutablePointer<UInt
 /// - An invalid service: -8.
 /// - NULL `out` with a positive capacity (somewhere declared, nowhere to
 ///   write): -1.
-/// - A capacity under 125 -- including the 0 of a size probe, which may pass
-///   a NULL `out`: -2 with `*out_len` = 125. The payload size is a constant,
+/// - A capacity under 133 -- including the 0 of a size probe, which may pass
+///   a NULL `out`: -2 with `*out_len` = 133. The payload size is a constant,
 ///   so no ciphertext is ever produced for a caller who can't receive it.
 private func wrapDekChecked(
     servicePtr: UnsafePointer<CChar>?,
@@ -755,9 +792,22 @@ private func unwrapDekUnderPolicy(
     // now on: what the policy is asked about is what gets opened, whatever
     // the caller does to its buffer meanwhile.
     let payload = Data(bytes: wrappedPtr, count: hkdfguardWrappedLength)
+    // The age limits (spec §17.4), from the payload's authenticated
+    // creation time, before the DEK is written to `out`. Only
+    // PayloadMaxAgeSeconds and the future-date rule: what the caller does
+    // with the DEK is unknown here, so the encrypt limit can't apply.
+    guard let limits = currentPayloadPolicy()?.ages else {
+        machineLog.error("hkdfguard_unwrap_dek for service \(service, privacy: .public) can't use the policy: it is invalid")
+        return HKDFGuardStatus.policyInvalid.rawValue
+    }
     // Decrypted straight into the caller's buffer (its capacity was checked
     // above): the library keeps no copy of the DEK of its own to clean up.
-    let openStatus = revealDek(service: service, payload: payload, into: outPtr)
+    let openStatus = revealDek(service: service, payload: payload, into: outPtr, admit: { createdAt in
+        dekAgeRefusal(limits, createdAt: createdAt, encrypt: false).map {
+            refuseDekByAge(DekAgeRefused(op: .unwrap, service: service, source: nil, payload: payload,
+                                         dekCreatedAt: createdAt, sessionEnded: false), limits, $0)
+        } ?? HKDFGuardStatus.success.rawValue
+    })
     guard openStatus == HKDFGuardStatus.success.rawValue else {
         return openStatus
     }
@@ -775,8 +825,14 @@ private func unwrapDekUnderPolicy(
 /// `observe` is the sessions' reveal-path probe (test builds only; nil
 /// otherwise): told where CryptoKit's own copy of the DEK lived.
 /// The caller holds a policy snapshot.
+///
+/// `admit` is told the payload's authenticated `dek_created_at` once it has
+/// opened, before the DEK is written to `out`: a status other than success
+/// is returned in place of the DEK (the age limits, spec §17.4). Sessions
+/// pass one that records the time.
 func revealDek(service: String, payload: Data, into out: UnsafeMutablePointer<UInt8>,
-               observe: ((UnsafeRawPointer, Int) -> Void)? = nil) -> Int32 {
+               observe: ((UnsafeRawPointer, Int) -> Void)? = nil,
+               admit: ((UInt64) -> Int32)? = nil) -> Int32 {
     guard payload.count == hkdfguardWrappedLength else {
         return HKDFGuardStatus.payloadMalformed.rawValue
     }
@@ -800,23 +856,28 @@ func revealDek(service: String, payload: Data, into out: UnsafeMutablePointer<UI
     guard let kek = maybeKEK else {
         return getStatus
     }
-    return openPayload(payload, kek: kek, service: service, into: out, observe: observe)
+    return openPayload(payload, kek: kek, service: service, into: out, observe: observe, admit: admit)
 }
 
 /// Opens a payload under `kek` and returns the DEK as a value. For the
 /// tests, which open under KEKs that aren't in a keychain;
 /// `hkdfguard_unwrap_dek` uses the `into:` form below, so that no copy of
 /// the DEK outlives the call.
-func openPayload(_ payload: Data, kek: KEK, service: String) -> (status: Int32, plaintext: Data?) {
+func openPayload(_ payload: Data, kek: KEK, service: String) -> (status: Int32, plaintext: Data?, createdAt: UInt64?) {
     var dek = [UInt8](repeating: 0, count: hkdfguardDekLength)
     defer { secureZero(&dek) }
+    var createdAt: UInt64?
     let status = dek.withUnsafeMutableBufferPointer { buffer -> Int32 in
         guard let out = buffer.baseAddress else {
             return HKDFGuardStatus.unexpectedOutputLength.rawValue
         }
-        return openPayload(payload, kek: kek, service: service, into: out)
+        return openPayload(payload, kek: kek, service: service, into: out, admit: { time in
+            createdAt = time
+            return HKDFGuardStatus.success.rawValue
+        })
     }
-    return (status, status == HKDFGuardStatus.success.rawValue ? Data(dek) : nil)
+    let opened = status == HKDFGuardStatus.success.rawValue
+    return (status, opened ? Data(dek) : nil, opened ? createdAt : nil)
 }
 
 /// Opens a `hkdfguardWrappedLength`-byte payload under `kek`, writing the
@@ -830,14 +891,15 @@ func openPayload(_ payload: Data, kek: KEK, service: String) -> (status: Int32, 
 /// a private copy (copy-on-write), wipes that, and leaves the original bytes
 /// to be freed intact.
 func openPayload(_ payload: Data, kek: KEK, service: String, into out: UnsafeMutablePointer<UInt8>,
-                 observe: ((UnsafeRawPointer, Int) -> Void)? = nil) -> Int32 {
+                 observe: ((UnsafeRawPointer, Int) -> Void)? = nil,
+                 admit: ((UInt64) -> Int32)? = nil) -> Int32 {
     guard payload.count == hkdfguardWrappedLength else {
         return HKDFGuardStatus.payloadMalformed.rawValue
     }
     let bytes = [UInt8](payload)
     let header = Data(bytes[0..<hkdfguardHeaderLength])
     let storedFingerprint = header.prefix(hkdfguardFingerprintLength)
-    let nonceBytes = Data(bytes[hkdfguardNonceOffset..<hkdfguardCiphertextOffset])
+    let nonceBytes = Data(bytes[hkdfguardNonceOffset..<hkdfguardCreatedAtOffset])
     let ciphertext = Data(bytes[hkdfguardCiphertextOffset..<(hkdfguardCiphertextOffset + hkdfguardDekLength)])
     let tag = Data(bytes[(hkdfguardCiphertextOffset + hkdfguardDekLength)...])
 
@@ -892,6 +954,13 @@ func openPayload(_ payload: Data, kek: KEK, service: String, into out: UnsafeMut
         }
     }
 
+    // Read from the header only now that it has authenticated (spec §17.1).
+    if let admit, let createdAt = payloadDekCreatedAt(bytes) {
+        let admitted = admit(createdAt)
+        guard admitted == HKDFGuardStatus.success.rawValue else {
+            return admitted
+        }
+    }
     guard plaintext.count == hkdfguardDekLength,
           copyOut(plaintext, to: out, count: hkdfguardDekLength) else {
         return HKDFGuardStatus.unexpectedOutputLength.rawValue

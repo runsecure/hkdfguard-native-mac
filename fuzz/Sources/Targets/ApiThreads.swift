@@ -170,7 +170,7 @@ private func apiThreadsSeeds() -> [NamedSeed] {
     }
     let all: [Op] = [.createKek, .exists(other: false), .exists(other: true), .fingerprint, .suite, .generateUnwrap,
                      .unwrapGenuine(cap: 32), .unwrapGenuine(cap: 31), .unwrapPatched(offset: 40, xor: 1),
-                     .openFile(cap: 125), .openFile(cap: 124), .wrapOther, .machinePolicy]
+                     .openFile(cap: 133), .openFile(cap: 132), .wrapOther, .machinePolicy]
     for (index, op) in all.enumerated() {
         add("every-thread-\(index)", [[Op]](repeating: [Op](repeating: op, count: 8), count: 4))
     }

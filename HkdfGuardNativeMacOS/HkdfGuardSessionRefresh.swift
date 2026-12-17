@@ -137,6 +137,9 @@ func sessionRefreshTick(_ cache: SessionCache = sessionCache()) -> UInt64 {
 private enum RefreshOutcome {
     case revealed
     case changed
+    /// Revealed, but past `PayloadMaxAgeSeconds` (or future-dated) under the
+    /// policy just read: the session ends (spec §17.4).
+    case expired
     case failed(Int32)
 }
 
@@ -168,12 +171,12 @@ private func refreshAttemptAsSession(_ cache: SessionCache, _ session: Session, 
             auditOperationFailed(.sessionRefresh, service: session.service, code: HKDFGuardStatus.policyInvalid.rawValue)
             return (nil, .failed(HKDFGuardStatus.policyInvalid.rawValue))
         }
-        return (settings, revealAgain(session))
+        return (settings, revealAgain(session, settings: settings))
     }
     finishAttempt(cache, session, start: start, settings: settings, outcome: outcome)
 }
 
-private func revealAgain(_ session: Session) -> RefreshOutcome {
+private func revealAgain(_ session: Session, settings: SessionPolicy) -> RefreshOutcome {
     #if DEBUG || HKDFGUARD_FUZZING
     let forced = SessionTestSeams.failWith
     if forced != 0 {
@@ -181,20 +184,39 @@ private func revealAgain(_ session: Session) -> RefreshOutcome {
         return .failed(forced)
     }
     #endif
-    let (status, maybePayload, fileID) = readSessionKeyFile(.sessionRefresh, path: session.pathCString, pathBytes: session.path)
-    guard var payload = maybePayload else {
-        return .failed(status)
-    }
+    // A key file is read again, and a changed one ends the session. A
+    // wrapped-key session has no file: its stored payload is revealed again
+    // (spec §16.5), and its key never changes.
+    var payload = session.schedule.withLock { session.payload }
     defer { secureZero(&payload) }
-    let changed = session.schedule.withLock { session.payload != payload || session.fileID != fileID }
-    if changed {
-        return .changed // another DEK, or another file at the path
+    if case .keyFile(let path) = session.key.source, let pathCString = session.pathCString {
+        let (status, maybePayload, fileID) = readSessionKeyFile(.sessionRefresh, path: pathCString, pathBytes: path)
+        guard let read = maybePayload else {
+            return .failed(status)
+        }
+        let changed = session.schedule.withLock { session.payload != read || session.fileID != fileID }
+        if changed {
+            return .changed // another DEK, or another file at the path
+        }
     }
     // Stable while this attempt runs: only its own install changes it.
     session.keys.readLock()
     let staging = 1 - session.active
     session.keys.unlock()
-    let revealStatus = revealIntoSlot(session.slot, region: staging, service: session.service, payload: payload)
+    var expired = false
+    let revealStatus = revealIntoSlot(session.slot, region: staging, service: session.service, payload: payload) { createdAt in
+        // Past PayloadMaxAgeSeconds under the policy just read: the session
+        // ends instead of counting a failure (spec §17.4).
+        if let refusal = dekAgeRefusal(settings.ages, createdAt: createdAt, encrypt: false) {
+            expired = true
+            return refuseDekByAge(DekAgeRefused(op: .sessionRefresh, service: session.service, source: session.auditSource,
+                                                payload: payload, dekCreatedAt: createdAt, sessionEnded: true), settings.ages, refusal)
+        }
+        return HKDFGuardStatus.success.rawValue
+    }
+    if expired {
+        return .expired
+    }
     guard revealStatus == HKDFGuardStatus.success.rawValue else {
         refreshLog.error("session refresh for service \"\(session.service, privacy: .public)\" failed: \(sessionResultName(revealStatus), privacy: .public)")
         auditOperationFailed(.sessionRefresh, service: session.service, code: revealStatus)
@@ -223,6 +245,15 @@ private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UIn
         session.maxFailures = settings.maxRefreshFailures
         session.keys.unlock()
     }
+    // An expired DEK ends the session however late the attempt finished:
+    // ending is never unsafe, and its keys must not be used again.
+    if case .expired = outcome {
+        session.slot.wipe(staging)
+        session.schedule.unlock()
+        scheduleHeld = false
+        cache.end(session)
+        return
+    }
     let late = session.timedOut || sessionClockNow() > session.deadline
     if session.ended || late {
         session.slot.wipe(staging)
@@ -232,7 +263,7 @@ private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UIn
         return
     }
     switch outcome {
-    case .changed:
+    case .changed, .expired: // (expired returned above)
         session.slot.wipe(staging)
         session.schedule.unlock()
         scheduleHeld = false
@@ -256,7 +287,7 @@ private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UIn
         guard same else {
             session.slot.wipe(staging)
             session.keys.unlock()
-            auditSessionDekMismatch(service: session.service, keyFile: session.path)
+            auditSessionDekMismatch(service: session.service, source: session.auditSource)
             session.recordFailureLocked(sessionResultDekMismatch)
             return
         }
@@ -264,12 +295,15 @@ private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UIn
         session.active = staging
         session.slot.wipe(old)
         session.lastReveal = start
+        if let settings {
+            session.ages = settings.ages // the limits this successful refresh read (spec §17.4)
+        }
         let resumed = session.status == .suspended
         session.status = .active
         session.keys.unlock()
         let failures = session.resetFailures()
         if resumed {
-            auditSessionResumed(service: session.service, keyFile: session.path, failures: failures)
+            auditSessionResumed(service: session.service, source: session.auditSource, failures: failures)
         }
     }
 }

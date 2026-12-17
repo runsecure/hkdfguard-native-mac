@@ -136,6 +136,29 @@ struct HkdfGuardMachineScopeTests {
         #expect(classical["kekSuite"] as? String == "P-256")
     }
 
+    @Test func thePolicyJSONReportsTheSessionSettingsAndTheAgeLimitsOnlyWhenSet() throws {
+        func session(_ load: PolicyLoad) throws -> [String: Any] {
+            let data = try #require(Self.with(load) { machinePolicyJSON() })
+            let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try #require(object["session"] as? [String: Any])
+        }
+        let defaults = try session(.none)
+        #expect(defaults["SessionMaxSessions"] as? Int == 8)
+        #expect(defaults["SessionMaxWrappedSessions"] as? Int == 16)
+        #expect(defaults["PayloadEncryptMaxAgeSeconds"] == nil && defaults["PayloadMaxAgeSeconds"] == nil, "no limit: not reported")
+
+        guard case .loaded(let policy) = parseMachinePolicy(["SessionMaxWrappedSessions": 256, "PayloadEncryptMaxAgeSeconds": 60,
+                                                             "PayloadMaxAgeSeconds": 315_360_000], source: "p") else {
+            Issue.record("a valid policy did not load")
+            return
+        }
+        let set = try session(.loaded(policy))
+        #expect(set["SessionMaxWrappedSessions"] as? Int == 256)
+        #expect(set["PayloadEncryptMaxAgeSeconds"] as? Int == 60)
+        #expect(set["PayloadMaxAgeSeconds"] as? Int == 315_360_000)
+        #expect(set.count == 9)
+    }
+
     // MARK: - The policy file
 
     @Test func aMissingPolicyFileIsDevelopmentMode() {
@@ -461,15 +484,15 @@ struct HkdfGuardMachineScopeTests {
             #expect(getKEK(service: service).status == HKDFGuardStatus.keychainAccessDenied.rawValue)
 
             let dek = [UInt8](repeating: 0x42, count: 32)
-            var out = [UInt8](repeating: 0, count: 125)
-            var outLen: Int32 = 125
+            var out = [UInt8](repeating: 0, count: 133)
+            var outLen: Int32 = 133
             #expect(service.withCString { hkdfguard_wrap_dek(servicePtr: $0, dekPtr: dek, dekLen: 32, outPtr: &out, outLen: &outLen) } == -18)
 
-            var payload = [UInt8](repeating: 0, count: 125)
+            var payload = [UInt8](repeating: 0, count: 133)
             payload[32] = 0x01 // a valid suite id, so the lookup is reached
             var plain = [UInt8](repeating: 0xA5, count: 32)
             var plainLen: Int32 = 32
-            #expect(service.withCString { hkdfguard_unwrap_dek(servicePtr: $0, wrappedPtr: payload, wrappedLen: 125, outPtr: &plain, outLen: &plainLen) } == -18)
+            #expect(service.withCString { hkdfguard_unwrap_dek(servicePtr: $0, wrappedPtr: payload, wrappedLen: 133, outPtr: &plain, outLen: &plainLen) } == -18)
             #expect(plain.allSatisfy { $0 == 0 }, "the out buffer is zeroed on failure, as always")
         }
     }
@@ -762,7 +785,7 @@ struct HkdfGuardMachineScopeTests {
             #expect(suite == 0)
 
             // The sessions' reveal makes the same check, before any key is looked up.
-            var payload = Data(count: 125)
+            var payload = Data(count: 133)
             payload[32] = 0x01
             var out = [UInt8](repeating: 0, count: 32)
             #expect(revealDek(service: service, payload: payload, into: &out) == HKDFGuardStatus.policyInvalid.rawValue)

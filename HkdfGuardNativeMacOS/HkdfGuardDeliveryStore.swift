@@ -582,9 +582,12 @@ final class DeliveryDekPage {
     let base: UnsafeMutableRawPointer
     let length: Int
 
-    /// Nil when the page can't be mapped, guarded, kept from a child or
-    /// locked: MEMORY_PROTECTION_FAILED.
-    static func make() -> DeliveryDekPage? {
+    /// Nil when the page can't be mapped, guarded, kept from a child or --
+    /// with `requireLocked`, as delivery always has it -- locked:
+    /// MEMORY_PROTECTION_FAILED. Without it (a re-wrap whose policy has
+    /// SessionRequireLockedMemory false) a page `mlock` refuses is used
+    /// unlocked, as a session's would be.
+    static func make(requireLocked: Bool = true) -> DeliveryDekPage? {
         let page = Int(getpagesize())
         let total = 3 * page
         #if DEBUG || HKDFGUARD_FUZZING
@@ -597,7 +600,7 @@ final class DeliveryDekPage {
               mprotect(raw, page, PROT_NONE) == 0,
               mprotect(raw + 2 * page, page, PROT_NONE) == 0,
               minherit(raw, total, Int32(VM_INHERIT_NONE)) == 0,
-              lockable, mlock(raw + page, page) == 0 else {
+              (lockable && mlock(raw + page, page) == 0) || !requireLocked else {
             if let mapped, mapped != MAP_FAILED { munmap(mapped, total) }
             return nil
         }

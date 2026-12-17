@@ -1,5 +1,6 @@
 //
-//  Aead.swift -- fuzz targets `decrypt`, `encrypt_round_trip`, `aead_threads`
+//  Aead.swift -- fuzz targets `decrypt`, `encrypt_round_trip`, `aead_threads`,
+//  `session_states`, `aead_format`, `decrypt_wrapped`, `wrapped_threads`
 //
 //  hkdfguard_encrypt and hkdfguard_decrypt (docs/specs/aead-sessions-v1.md
 //  section 11.4), through the key file sessions they open.
@@ -33,6 +34,15 @@
 //                      every reveal goes into the protected slab.
 //  aead_format         aeadSeal, aeadOpen and strictBase64Decode themselves,
 //                      with keys, buffers and texts of any size.
+//  decrypt_wrapped     hkdfguard_decrypt_wrapped (section 16.2.3): the
+//                      payload genuine, edited, arbitrary, over-long or
+//                      NULL, with the service, algorithm, AAD, value and
+//                      buffer; held to the order of checks, and to the
+//                      oracle for the harness's own payloads.
+//  wrapped_threads     the wrapped-key calls from several threads over four
+//                      payloads of one DEK and its key file: round trips,
+//                      cross-decryption, releases racing the calls, and
+//                      corrupted payloads.
 //
 
 import Foundation
@@ -112,8 +122,14 @@ private let aeadSetupOnce: Void = {
 nonisolated(unsafe) private var runsSinceReset = 0
 
 /// Budgets count every encryption of a key for the life of the process;
-/// a long campaign must not reach the limit it is not testing.
+/// a long campaign must not reach the limit it is not testing. And the
+/// session clock stands still: with no refresher (manual) a session on the
+/// real clock passes its hard expiry, R x (F + 1) = 240 seconds, a few
+/// minutes into a campaign, and every call after is SESSION_SUSPENDED.
 private func bound() {
+    if SessionTestSeams.clock == nil {
+        SessionTestSeams.clock = 1_000_000 * nanosecondsPerSecond
+    }
     runsSinceReset += 1
     if runsSinceReset >= 1 << 20 {
         runsSinceReset = 0
@@ -571,7 +587,7 @@ private func runThreadOp(_ op: ThreadOp) {
     case .replace(let file):
         replacements.replace(file)
     case .end(let file):
-        if let session = sessionCache().openSessions().first(where: { $0.path == Array(threadFilePath(file).utf8) }) {
+        if let session = sessionCache().openSessions().first(where: { $0.key.source == .keyFile(Array(threadFilePath(file).utf8)) }) {
             sessionCache().end(session)
         }
     case .ownRefresher(let on):
@@ -920,7 +936,7 @@ private func runStateOp(_ op: StateOp, _ model: inout StateModel) {
         }
         // The session that sealed it is this identity's own.
         if let current = SessionIdentity.current() {
-            let mine = sessionCache().openSessions().filter { $0.path == Array(path.utf8) && $0.identity == current }
+            let mine = sessionCache().openSessions().filter { $0.key.source == .keyFile(Array(path.utf8)) && $0.identity == current }
             check(mine.count == 1, "\(mine.count) sessions for the calling identity and key file \(file) after an encrypt that worked")
         }
         // Sealed under a DEK this path has held -- never under another
@@ -969,7 +985,7 @@ private func runStateOp(_ op: StateOp, _ model: inout StateModel) {
         model.deks[file].append(dek)
         model.maySuspend = true
     case .end(let file):
-        if let session = sessionCache().openSessions().first(where: { $0.path == Array(stateFilePath(file).utf8) }) {
+        if let session = sessionCache().openSessions().first(where: { $0.key.source == .keyFile(Array(stateFilePath(file).utf8)) }) {
             sessionCache().end(session)
         }
     case .failRefreshes(let choice):
@@ -1323,3 +1339,380 @@ private func aeadFormatSeeds() -> [NamedSeed] {
 }
 
 let aeadFormatTarget = FuzzTarget(name: "aead_format", run: runAeadFormat, seeds: aeadFormatSeeds)
+
+// MARK: - Wrapped keys (shared)
+
+/// HKDFGUARD_WRAPPED_MAX_LEN.
+private let WRAPPED_MAX_LEN = 133
+
+/// Payloads of `knownDek` for `SERVICE`: `genuinePayload` first, then three
+/// more wraps of the same DEK -- each its own session, all one DEK, so every
+/// one opens what any other, or `aeadKeyFile`, sealed.
+private let wrappedPayloads: [[UInt8]] = {
+    setup()
+    return [genuinePayload] + (1..<4).map { _ in
+        let ret = wrap(.fuzz, dek: knownDek, call: .full)
+        check(ret.rc == OK, "fuzz setup: hkdfguard_wrap_dek: \(statusName(ret.rc))")
+        return ret.written
+    }
+}()
+
+/// The payload argument as C sees it: nil is a NULL pointer, with length 0.
+private func withPayload<T>(_ payload: [UInt8]?, _ body: (UnsafePointer<UInt8>?, Int32) -> T) -> T {
+    guard let payload else { return body(nil, 0) }
+    return (payload + [0]).withUnsafeBufferPointer { body($0.baseAddress, Int32(payload.count)) }
+}
+
+private func encryptWrapped(_ algorithm: Int32, payload: [UInt8]?, aad: [UInt8], plaintext: [UInt8], _ call: Call,
+                            service: Service = .fuzz) -> Ret {
+    service.withCString { s in
+        withPayload(payload) { p, pLen in
+            (aad + [0]).withUnsafeBufferPointer { a in
+                (plaintext + [0]).withUnsafeBufferPointer { pt in
+                    withBuffer(call) { out, outLen in
+                        hkdfguard_encrypt_wrapped(servicePtr: s, payloadPtr: p, payloadLen: pLen, algorithm: algorithm,
+                                                  aadPtr: a.baseAddress, aadLen: Int32(aad.count),
+                                                  plaintextPtr: pt.baseAddress, plaintextLen: Int32(plaintext.count),
+                                                  outPtr: out.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: CChar.self) },
+                                                  outLen: outLen)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private func decryptWrapped(_ algorithm: Int32, payload: [UInt8]?, aad: [UInt8], aadNull: Bool = false, value: [UInt8], _ call: Call,
+                            service: Service = .fuzz) -> Ret {
+    service.withCString { s in
+        withPayload(payload) { p, pLen in
+            (aad + [0]).withUnsafeBufferPointer { a in
+                (value + [0]).withUnsafeBufferPointer { v in
+                    withBuffer(call) { out, outLen in
+                        v.withMemoryRebound(to: CChar.self) { vc in
+                            hkdfguard_decrypt_wrapped(servicePtr: s, payloadPtr: p, payloadLen: pLen, algorithm: algorithm,
+                                                      aadPtr: aadNull ? nil : a.baseAddress, aadLen: Int32(aad.count),
+                                                      valuePtr: vc.baseAddress, valueLen: Int32(value.count),
+                                                      outPtr: out, outLen: outLen)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private func releaseWrapped(_ payload: [UInt8]?, service: Service = .fuzz) -> Int32 {
+    service.withCString { s in
+        withPayload(payload) { p, pLen in hkdfguard_wrapped_key_release(servicePtr: s, payloadPtr: p, payloadLen: pLen) }
+    }
+}
+
+// MARK: - decrypt_wrapped
+
+private enum PayloadArgument {
+    /// One of `wrappedPayloads`.
+    case genuine(Int)
+    /// The first of them with one byte XORed (0: none), cut to `keep` bytes
+    /// (255: not cut), then `extend` appended.
+    case patched(at: UInt16, xor: UInt8, keep: UInt8, extend: [UInt8])
+    case raw([UInt8])
+    /// One byte over HKDFGUARD_WRAPPED_MAX_LEN.
+    case tooLong
+    case null
+
+    static func decode(_ input: inout FuzzInput) -> PayloadArgument {
+        switch input.choice(5) {
+        case 0: return .genuine(input.choice(4))
+        case 1: return .patched(at: input.u16(), xor: input.u8(), keep: input.u8(), extend: input.blob(max: 300))
+        case 2: return .raw(input.blob(max: 300))
+        case 3: return .tooLong
+        default: return .null
+        }
+    }
+
+    func encode(_ seed: Seed) {
+        switch self {
+        case .genuine(let index): seed.choice(0).choice(index)
+        case .patched(let at, let xor, let keep, let extend): seed.choice(1).u16(at).u8(xor).u8(keep).blob(extend)
+        case .raw(let bytes): seed.choice(2).blob(bytes)
+        case .tooLong: seed.choice(3)
+        case .null: seed.choice(4)
+        }
+    }
+
+    var bytes: [UInt8]? {
+        switch self {
+        case .genuine(let index):
+            return wrappedPayloads[index]
+        case .patched(let at, let xor, let keep, let extend):
+            var bytes = wrappedPayloads[0]
+            bytes[Int(at) % bytes.count] ^= xor
+            if keep != 255 { bytes = Array(bytes.prefix(Int(keep))) }
+            return bytes + extend
+        case .raw(let bytes):
+            return bytes
+        case .tooLong:
+            return wrappedPayloads[0] + [0]
+        case .null:
+            return nil
+        }
+    }
+}
+
+/// hkdfguard_decrypt_wrapped (spec section 16.2.3): the input supplies the
+/// payload -- genuine, edited, arbitrary, over-long or NULL -- with the
+/// service, algorithm, AAD, value and output buffer. The answer is held to
+/// the spec's order of checks and, for one of the harness's payloads under
+/// SERVICE, to the CryptoKit oracle `decrypt` uses: OK only for a value
+/// that really opens under `knownDek`, with exactly that plaintext.
+private func runDecryptWrapped(_ data: [UInt8]) {
+    _ = aeadSetupOnce
+    _ = wrappedPayloads
+    bound()
+    var input = FuzzInput(data)
+    let service = Service.decode(&input)
+    let payloadArgument = PayloadArgument.decode(&input)
+    let algorithmChoice = input.u8()
+    let algorithm: Int32 = algorithmChoice < 120 ? ALG_AES : algorithmChoice < 240 ? ALG_CHACHA : Int32(input.i16())
+    let aad = input.blob(max: 256)
+    let aadNull = aad.isEmpty && input.bool()
+    let call = Call.decode(&input)
+    let mode: DecryptMode = input.bool()
+        ? .sealed(plaintext: input.blob(max: 512), patchAt: input.u16(), xor: input.u8(), cut: input.u8())
+        : .raw(value: input.rest())
+
+    var value: [UInt8]
+    switch mode {
+    case .raw(let text):
+        value = text
+    case .sealed(let plaintext, let patchAt, let xor, let cut):
+        let sealer = algorithm == ALG_CHACHA ? ALG_CHACHA : ALG_AES
+        value = oracleSeal(sealer, dek: knownDek, aad: aad, plaintext: plaintext)
+        if xor != 0, !value.isEmpty {
+            value[Int(patchAt) % value.count] ^= xor
+        }
+        if cut != 0 {
+            value.removeLast(min(Int(cut % 8), value.count))
+        }
+    }
+
+    let payload = payloadArgument.bytes
+    let ret = withNoPolicy { decryptWrapped(algorithm, payload: payload, aad: aad, aadNull: aadNull, value: value, call, service: service) }
+    checkAeadContract(ret, call, "decrypt_wrapped")
+
+    // The spec's order of checks (sections 4.4 and 16.2.3).
+    let harnessPayload = payload.map { p in wrappedPayloads.contains(p) } ?? false
+    var plaintext: [UInt8]?
+    let expected: Set<Int32>
+    if call.outLenNull || call.cap < 0 || (call.outNull && call.cap > 0) || (payload?.isEmpty ?? true) {
+        expected = [INVALID_ARGUMENT]
+    } else if algorithm != ALG_AES && algorithm != ALG_CHACHA {
+        expected = [ALGORITHM_UNSUPPORTED]
+    } else if !service.isValid {
+        expected = [INVALID_SERVICE_NAME]
+    } else if payload!.count > WRAPPED_MAX_LEN {
+        expected = [PAYLOAD_MALFORMED]
+    } else if let decoded = strictDecode(value), decoded.count >= OVERHEAD {
+        if Int(call.cap) < decoded.count - OVERHEAD {
+            expected = [BUFFER_TOO_SMALL]
+        } else if service.isFuzz && harnessPayload {
+            plaintext = oracleOpen(algorithm, dek: knownDek, aad: aad, decoded: decoded)
+            expected = [plaintext == nil ? CIPHERTEXT_AUTH_FAILED : OK]
+        } else {
+            // A payload the harness never wrapped, or another service's:
+            // refused as hkdfguard_unwrap_dek would refuse it.
+            expected = [PAYLOAD_MALFORMED, PAYLOAD_UNSUPPORTED, PAYLOAD_AUTH_FAILED, KEK_FINGERPRINT_MISMATCH, KEK_NOT_FOUND]
+        }
+    } else {
+        expected = [CIPHERTEXT_MALFORMED]
+    }
+    check(ret.rc != SESSION_LIMIT_REACHED, "decrypt_wrapped: the harness's four payloads reached the session limit")
+    check(expected.contains(ret.rc), "decrypt_wrapped returned \(statusName(ret.rc)), the oracle says one of \(expected.map(statusName).sorted())")
+    if ret.rc == OK {
+        check(ret.written == plaintext, "decrypt_wrapped's plaintext is not CryptoKit's")
+    }
+}
+
+private func decryptWrappedSeeds() -> [NamedSeed] {
+    var seeds: [NamedSeed] = []
+    func sealed(_ name: String, service: Service = .fuzz, _ payload: PayloadArgument, algorithm: UInt8 = 0,
+                aad: [UInt8] = Array("orders/v1".utf8), cap: Int16 = 1024, _ plaintext: [UInt8],
+                patchAt: UInt16 = 0, xor: UInt8 = 0, cut: UInt8 = 0) {
+        seeds.append(NamedSeed(name) { seed in
+            service.encode(seed)
+            payload.encode(seed)
+            seed.u8(algorithm)
+            if algorithm >= 240 { seed.i16(3) }
+            seed.blob(aad)
+            if aad.isEmpty { seed.bool(false) }
+            Call(cap: cap).encode(seed)
+            seed.bool(true).blob(plaintext).u16(patchAt).u8(xor).u8(cut)
+        })
+    }
+    let text = Array("Server=db.internal;Password=correct horse battery staple".utf8)
+    for (name, alg) in [("aes", UInt8(0)), ("chacha", UInt8(200))] {
+        for index in 0..<4 {
+            sealed("\(name)-genuine-\(index)", .genuine(index), algorithm: alg, text)
+        }
+        sealed("\(name)-upper-service", service: .fuzzUpper, .genuine(1), algorithm: alg, text)
+        sealed("\(name)-tag-flipped", .genuine(2), algorithm: alg, text, patchAt: UInt16(valueLength(text.count) - 3), xor: 1)
+        sealed("\(name)-cap-short", .genuine(0), algorithm: alg, cap: Int16(text.count - 1), text)
+    }
+    sealed("other-service", service: .other, .genuine(0), text)
+    sealed("invalid-service", service: .raw(Array("bad..name".utf8)), .genuine(0), text)
+    sealed("null-service", service: .null, .genuine(0), text)
+    sealed("unknown-algorithm", .genuine(0), algorithm: 250, text)
+    sealed("empty-aad", .genuine(0), aad: [], text)
+    sealed("too-long", .tooLong, text)
+    sealed("null-payload", .null, text)
+    sealed("empty-payload", .raw([]), text)
+    sealed("one-byte-payload", .raw([1]), text)
+    sealed("zero-payload", .raw([UInt8](repeating: 0, count: WRAPPED_MAX_LEN)), text)
+    // Each region of the payload (fingerprint, suite, ephemeral key, salt,
+    // nonce, created_at, ciphertext, tag) with one byte changed.
+    for offset: UInt16 in [0, 31, 32, 33, 64, 65, 76, 77, 84, 85, 116, 117, 132] {
+        sealed("patched-\(offset)", .patched(at: offset, xor: 0x01, keep: 255, extend: []), text)
+    }
+    for keep: UInt8 in [0, 1, 32, 33, 85, 132] {
+        sealed("cut-\(keep)", .patched(at: 0, xor: 0, keep: keep, extend: []), text)
+    }
+    sealed("one-extra-byte", .patched(at: 0, xor: 0, keep: 255, extend: [0]), text)
+    return seeds
+}
+
+let decryptWrappedTarget = FuzzTarget(name: "decrypt_wrapped", run: runDecryptWrapped, seeds: decryptWrappedSeeds)
+
+// MARK: - wrapped_threads
+
+private let maxWrappedThreads = 4
+private let maxWrappedOps = 24
+
+/// Values of `wrappedPlaintext` under `knownDek`, sealed here with CryptoKit:
+/// [AES-256-GCM, ChaCha20-Poly1305].
+private let wrappedPlaintext = Array("wrapped-threads".utf8)
+private let wrappedValues: [[UInt8]] = [ALG_AES, ALG_CHACHA].map {
+    oracleSeal($0, dek: knownDek, aad: [], plaintext: wrappedPlaintext)
+}
+
+private enum WrappedOp {
+    /// Encrypt with one payload, decrypt with another, or (index 4) the key file.
+    case roundTrip(from: Int, to: Int, chacha: Bool, plaintext: [UInt8])
+    case decryptGenuine(with: Int, chacha: Bool)
+    case release(Int)
+    /// A payload with one byte changed: never OK.
+    case corrupted(at: UInt16, xor: UInt8)
+    /// `out` NULL with capacity 0: answered without opening a session.
+    case sizeProbe(UInt16)
+
+    static func decode(_ input: inout FuzzInput) -> WrappedOp {
+        switch input.choice(5) {
+        case 0: return .roundTrip(from: input.choice(4), to: input.choice(5), chacha: input.bool(), plaintext: input.blob(max: 512))
+        case 1: return .decryptGenuine(with: input.choice(5), chacha: input.bool())
+        case 2: return .release(input.choice(4))
+        case 3: return .corrupted(at: input.u16(), xor: input.u8())
+        default: return .sizeProbe(input.u16())
+        }
+    }
+
+    func encode(_ seed: Seed) {
+        switch self {
+        case .roundTrip(let from, let to, let chacha, let plaintext): seed.choice(0).choice(from).choice(to).bool(chacha).blob(plaintext)
+        case .decryptGenuine(let with, let chacha): seed.choice(1).choice(with).bool(chacha)
+        case .release(let index): seed.choice(2).choice(index)
+        case .corrupted(let at, let xor): seed.choice(3).u16(at).u8(xor)
+        case .sizeProbe(let length): seed.choice(4).u16(length)
+        }
+    }
+}
+
+private let wrappedFull = Call(cap: Int16.max)
+
+/// Decrypts with payload `index`, under SERVICE's other spelling, or
+/// (index 4) with the key file holding the same DEK.
+private func decryptWith(_ index: Int, chacha: Bool, value: [UInt8]) -> Ret {
+    let algorithm = chacha ? ALG_CHACHA : ALG_AES
+    if index == 4 {
+        return decrypt(algorithm, aad: [], value: value, wrappedFull)
+    }
+    return decryptWrapped(algorithm, payload: wrappedPayloads[index], aad: [], value: value, wrappedFull, service: .fuzzUpper)
+}
+
+private func runWrappedOp(_ op: WrappedOp) {
+    switch op {
+    case .roundTrip(let from, let to, let chacha, let plaintext):
+        let sealed = encryptWrapped(chacha ? ALG_CHACHA : ALG_AES, payload: wrappedPayloads[from], aad: [], plaintext: plaintext, wrappedFull)
+        checkAeadContract(sealed, wrappedFull, "encrypt_wrapped")
+        check(sealed.rc == OK, "encrypt_wrapped with payload \(from): \(statusName(sealed.rc))")
+        let opened = decryptWith(to, chacha: chacha, value: sealed.written)
+        checkAeadContract(opened, wrappedFull, "decrypt")
+        check(opened.rc == OK, "decrypt of this thread's own value with \(to): \(statusName(opened.rc))")
+        check(opened.written == plaintext, "another plaintext came back")
+    case .decryptGenuine(let with, let chacha):
+        let opened = decryptWith(with, chacha: chacha, value: wrappedValues[chacha ? 1 : 0])
+        check(opened.rc == OK, "the genuine value with \(with): \(statusName(opened.rc))")
+        check(opened.written == wrappedPlaintext, "the genuine value opened to another plaintext")
+    case .release(let index):
+        check(releaseWrapped(wrappedPayloads[index]) == OK, "hkdfguard_wrapped_key_release refused a genuine payload")
+    case .corrupted(let at, let xor):
+        var payload = wrappedPayloads[0]
+        payload[Int(at) % payload.count] ^= max(xor, 1)
+        let ret = encryptWrapped(ALG_AES, payload: payload, aad: [], plaintext: [0x78], wrappedFull)
+        checkAeadContract(ret, wrappedFull, "encrypt_wrapped")
+        let refusals: Set<Int32> = [PAYLOAD_MALFORMED, PAYLOAD_UNSUPPORTED, PAYLOAD_AUTH_FAILED, KEK_FINGERPRINT_MISMATCH]
+        check(refusals.contains(ret.rc), "a corrupted payload: \(statusName(ret.rc))")
+    case .sizeProbe(let length):
+        let plaintext = [UInt8](repeating: 0, count: Int(length))
+        let probe = Call(cap: 0, outNull: true)
+        let ret = encryptWrapped(ALG_AES, payload: wrappedPayloads[1], aad: [], plaintext: plaintext, probe)
+        check(ret.rc == BUFFER_TOO_SMALL, "a size probe: \(statusName(ret.rc))")
+        check(ret.outLen == Int32(valueLength(plaintext.count) + 1), "a size probe asked for \(ret.outLen.map(String.init) ?? "nothing")")
+    }
+}
+
+/// hkdfguard_encrypt_wrapped, hkdfguard_decrypt_wrapped and
+/// hkdfguard_wrapped_key_release from up to four threads at once, over four
+/// payloads of one DEK (four sessions) and its key file (a fifth): round
+/// trips, cross-decryption, releases racing calls that use the session, and
+/// corrupted payloads. A release ends a session under the calls using it,
+/// and none of them may fail or see another key.
+private func runWrappedThreads(_ data: [UInt8]) {
+    _ = aeadSetupOnce
+    _ = wrappedPayloads
+    _ = wrappedValues
+    bound()
+    var input = FuzzInput(data)
+    let threadCount = 1 + input.choice(maxWrappedThreads)
+    let threads = (0..<threadCount).map { _ in
+        (0..<input.choice(maxWrappedOps + 1)).map { _ in WrappedOp.decode(&input) }
+    }
+    DispatchQueue.concurrentPerform(iterations: threadCount) { index in
+        withNoPolicy { threads[index].forEach(runWrappedOp) }
+    }
+}
+
+private func wrappedThreadsSeeds() -> [NamedSeed] {
+    var seeds: [NamedSeed] = []
+    func add(_ name: String, _ threads: [[WrappedOp]]) {
+        seeds.append(NamedSeed(name) { seed in
+            seed.choice(threads.count - 1)
+            for ops in threads {
+                seed.choice(ops.count)
+                for op in ops { op.encode(seed) }
+            }
+        })
+    }
+    let trips: (Int) -> [WrappedOp] = { from in
+        (0..<10).map { .roundTrip(from: from, to: ($0 + from) % 5, chacha: $0 % 2 == 1, plaintext: [UInt8](repeating: UInt8($0), count: $0 * 5)) }
+    }
+    let releases: [WrappedOp] = (0..<12).map { .release($0 % 4) }
+    add("round-trips", [trips(0), trips(1), trips(2), trips(3)])
+    add("releases-racing-trips", [trips(0), releases, trips(0), releases])
+    add("genuine-values", [(0..<10).map { .decryptGenuine(with: $0 % 5, chacha: $0 % 2 == 0) }, releases])
+    add("corrupted", [(0..<12).map { .corrupted(at: UInt16($0 * 11), xor: 0x80) }, trips(1)])
+    add("size-probes", [[.sizeProbe(0), .sizeProbe(1), .sizeProbe(2), .sizeProbe(3), .sizeProbe(1000)], trips(2)])
+    add("one-thread", [trips(0) + releases + trips(3)])
+    return seeds
+}
+
+let wrappedThreadsTarget = FuzzTarget(name: "wrapped_threads", run: runWrappedThreads, seeds: wrappedThreadsSeeds)

@@ -468,12 +468,12 @@ func looksLikePlaintextDek(_ bytes: ArraySlice<UInt8>) -> Bool { // internal: te
     return seen & (hex | base64) == 1
 }
 
-/// Reads the wrapped payload stored at `path` — the 125-byte file the CLI's
+/// Reads the wrapped payload stored at `path` — the 133-byte file the CLI's
 /// `wrap` writes — validates it, and copies it to `out`, ready for
 /// `hkdfguard_unwrap_dek`. Never touches the keychain or the Secure
 /// Enclave, and never unwraps anything.
 ///
-/// `*outLen` is the capacity on entry. It is written only with 125: on
+/// `*outLen` is the capacity on entry. It is written only with 133: on
 /// success, and on `outputBufferTooSmall` (the required size, reported
 /// before the file is opened). Every other failure leaves it as the caller
 /// set it, as on Linux and as wrap and unwrap do. File contents are
@@ -504,7 +504,7 @@ private func openFileCore(
 ) -> Int32 {
     // Argument checks, before the file is
     // opened. As on Linux (and as wrap and unwrap do), `*out_len` is written
-    // only on success (125) and on buffer-too-small (the size to retry
+    // only on success (133) and on buffer-too-small (the size to retry
     // with); every other failure leaves it as the caller set it.
     guard let outLen else {
         return HKDFGuardStatus.invalidInputLength.rawValue
@@ -560,7 +560,7 @@ private func openFileCore(
 /// Which file a key file path named when it was read: its device and inode.
 /// A session compares them at every refresh, so another file put at the
 /// path ends it even when its bytes are identical (spec §5.4).
-struct KeyFileID: Equatable, Sendable {
+struct KeyFileID: Hashable, Sendable {
     var device: dev_t
     var inode: ino_t
 }

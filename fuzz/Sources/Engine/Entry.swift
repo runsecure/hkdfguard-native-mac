@@ -30,6 +30,8 @@ let fuzzTargets: [FuzzTarget] = [
     envelopeTarget,
     deliveryKeyFileTarget,
     deliveryStateFileTarget,
+    decryptWrappedTarget,
+    wrappedThreadsTarget,
 ]
 
 /// Runs `body` with no production policy in effect, whatever this Mac has

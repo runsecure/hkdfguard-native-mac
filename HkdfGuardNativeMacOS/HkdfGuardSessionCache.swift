@@ -5,7 +5,10 @@
 //  Implicit sessions (docs/specs/aead-sessions-v1.md §5, §6): one per
 //  (caller identity, normalized service, key file path), holding that key
 //  file's DEK and K_chacha in a protected slot. The same design as hkdfguard-native-linux's
-//  src/aead/cache.rs, which is the reference.
+//  src/aead/cache.rs, which is the reference. Wrapped-key sessions (§16,
+//  ADR-0005) are the same, one per (caller identity, normalized service,
+//  payload bytes), in a map, a limit and slots of their own: a lookup of one
+//  kind never finds the other.
 //
 //  - Lookup: the caller's identity, read on every call (spec §5.1), the
 //    service, and the path bytes exactly as passed. A hit reads no file and
@@ -29,6 +32,7 @@
 //
 
 import Foundation
+import CryptoKit
 import os
 
 // MARK: - Results
@@ -110,12 +114,56 @@ func processRunsAs(_ identity: SessionIdentity) -> Bool {
 
 // MARK: - Sessions
 
-/// (caller identity, normalized service, path bytes exactly as passed):
-/// neither string holds a NUL, so the triple is unambiguous.
+/// Where a session's DEK comes from.
+enum SessionSource: Hashable, Sendable {
+    /// A key file (§5): its path's bytes exactly as passed.
+    case keyFile([UInt8])
+    /// A payload the caller passes (§16): its bytes, all of them. The map's
+    /// own key comparison is the byte-for-byte check §16.3 requires.
+    case payload([UInt8])
+}
+
+/// The working directory's device and inode, for a relative path's session
+/// key. Zeroes if it can't be read: no session is ever opened under them,
+/// since reading the key file then fails too (it resolves the path from the
+/// same directory).
+func workingDirectoryID() -> KeyFileID {
+    var info = stat()
+    #if DEBUG || HKDFGUARD_FUZZING
+    if WorkingDirectoryTestSeam.unreadable { return KeyFileID(device: 0, inode: 0) }
+    #endif
+    guard stat(".", &info) == 0 else { return KeyFileID(device: 0, inode: 0) }
+    return KeyFileID(device: info.st_dev, inode: info.st_ino)
+}
+
+/// (caller identity, normalized service, key file path or payload bytes),
+/// and for a relative key file path the working directory it is relative
+/// to (spec §5.1): the same spelling names another file once the process
+/// has changed directory, and must then find another session, never the
+/// DEK of the file it named before.
 struct SessionCacheKey: Hashable, Sendable {
     let identity: SessionIdentity
     let service: String
-    let path: [UInt8]
+    let source: SessionSource
+    /// The working directory's device and inode, for a relative path only:
+    /// one `stat(".")`, made when the key is built.
+    let directory: KeyFileID?
+
+    init(identity: SessionIdentity, service: String, source: SessionSource) {
+        self.identity = identity
+        self.service = service
+        self.source = source
+        if case .keyFile(let path) = source, path.first != UInt8(ascii: "/") {
+            self.directory = workingDirectoryID()
+        } else {
+            self.directory = nil
+        }
+    }
+
+    var isWrapped: Bool {
+        if case .payload = source { return true }
+        return false
+    }
 }
 
 enum SessionStatus: Sendable {
@@ -132,9 +180,16 @@ final class Session: @unchecked Sendable {
     /// Who opened it (spec §5.1): its only user, and whom refreshes check for.
     var identity: SessionIdentity { key.identity }
     var service: String { key.service }
-    var path: [UInt8] { key.path }
-    /// The path, NUL-terminated, for each read of the key file.
-    let pathCString: [CChar]
+    var isWrapped: Bool { key.isWrapped }
+    /// The key file's path, NUL-terminated, for each read of it; nil for a
+    /// wrapped-key session, which has no file.
+    let pathCString: [CChar]?
+    /// How its audit records name it: the key file, or the payload's hash.
+    let auditSource: AuditKeySource
+    /// The payload's authenticated `dek_created_at` (spec §17.1). Fixed: a
+    /// refresh reveals the same payload, and a changed key file ends the
+    /// session.
+    let dekCreatedAt: UInt64
     let slot: SessionSlot
     /// Recorded in event 1008; read by the tests.
     let memoryProtection: UInt32
@@ -152,10 +207,15 @@ final class Session: @unchecked Sendable {
     var lastReveal: UInt64
     var refreshNs: UInt64
     var maxFailures: UInt32
+    /// The age limits from the policy read at open or by the last
+    /// successful refresh (spec §17.4).
+    var ages: DekAgeLimits
 
     // MARK: The refresher's state, guarded by `schedule`.
     let schedule = PThreadMutex()
-    /// The key file's bytes and identity at open, for change detection.
+    /// The payload the session reveals from -- the key file's bytes at open,
+    /// for change detection, or the caller's payload -- and the key file's
+    /// identity at open.
     var payload: Data
     var fileID: KeyFileID
     var nextDue: UInt64
@@ -184,9 +244,19 @@ final class Session: @unchecked Sendable {
     private var authLast: UInt64?
 
     fileprivate init(key: SessionCacheKey, slot: SessionSlot, memoryProtection: UInt32, commit: [UInt8],
-                     budgets: [EncryptionBudget], payload: Data, fileID: KeyFileID, settings: SessionPolicy, start: UInt64) {
+                     budgets: [EncryptionBudget], payload: Data, fileID: KeyFileID, dekCreatedAt: UInt64,
+                     settings: SessionPolicy, start: UInt64) {
         self.key = key
-        self.pathCString = key.path.map { CChar(bitPattern: $0) } + [0]
+        switch key.source {
+        case .keyFile(let path):
+            self.pathCString = path.map { CChar(bitPattern: $0) } + [0]
+            self.auditSource = .keyFile(path)
+        case .payload:
+            self.pathCString = nil
+            self.auditSource = .payload(sha256: Data(SHA256.hash(data: payload)))
+        }
+        self.dekCreatedAt = dekCreatedAt
+        self.ages = settings.ages
         self.slot = slot
         self.memoryProtection = memoryProtection
         self.commit = commit
@@ -291,7 +361,7 @@ final class Session: @unchecked Sendable {
         keys.unlock()
         let (count, last) = failureState
         auditAsSession {
-            auditSessionSuspended(op, service: service, keyFile: path, reason: .expired,
+            auditSessionSuspended(op, service: service, source: auditSource, reason: .expired,
                                   failures: count, lastResult: sessionResultName(last))
         }
     }
@@ -319,7 +389,7 @@ final class Session: @unchecked Sendable {
         status = .suspended
         keys.unlock()
         auditAsSession {
-            auditSessionSuspended(.sessionRefresh, service: service, keyFile: path, reason: .refreshFailures,
+            auditSessionSuspended(.sessionRefresh, service: service, source: auditSource, reason: .refreshFailures,
                                   failures: count, lastResult: sessionResultName(code))
         }
     }
@@ -351,7 +421,7 @@ final class Session: @unchecked Sendable {
             return authPending
         }
         if let failures = report {
-            auditDecryptAuthFailures(service: service, keyFile: path, algorithm: algorithm.name, failures: failures)
+            auditDecryptAuthFailures(service: service, source: auditSource, algorithm: algorithm.name, failures: failures)
         }
     }
 }
@@ -397,19 +467,33 @@ private final class SessionOpening: @unchecked Sendable {
 }
 
 final class SessionCache: @unchecked Sendable {
-    // @unchecked: `entries` is guarded by `entriesLock`, `slabValue` by
-    // `slabLock`; the rest never change.
+    // @unchecked: `entries` and `wrapped` are guarded by `entriesLock`,
+    // `slabValue` by `slabLock`; the rest never change.
 
     let generation: UInt64
     private let entriesLock = PThreadMutex()
+    /// Key-file sessions (§5).
     private var entries: [SessionCacheKey: SessionEntry] = [:]
+    /// Wrapped-key sessions (§16), counted apart from `entries` (§16.7).
+    private var wrapped: [SessionCacheKey: SessionEntry] = [:]
     private let slabLock = PThreadMutex()
     private var slabValue: SessionSlab?
+    /// Wrapped-key sessions' slots (§16.8), mapped as they are needed.
+    /// Wrapped-key sessions' slots (§16.8). Replaced only by
+    /// `dropSlabForTests`; guarded by `slabLock`.
+    private var chunksValue = WrappedSlotChunks()
+    var chunks: WrappedSlotChunks { slabLock.withLock { chunksValue } }
     let budgets = EncryptionBudgets()
     let refresher = SessionRefresher()
 
     fileprivate init(generation: UInt64) {
         self.generation = generation
+    }
+
+    /// The map sessions of `key`'s kind live in. The caller holds
+    /// `entriesLock`.
+    private func withMap<T>(_ wrappedKind: Bool, _ body: (inout [SessionCacheKey: SessionEntry]) -> T) -> T {
+        wrappedKind ? body(&wrapped) : body(&entries)
     }
 
     /// This process's slab, mapped on first use.
@@ -433,31 +517,69 @@ final class SessionCache: @unchecked Sendable {
     /// The open sessions, for the refresher.
     func openSessions() -> [Session] {
         entriesLock.withLock {
-            entries.values.compactMap {
+            (Array(entries.values) + Array(wrapped.values)).compactMap {
                 if case .open(let session) = $0 { return session }
                 return nil
             }
         }
     }
 
-    /// Ends `session` (idle, or its key file changed): out of the cache, keys
-    /// wiped. The next call for its pair opens a new session.
+    /// Ends `session` (idle, released, past an age limit, or its key file
+    /// changed): out of the cache, keys wiped. The next call for its key
+    /// opens a new session.
     func end(_ session: Session) {
         entriesLock.withLock {
-            if case .open(let current) = entries[session.key], current === session {
-                entries.removeValue(forKey: session.key)
+            withMap(session.isWrapped) { map in
+                if case .open(let current) = map[session.key], current === session {
+                    map.removeValue(forKey: session.key)
+                }
             }
         }
         session.endRemoved()
     }
 
+    /// Ends the caller's wrapped-key session for `key`, if there is one
+    /// (§16.2.4): out of the cache, then waits for the calls using it and
+    /// wipes it. Never waits for a refresh attempt: one in flight is
+    /// abandoned, and the slot freed when it returns. A session being
+    /// opened is waited for, then ended, so that once release returns no
+    /// session for the payload holds its keys.
+    func release(_ key: SessionCacheKey) {
+        let found = entriesLock.withLock { wrapped[key] }
+        switch found {
+        case .open(let session):
+            end(session)
+        case .opening(let opening):
+            if let session = opening.wait().session {
+                end(session)
+            }
+        case nil:
+            return
+        }
+    }
+
+    /// A call found `session`'s DEK refused by an age limit (§17.4): past
+    /// `PayloadMaxAgeSeconds` (or future-dated) ends the session, as
+    /// idleness does, so the next call reopens it and that open is refused;
+    /// past only the encrypt limit refuses the encrypt and keeps the
+    /// session. Returns the call's status code.
+    func refuseByAge(_ op: AuditOp, _ session: Session, _ ages: DekAgeLimits, _ refusal: DekAgeRefusal) -> Int32 {
+        let ended = refusal != .encryptAge
+        if ended {
+            end(session)
+        }
+        return refuseDekByAge(DekAgeRefused(op: op, service: session.service, source: session.auditSource,
+                                            payload: session.schedule.withLock { session.payload },
+                                            dekCreatedAt: session.dekCreatedAt, sessionEnded: ended), ages, refusal)
+    }
+
     /// The session for `key`, opened on this thread if there is none (spec
-    /// §5.2). Returns an active, suspended or (rarely, just ended) session;
-    /// the caller checks its state under its key lock.
+    /// §5.2, §16.4). Returns an active, suspended or (rarely, just ended)
+    /// session; the caller checks its state under its key lock.
     func findOrOpen(_ op: AuditOp, _ key: SessionCacheKey) -> (status: Int32, session: Session?) {
         while true {
             let now = sessionClockNow()
-            let found = entriesLock.withLock { entries[key] }
+            let found = entriesLock.withLock { withMap(key.isWrapped) { $0[key] } }
             switch found {
             case .open(let session):
                 guard session.touchUnlessIdle(now) else {
@@ -488,25 +610,27 @@ final class SessionCache: @unchecked Sendable {
                 return (HKDFGuardStatus.policyInvalid.rawValue, nil)
             }
 
-            // Claim the pair, ending idle sessions first so they hold no place.
+            // Claim the key, ending idle sessions of its kind first so they
+            // hold no place. Each kind counts only its own (§16.7).
+            let limit = Int(key.isWrapped ? settings.maxWrappedSessions : settings.maxSessions)
             let opening = SessionOpening()
-            let claim = entriesLock.withLock { () -> (claimed: Bool, full: Bool, evicted: [Session]) in
-                guard entries[key] == nil else {
+            let claim = entriesLock.withLock { withMap(key.isWrapped) { map -> (claimed: Bool, full: Bool, evicted: [Session]) in
+                guard map[key] == nil else {
                     return (false, false, [])
                 }
                 var evicted: [Session] = []
-                for (entryKey, entry) in entries {
+                for (entryKey, entry) in map {
                     if case .open(let session) = entry, session.isIdle(start) {
-                        entries.removeValue(forKey: entryKey)
+                        map.removeValue(forKey: entryKey)
                         evicted.append(session)
                     }
                 }
-                guard entries.count < Int(settings.maxSessions) else {
+                guard map.count < limit else {
                     return (false, true, evicted)
                 }
-                entries[key] = .opening(opening)
+                map[key] = .opening(opening)
                 return (true, false, evicted)
-            }
+            } }
             for session in claim.evicted {
                 session.endRemoved()
             }
@@ -519,10 +643,12 @@ final class SessionCache: @unchecked Sendable {
 
             let (status, session) = revealNew(op, key, settings: settings, start: start)
             entriesLock.withLock {
-                if let session {
-                    entries[key] = .open(session)
-                } else {
-                    entries.removeValue(forKey: key)
+                withMap(key.isWrapped) { map in
+                    if let session {
+                        map[key] = .open(session)
+                    } else {
+                        map.removeValue(forKey: key)
+                    }
                 }
             }
             opening.finish(status, session)
@@ -533,37 +659,89 @@ final class SessionCache: @unchecked Sendable {
         }
     }
 
-    /// Spec §5.2 steps 3-8 for a new session.
+    /// The payload a new session reveals from, and its key file's identity:
+    /// the key file read with every check `hkdfguard_open_file` makes, or
+    /// the caller's payload, with every structural check unwrap makes
+    /// before any memory is taken or key reached (§16.4 step 3).
+    private func sessionPayload(_ op: AuditOp, _ key: SessionCacheKey) -> (status: Int32, payload: Data?, fileID: KeyFileID) {
+        switch key.source {
+        case .keyFile(let path):
+            let pathCString = path.map { CChar(bitPattern: $0) } + [0]
+            return readSessionKeyFile(op, path: pathCString, pathBytes: path)
+        case .payload(let bytes):
+            let none = KeyFileID(device: 0, inode: 0)
+            let code: HKDFGuardStatus
+            if bytes.count != hkdfguardWrappedLength {
+                code = .payloadMalformed
+            } else if KEKSuite(rawValue: bytes[hkdfguardSuiteIdOffset]) == nil {
+                code = .unsupportedCiphersuite
+            } else {
+                return (HKDFGuardStatus.success.rawValue, Data(bytes), none)
+            }
+            sessionLog.error("\(op.rawValue, privacy: .public) was given a payload for service \"\(key.service, privacy: .public)\" that is not one: \(code.auditName, privacy: .public)")
+            auditOperationFailed(op, service: key.service, code: code.rawValue)
+            return (code.rawValue, nil, none)
+        }
+    }
+
+    /// Spec §5.2 steps 3-8 for a new session; §16.4 for a wrapped-key one.
     private func revealNew(_ op: AuditOp, _ key: SessionCacheKey, settings: SessionPolicy, start: UInt64) -> (status: Int32, session: Session?) {
-        let pathCString = key.path.map { CChar(bitPattern: $0) } + [0]
-        let (readStatus, maybePayload, fileID) = readSessionKeyFile(op, path: pathCString, pathBytes: key.path)
+        #if DEBUG || HKDFGUARD_FUZZING
+        SessionTestSeams.maybeHoldOpen()
+        #endif
+        let (readStatus, maybePayload, fileID) = sessionPayload(op, key)
         guard var payload = maybePayload else {
             return (readStatus, nil)
         }
         defer { secureZero(&payload) }
+        let source: AuditKeySource
+        switch key.source {
+        case .keyFile(let path): source = .keyFile(path)
+        case .payload: source = .payload(sha256: Data(SHA256.hash(data: payload)))
+        }
 
+        // Protected memory: the slab always (its header holds the process
+        // keys); a wrapped-key session's slot is in a chunk (§16.8), mapped
+        // now if every mapped one is full.
         let (slabStatus, maybeSlab) = slab()
         guard let slab = maybeSlab else {
             auditOperationFailed(op, service: key.service, code: slabStatus.rawValue)
             return (slabStatus.rawValue, nil)
         }
-        if !slab.isLocked, let reason = slab.lockIntoRAM() {
+        let (slotStatus, maybeSlot, slotSlab): (HKDFGuardStatus, SessionSlot?, SessionSlab?) =
+            key.isWrapped ? chunks.allocate() : (.sessionLimitReached, slab.allocate(), slab)
+        guard let slot = maybeSlot, let slotSlab else {
+            if slotStatus != .sessionLimitReached {
+                auditOperationFailed(op, service: key.service, code: slotStatus.rawValue)
+            }
+            return (slotStatus.rawValue, nil)
+        }
+        for memory in [slab, slotSlab] where !memory.isLocked {
+            guard let reason = memory.lockIntoRAM() else { continue }
             if settings.requireLockedMemory {
                 sessionLog.error("refusing to open a session for service \"\(key.service, privacy: .public)\": its keys could not be locked into RAM (mlock: \(reason, privacy: .public)); set SessionRequireLockedMemory false to allow it")
                 auditOperationFailed(op, service: key.service, code: HKDFGuardStatus.memoryProtectionFailed.rawValue)
                 return (HKDFGuardStatus.memoryProtectionFailed.rawValue, nil)
             }
-            auditSessionMemoryUnlocked(op, service: key.service, keyFile: key.path, reason: reason)
-        }
-        guard let slot = slab.allocate() else {
-            return (HKDFGuardStatus.sessionLimitReached.rawValue, nil)
+            auditSessionMemoryUnlocked(op, service: key.service, source: source, reason: reason)
         }
 
-        let revealStatus = revealIntoSlot(slot, region: 0, service: key.service, payload: payload)
+        var dekCreatedAt: UInt64 = 0
+        let revealStatus = revealIntoSlot(slot, region: 0, service: key.service, payload: payload) { createdAt in
+            dekCreatedAt = createdAt
+            return HKDFGuardStatus.success.rawValue
+        }
         guard revealStatus == HKDFGuardStatus.success.rawValue else {
             sessionLog.error("\(op.rawValue, privacy: .public) could not reveal the DEK for service \"\(key.service, privacy: .public)\": \(sessionResultName(revealStatus), privacy: .public)")
             auditOperationFailed(op, service: key.service, code: revealStatus)
             return (revealStatus, nil) // `slot` wipes itself and goes back to the slab
+        }
+        // The age limits (§17.4): an expired DEK is never cached. The
+        // encrypt limit is the call's to apply, once the session is open.
+        if let refusal = dekAgeRefusal(settings.ages, createdAt: dekCreatedAt, encrypt: false) {
+            slot.wipe(0)
+            return (refuseDekByAge(DekAgeRefused(op: op, service: key.service, source: source, payload: payload,
+                                                 dekCreatedAt: dekCreatedAt, sessionEnded: false), settings.ages, refusal), nil)
         }
         let dek = UnsafeRawBufferPointer(start: slot.dek(0), count: 32)
         let chacha = UnsafeRawBufferPointer(start: slot.chacha(0), count: 32)
@@ -572,14 +750,15 @@ final class SessionCache: @unchecked Sendable {
             self.budgets.budget(for: hmacSHA256(key: slab.budgetKey, message: dek)),
             self.budgets.budget(for: hmacSHA256(key: slab.budgetKey, message: chacha)),
         ]
-        let memoryProtection = slab.protectionBits
+        // Locked only when both the slot's memory and the header's are.
+        let memoryProtection = slab.isLocked ? slotSlab.protectionBits : slotSlab.protectionBits & ~SessionMemoryProtection.locked
 
         auditSessionOpened(AuditSessionOpened(
-            op: op, service: key.service, keyFile: key.path, payload: payload,
+            op: op, service: key.service, source: source, payload: payload,
             refreshSeconds: settings.refreshSeconds, maxRefreshFailures: settings.maxRefreshFailures,
             idleSeconds: settings.idleSeconds, memoryProtection: memoryProtection))
         let session = Session(key: key, slot: slot, memoryProtection: memoryProtection, commit: commit, budgets: budgets,
-                              payload: Data(payload), fileID: fileID, settings: settings, start: start)
+                              payload: Data(payload), fileID: fileID, dekCreatedAt: dekCreatedAt, settings: settings, start: start)
         return (HKDFGuardStatus.success.rawValue, session)
     }
 
@@ -588,8 +767,11 @@ final class SessionCache: @unchecked Sendable {
     /// next test. The slab is kept, so locked memory isn't mapped again.
     func resetForTests() {
         let all = entriesLock.withLock { () -> [SessionEntry] in
-            defer { entries.removeAll() }
-            return Array(entries.values)
+            defer {
+                entries.removeAll()
+                wrapped.removeAll()
+            }
+            return Array(entries.values) + Array(wrapped.values)
         }
         for entry in all {
             if case .open(let session) = entry {
@@ -599,18 +781,28 @@ final class SessionCache: @unchecked Sendable {
         budgets.removeAllForTests()
     }
 
-    /// Forgets the slab, after `resetForTests`, so the next open maps (and
-    /// tries to lock) a new one. Slots still held keep the old one alive.
+    /// Forgets the slab and the wrapped-key chunks, after `resetForTests`,
+    /// so the next open maps (and tries to lock) new ones. Slots still held keep the old one alive.
     func dropSlabForTests() {
-        slabLock.withLock { slabValue = nil }
+        slabLock.withLock {
+            slabValue = nil
+            chunksValue = WrappedSlotChunks()
+        }
     }
 
     /// The session for a pair, if open, without touching it: the calling
     /// thread's identity's, as a call would look it up.
     func peekForTests(service: String, path: String) -> Session? {
+        peekForTests(service: service, source: .keyFile(Array(path.utf8)))
+    }
+
+    /// The caller's session for a key file or payload, if open, without
+    /// touching it.
+    func peekForTests(service: String, source: SessionSource) -> Session? {
         guard let identity = SessionIdentity.current() else { return nil }
+        let key = SessionCacheKey(identity: identity, service: service, source: source)
         return entriesLock.withLock {
-            if case .open(let session) = entries[SessionCacheKey(identity: identity, service: service, path: Array(path.utf8))] {
+            if case .open(let session) = withMap(key.isWrapped, { $0[key] }) {
                 return session
             }
             return nil
@@ -619,6 +811,16 @@ final class SessionCache: @unchecked Sendable {
 
     var countForTests: Int {
         entriesLock.withLock { entries.count }
+    }
+
+    var wrappedCountForTests: Int {
+        entriesLock.withLock { wrapped.count }
+    }
+
+    /// Whether `address ..< address + count` lies wholly inside the slab or
+    /// one wrapped-key chunk: the reveal-path probe's test.
+    func protectedMemoryContains(_ address: UnsafeRawPointer, count: Int) -> Bool {
+        (existingSlab?.contains(address, count: count) ?? false) || chunks.contains(address, count: count)
     }
     #endif
 }
@@ -656,7 +858,11 @@ func readSessionKeyFile(_ op: AuditOp, path: [CChar], pathBytes: [UInt8]) -> (st
 /// wrapping key as `SymmetricKey`, `AES.GCM.open`'s plaintext `Data` (wiped
 /// at once), the HMAC's key and output -- are the documented uncontrolled
 /// copies (README, "Encrypt and decrypt: reveal path").
-func revealIntoSlot(_ slot: SessionSlot, region: Int, service: String, payload: Data) -> Int32 {
+///
+/// `admit` is told the payload's authenticated `dek_created_at` before the
+/// DEK reaches the region (see `revealDek`).
+func revealIntoSlot(_ slot: SessionSlot, region: Int, service: String, payload: Data,
+                    admit: @escaping (UInt64) -> Int32) -> Int32 {
     let dek = slot.dek(region)
     #if DEBUG || HKDFGUARD_FUZZING
     SessionTestSeams.noteReveal()
@@ -671,7 +877,7 @@ func revealIntoSlot(_ slot: SessionSlot, region: Int, service: String, payload: 
     #else
     let observe: ((UnsafeRawPointer, Int) -> Void)? = nil
     #endif
-    let status = revealDek(service: service, payload: payload, into: dek, observe: observe)
+    let status = revealDek(service: service, payload: payload, into: dek, observe: observe, admit: admit)
     guard status == HKDFGuardStatus.success.rawValue else {
         slot.wipe(region)
         return status

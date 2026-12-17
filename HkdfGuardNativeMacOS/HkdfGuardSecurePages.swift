@@ -52,6 +52,11 @@ enum SessionMemoryProtection {
 /// fill a 16 KiB page with the header): a session that has ended keeps its
 /// slot until a refresh attempt still running for it returns, since that
 /// attempt writes into the slot's staging region.
+///
+/// Wrapped-key sessions (spec §16.8) have slots of their own in chunks
+/// (`makeChunk`, `WrappedSlotChunks`): one page each, with every block a
+/// slot and no header, the same protections, mapped and locked one at a
+/// time as sessions open.
 final class SessionSlab: @unchecked Sendable {
     // @unchecked: the mapping's address and size never change after init;
     // `locked` and the free list are guarded by `lock`; the bytes themselves
@@ -70,17 +75,36 @@ final class SessionSlab: @unchecked Sendable {
 
     private let lock = PThreadMutex()
     private var lockedState = false // guarded by `lock`
-    private var free: [Int] // guarded by `lock`; slot indices 1...slotCount
+    private var free: [Int] // guarded by `lock`; slot indices 1...slotCount (a chunk's: 0..<its block count)
 
     /// Maps a slab and fills its header, or returns the status to fail the
     /// open with: MEMORY_PROTECTION_FAILED if the pages can't be mapped,
     /// guarded or kept from a child; CRYPTO_ERROR if the RNG fails.
     static func make() -> (status: HKDFGuardStatus, slab: SessionSlab?) {
-        let page = Int(getpagesize())
-        guard page > 0 else {
+        guard let slab = map(bytes: blockSize * (slotCount + 1), slots: Array((1...slotCount).reversed())) else {
             return (.memoryProtectionFailed, nil)
         }
-        let needed = blockSize * (slotCount + 1)
+        // The header's two process keys, straight from the RNG into the slab.
+        guard SecRandomCopyBytes(kSecRandomDefault, 64, slab.base) == errSecSuccess else {
+            return (.encryptionFailed, nil) // the slab is wiped and unmapped as it goes
+        }
+        return (.success, slab)
+    }
+
+    /// The slots one wrapped-key chunk holds: a page of them.
+    static var chunkSlotCount: Int { max(Int(getpagesize()), blockSize) / blockSize }
+
+    /// Maps one wrapped-key chunk: a page of slots, no header. nil when it
+    /// can't be mapped, guarded or kept from a child.
+    static func makeChunk() -> SessionSlab? {
+        map(bytes: blockSize * chunkSlotCount, slots: Array((0..<chunkSlotCount).reversed()))
+    }
+
+    private static func map(bytes needed: Int, slots: [Int]) -> SessionSlab? {
+        let page = Int(getpagesize())
+        guard page > 0 else {
+            return nil
+        }
         let usable = (needed + page - 1) / page * page
         let total = usable + 2 * page
         // In a child forked without exec, libsystem_trace sets its state up
@@ -91,9 +115,15 @@ final class SessionSlab: @unchecked Sendable {
         // that has logged already it costs nothing.
         _ = OSLog(subsystem: "com.hkdfguard", category: "session").isEnabled(type: .error)
         let raw = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        guard let raw, raw != MAP_FAILED else {
+        #if DEBUG || HKDFGUARD_FUZZING
+        let mapped = SessionTestSeams.mapFails ? MAP_FAILED : raw
+        #else
+        let mapped = raw
+        #endif
+        guard let mapped, mapped != MAP_FAILED, let raw else {
+            if let raw, raw != MAP_FAILED { munmap(raw, total) }
             machineLog.error("hkdfguard: could not map session key memory (mmap: \(String(cString: strerror(errno)), privacy: .public))")
-            return (.memoryProtectionFailed, nil)
+            return nil
         }
         let guardsSet = mprotect(raw, page, PROT_NONE) == 0
             && mprotect(raw + page + usable, page, PROT_NONE) == 0
@@ -102,22 +132,17 @@ final class SessionSlab: @unchecked Sendable {
         guard guardsSet, notInherited else {
             machineLog.error("hkdfguard: could not protect session key memory (\(guardsSet ? "minherit" : "mprotect", privacy: .public): \(String(cString: strerror(errno)), privacy: .public))")
             munmap(raw, total)
-            return (.memoryProtectionFailed, nil)
+            return nil
         }
-        let slab = SessionSlab(mapping: raw, mappingLength: total, base: raw + page, length: usable)
-        // The header's two process keys, straight from the RNG into the slab.
-        guard SecRandomCopyBytes(kSecRandomDefault, 64, slab.base) == errSecSuccess else {
-            return (.encryptionFailed, nil) // the slab is wiped and unmapped as it goes
-        }
-        return (.success, slab)
+        return SessionSlab(mapping: raw, mappingLength: total, base: raw + page, length: usable, slots: slots)
     }
 
-    private init(mapping: UnsafeMutableRawPointer, mappingLength: Int, base: UnsafeMutableRawPointer, length: Int) {
+    private init(mapping: UnsafeMutableRawPointer, mappingLength: Int, base: UnsafeMutableRawPointer, length: Int, slots: [Int]) {
         self.mapping = mapping
         self.mappingLength = mappingLength
         self.base = base
         self.length = length
-        self.free = Array((1...Self.slotCount).reversed())
+        self.free = slots
     }
 
     /// Never runs for a slab a forked child inherited: VM_INHERIT_NONE left
@@ -165,7 +190,7 @@ final class SessionSlab: @unchecked Sendable {
         (isLocked ? SessionMemoryProtection.locked : 0) | SessionMemoryProtection.noFork | SessionMemoryProtection.guardPages
     }
 
-    /// A free slot, or nil when all 127 are in use.
+    /// A free slot, or nil when all are in use.
     func allocate() -> SessionSlot? {
         lock.withLock {
             guard let index = free.popLast() else { return nil }
@@ -185,6 +210,56 @@ final class SessionSlab: @unchecked Sendable {
         let start = UInt(bitPattern: base)
         let a = UInt(bitPattern: address)
         return a >= start && count >= 0 && a + UInt(count) <= start + UInt(length)
+    }
+}
+
+/// Wrapped-key sessions' slots (spec §16.8): chunks, each a page-sized
+/// `SessionSlab`, mapped as sessions need them, never moved and never
+/// unmapped while their cache lives (a forked child abandons them with it),
+/// up to twice the `SessionMaxWrappedSessions` ceiling of 256 -- for the
+/// reason the key-file slab has twice its ceiling. A process that never
+/// opens a wrapped-key session maps none.
+final class WrappedSlotChunks: @unchecked Sendable {
+    // @unchecked: `chunks` is guarded by `lock`.
+    private let lock = PThreadMutex()
+    private var chunks: [SessionSlab] = []
+
+    /// Twice the ceiling, in whole chunks.
+    static var maxChunks: Int {
+        let slots = 2 * Int(SessionPolicy.wrappedSessionsRange.upperBound)
+        return (slots + SessionSlab.chunkSlotCount - 1) / SessionSlab.chunkSlotCount
+    }
+
+    /// A free slot and the chunk it is in, whose lock state the caller
+    /// checks: a freed slot in a mapped chunk first, else one in a new
+    /// chunk. SESSION_LIMIT_REACHED when every chunk is mapped and full;
+    /// MEMORY_PROTECTION_FAILED when a new one can't be mapped.
+    func allocate() -> (status: HKDFGuardStatus, slot: SessionSlot?, chunk: SessionSlab?) {
+        lock.withLock {
+            for chunk in chunks {
+                if let slot = chunk.allocate() {
+                    return (.success, slot, chunk)
+                }
+            }
+            guard chunks.count < Self.maxChunks else {
+                return (.sessionLimitReached, nil, nil)
+            }
+            guard let chunk = SessionSlab.makeChunk() else {
+                return (.memoryProtectionFailed, nil, nil)
+            }
+            chunks.append(chunk)
+            return (.success, chunk.allocate(), chunk)
+        }
+    }
+
+    /// How many chunks are mapped.
+    var mapped: Int {
+        lock.withLock { chunks.count }
+    }
+
+    /// Whether `address ..< address + count` lies wholly inside one chunk.
+    func contains(_ address: UnsafeRawPointer, count: Int) -> Bool {
+        lock.withLock { chunks.contains { $0.contains(address, count: count) } }
     }
 }
 

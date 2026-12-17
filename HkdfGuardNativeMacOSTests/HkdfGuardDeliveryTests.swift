@@ -1209,9 +1209,11 @@ struct HkdfGuardDeliveryCheckTests {
         }
         let entryPoints = Set(exported.filter { $0.hasPrefix("_hkdfguard.") })
         #expect(entryPoints == Set(["plaintext_allowed", "key_create", "key_rotate", "key_retire", "key_show", "remove_service",
-                                    "wrap_envelope", "commit", "abandon", "detail"].map { "_hkdfguard.delivery.\($0)" }))
+                                    "wrap_envelope", "commit", "abandon", "detail"].map { "_hkdfguard.delivery.\($0)" }
+                                   + ["_hkdfguard.rewrap.key_file", "_hkdfguard.rewrap.replaced"]))
         #expect(!header.contains("hkdfguard.delivery") && !header.contains("hkdfguard_delivery") && !header.contains("wrap_envelope"),
                 "the header declares a delivery function")
+        #expect(!header.contains("hkdfguard.rewrap"), "the header declares the command-line tool's rewrap entry points")
     }
 }
 
@@ -1519,7 +1521,7 @@ struct HkdfGuardDeliveryEnclaveTests {
             // Abandoned: the key file was never written, so the envelope stays deliverable.
             do {
                 let abandoned = try deliveryWrapEnvelope(service: service, envelopeBytes: envelope).get()
-                #expect(abandoned.payload.count == 125)
+                #expect(abandoned.payload.count == 133)
             }
             #expect(!FileManager.default.fileExists(atPath: fixture.statePath))
             #expect(HkdfGuardAuditTests.records(containing: "event=1015").filter { $0.contains("service=\"\(service)\"") }.isEmpty)

@@ -14,6 +14,28 @@
 
 import Foundation
 
+/// The frozen wall clock (`wallClockNow`), in seconds since the epoch, for
+/// the calls one test task makes; nil: the real one (spec §17.8's clock
+/// seam). Task-local, so a test in one suite can't date the payloads, or
+/// age the DEKs, of a test running beside it; refresh attempts, on threads
+/// of their own, always read the real clock.
+enum WallClockTestSeam {
+    @TaskLocal static var frozen: UInt64?
+}
+
+/// True: the working directory reads as unreadable for the calls one test
+/// task makes -- `stat(".")` and `getcwd` fail -- as when the directory a
+/// process is in has been removed or its permissions changed.
+enum WorkingDirectoryTestSeam {
+    @TaskLocal static var unreadable = false
+}
+
+/// Runs in `hkdfguard_rewrap_dek` between the unwrap and the wrap, for the
+/// calls one test task makes: what a KEK that changes in that moment does.
+enum RewrapTestSeam {
+    @TaskLocal static var beforeSeal: (@Sendable () -> Void)?
+}
+
 /// Every seam is process-wide: the session tests that use them run
 /// serialized, and nothing else in the test run opens a session.
 enum SessionTestSeams {
@@ -27,6 +49,8 @@ enum SessionTestSeams {
     nonisolated(unsafe) private static var manualValue = false
     nonisolated(unsafe) private static var failWithValue: Int32 = 0
     nonisolated(unsafe) private static var hangValue = false
+    nonisolated(unsafe) private static var holdOpensValue = false
+    nonisolated(unsafe) private static var heldOpenCount = 0
     nonisolated(unsafe) private static var hungCount = 0
     nonisolated(unsafe) private static var runningCount = 0
     nonisolated(unsafe) private static var substituteDekValue = false
@@ -37,6 +61,8 @@ enum SessionTestSeams {
     nonisolated(unsafe) private static var keks: [String: KEK] = [:]
     nonisolated(unsafe) private static var policyValue: PolicyLoad?
     nonisolated(unsafe) private static var identityValue: SessionIdentity?
+    nonisolated(unsafe) private static var mapFailsValue = false
+    nonisolated(unsafe) private static var rewrapPageValue: (address: UInt, count: Int)?
 
     // MARK: Clock
 
@@ -53,6 +79,7 @@ enum SessionTestSeams {
             clockValue = now + seconds * nanosecondsPerSecond
         }
     }
+
 
     // MARK: Policy
 
@@ -110,6 +137,23 @@ enum SessionTestSeams {
         set { lock.withLock { lockFailsValue = newValue } }
     }
 
+    /// Mapping session key memory -- the slab, a wrapped-key chunk -- fails
+    /// from now on, as when the address space is exhausted.
+    static var mapFails: Bool {
+        get { lock.withLock { mapFailsValue } }
+        set { lock.withLock { mapFailsValue = newValue } }
+    }
+
+    /// Where the last re-wrap's protected page was: the reveal-path probe
+    /// for `hkdfguard_rewrap_dek` (spec §17.8).
+    static func noteRewrapPage(_ address: UInt, count: Int) {
+        lock.withLock { rewrapPageValue = (address, count) }
+    }
+
+    static var rewrapPage: (address: UInt, count: Int)? {
+        lock.withLock { rewrapPageValue }
+    }
+
     /// Attempts started while this is on block until it is turned off;
     /// turning it off waits until every hung attempt has woken.
     static func setHang(_ on: Bool) {
@@ -130,6 +174,30 @@ enum SessionTestSeams {
                 changed.wait(lock)
             }
             hungCount -= 1
+        }
+    }
+
+    /// First opens started while this is on block, as the cache's opening
+    /// entry, until it is turned off: what a call that finds the session
+    /// still opening (release, a second caller) does is then observable.
+    static func setHoldOpens(_ on: Bool) {
+        lock.withLock {
+            holdOpensValue = on
+            changed.broadcast()
+        }
+    }
+
+    /// How many opens are held now.
+    static var heldOpens: Int { lock.withLock { heldOpenCount } }
+
+    static func maybeHoldOpen() {
+        lock.withLock {
+            guard holdOpensValue else { return }
+            heldOpenCount += 1
+            while holdOpensValue {
+                changed.wait(lock)
+            }
+            heldOpenCount -= 1
         }
     }
 

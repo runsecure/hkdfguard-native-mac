@@ -151,11 +151,39 @@ struct SessionPolicy: Equatable {
     /// `SessionRequireLockedMemory`: refuse to open a session whose keys
     /// can't be locked into RAM.
     var requireLockedMemory = true
+    /// `SessionMaxWrappedSessions`: most wrapped-key sessions per process
+    /// (spec §16.7), counted apart from `maxSessions`, 1-256.
+    var maxWrappedSessions: UInt32 = 16
+    /// The `Payload*` age limits (spec §17.3). Not session settings, but
+    /// read wherever they are -- every session open and refresh -- and by
+    /// unwrap and re-wrap.
+    var ages = DekAgeLimits()
 
     static let refreshRange: ClosedRange<UInt32> = 1...300
     static let failuresRange: ClosedRange<UInt32> = 0...100
     static let idleRange: ClosedRange<UInt32> = 1...86_400
     static let sessionsRange: ClosedRange<UInt32> = 1...64
+    static let wrappedSessionsRange: ClosedRange<UInt32> = 1...256
+}
+
+/// How old a DEK may be (docs/specs/aead-sessions-v1.md §17.3, ADR-0005
+/// decision 11): Linux's `[payloads]` table. Both absent by default (no
+/// limit). They apply to DEK payloads only -- key files, wrapped-key
+/// sessions, unwrap and re-wrap.
+struct DekAgeLimits: Equatable, Sendable {
+    /// `PayloadEncryptMaxAgeSeconds`: a DEK older than this can't encrypt
+    /// (KEY_ROTATION_REQUIRED); it still decrypts.
+    var encryptMaxAge: UInt64?
+    /// `PayloadMaxAgeSeconds`: a DEK older than this can't be used at all
+    /// (PAYLOAD_EXPIRED).
+    var maxAge: UInt64?
+
+    /// 60 seconds to ten years.
+    static let range: ClosedRange<UInt32> = 60...315_360_000
+
+    /// Whether either limit is set. With neither, `dek_created_at` is
+    /// recorded and reported, never checked.
+    var any: Bool { encryptMaxAge != nil || maxAge != nil }
 }
 
 /// The session policy in effect; nil when the policy is invalid, in which
@@ -169,6 +197,23 @@ func currentSessionPolicy() -> SessionPolicy? {
     let load = currentMachinePolicy()
     #endif
     switch load {
+    case .none:
+        return SessionPolicy()
+    case .invalid:
+        return nil
+    case .loaded(let policy):
+        return policy.sessions
+    }
+}
+
+/// The session settings a call outside any session reads --
+/// `hkdfguard_unwrap_dek`'s and `hkdfguard_rewrap_dek`'s age limits, and
+/// re-wrapping's memory rule -- from the machine policy (within the call's
+/// snapshot), or nil when it is invalid. Unlike `currentSessionPolicy`, not
+/// the sessions' own process-wide test seam: tests override it per task,
+/// through `MachineScopeTestOverrides.policy`.
+func currentPayloadPolicy() -> SessionPolicy? {
+    switch currentMachinePolicy() {
     case .none:
         return SessionPolicy()
     case .invalid:
@@ -280,7 +325,8 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
         let known: Set<String> = [
             "MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum",
             "SessionRefreshSeconds", "SessionMaxRefreshFailures", "SessionAllowFailOpen", "SessionIdleSeconds",
-            "SessionMaxSessions", "SessionRequireLockedMemory",
+            "SessionMaxSessions", "SessionRequireLockedMemory", "SessionMaxWrappedSessions",
+            "PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds",
             "DeliveryMaxEnvelopeLifetimeSeconds", "DeliveryClockSkewSeconds", "DeliveryRequireSigned",
             "DeliveryPinnedSigners",
         ]
@@ -383,8 +429,14 @@ private func parseSessionPolicy(_ values: [String: Any]) throws -> SessionPolicy
     if let i = try integer("SessionIdleSeconds", SessionPolicy.idleRange) { sessions.idleSeconds = i }
     if let m = try integer("SessionMaxSessions", SessionPolicy.sessionsRange) { sessions.maxSessions = m }
     if let lock = try boolean("SessionRequireLockedMemory") { sessions.requireLockedMemory = lock }
+    if let w = try integer("SessionMaxWrappedSessions", SessionPolicy.wrappedSessionsRange) { sessions.maxWrappedSessions = w }
     guard sessions.maxRefreshFailures > 0 || sessions.allowFailOpen else {
         throw PolicyError(reason: "SessionMaxRefreshFailures 0 (fail-open: keys are kept however many refreshes fail) needs SessionAllowFailOpen true")
+    }
+    sessions.ages.encryptMaxAge = try integer("PayloadEncryptMaxAgeSeconds", DekAgeLimits.range).map(UInt64.init)
+    sessions.ages.maxAge = try integer("PayloadMaxAgeSeconds", DekAgeLimits.range).map(UInt64.init)
+    if let encrypt = sessions.ages.encryptMaxAge, let max = sessions.ages.maxAge, encrypt > max {
+        throw PolicyError(reason: "PayloadEncryptMaxAgeSeconds (\(encrypt)) can't be greater than PayloadMaxAgeSeconds (\(max)): a DEK would expire before it had to be rotated")
     }
     return sessions
 }

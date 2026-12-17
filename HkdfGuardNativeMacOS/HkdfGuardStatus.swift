@@ -239,6 +239,19 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
     /// `SessionRequireLockedMemory` is true (the default).
     case memoryProtectionFailed = -118
 
+    /// HKDFGUARD_ERR_KEY_ROTATION_REQUIRED: the DEK is older than the
+    /// policy's `PayloadEncryptMaxAgeSeconds`; encrypt with a new DEK.
+    /// Decryption still works. Returned by `hkdfguard_encrypt` and
+    /// `hkdfguard_encrypt_wrapped` only (spec §17.4).
+    case keyRotationRequired = -119
+
+    /// HKDFGUARD_ERR_PAYLOAD_EXPIRED: the DEK is older than the policy's
+    /// `PayloadMaxAgeSeconds`, or dated more than 300 seconds in the future
+    /// while an age limit is set, and can't be used at all. Returned by
+    /// `hkdfguard_unwrap_dek`, `hkdfguard_rewrap_dek` and every encrypt and
+    /// decrypt (spec §17.4).
+    case payloadExpired = -120
+
     // MARK: Envelope delivery (-128..-143) — common to all platforms. No C
     // function returns any of these: they are the reason codes of the
     // command-line tool's `wrap --dek-envelope-*` and `delivery-key`
@@ -320,6 +333,8 @@ extension HKDFGuardStatus {
         case .ciphertextMalformed: return "ERR_CIPHERTEXT_MALFORMED"
         case .ciphertextAuthFailed: return "ERR_CIPHERTEXT_AUTH_FAILED"
         case .memoryProtectionFailed: return "ERR_MEMORY_PROTECTION_FAILED"
+        case .keyRotationRequired: return "ERR_KEY_ROTATION_REQUIRED"
+        case .payloadExpired: return "ERR_PAYLOAD_EXPIRED"
         case .deliveryUnsupported: return "ERR_DELIVERY_UNSUPPORTED"
         case .deliveryKeyNotFound: return "ERR_DELIVERY_KEY_NOT_FOUND"
         case .envelopeMalformed: return "ERR_ENVELOPE_MALFORMED"

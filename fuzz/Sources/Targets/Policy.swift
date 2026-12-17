@@ -46,15 +46,23 @@ private struct ExpectedPolicy {
     var securityAdminGroup: String?
     var deploymentAdminGroup: String?
     /// The `session` object of the report, by setting name: the defaults.
-    var integers = ["SessionRefreshSeconds": 60, "SessionMaxRefreshFailures": 3, "SessionIdleSeconds": 900, "SessionMaxSessions": 8]
+    var integers = ["SessionRefreshSeconds": 60, "SessionMaxRefreshFailures": 3, "SessionIdleSeconds": 900, "SessionMaxSessions": 8,
+                    "SessionMaxWrappedSessions": 16]
     var booleans = ["SessionAllowFailOpen": false, "SessionRequireLockedMemory": true]
+    /// The DEK age limits the policy sets: none by default, and reported
+    /// only when set.
+    var ages: [String: Int] = [:]
 }
 
 /// The integer settings and the range each must be in (hkdfguard.h).
 private let integerSettings: [(name: String, range: ClosedRange<Int64>)] = [
     ("SessionRefreshSeconds", 1...300), ("SessionMaxRefreshFailures", 0...100),
-    ("SessionIdleSeconds", 1...86_400), ("SessionMaxSessions", 1...64),
+    ("SessionIdleSeconds", 1...86_400), ("SessionMaxSessions", 1...64), ("SessionMaxWrappedSessions", 1...256),
 ]
+/// The DEK age limits (hkdfguard.h, "DEK age"): 60 seconds to ten years,
+/// and the encrypt limit no greater than the other.
+private let ageSettings = ["PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds"]
+private let ageRange: ClosedRange<Int64> = 60...315_360_000
 private let booleanSettings = ["SessionAllowFailOpen", "SessionRequireLockedMemory"]
 
 /// A property list <integer>: a number that is neither a boolean nor a
@@ -69,7 +77,7 @@ private func plistInteger(_ value: Any) -> Int64? {
 private func expectedPolicy(_ values: [String: Any]) -> ExpectedPolicy? {
     var policy = ExpectedPolicy()
     let known: Set<String> = Set(["MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum"]
-        + integerSettings.map(\.name) + booleanSettings)
+        + integerSettings.map(\.name) + booleanSettings + ageSettings)
     guard Set(values.keys).isSubset(of: known) else { return nil }
     if let raw = values["MachineServices"] {
         guard let table = raw as? [String: Any] else { return nil }
@@ -113,6 +121,13 @@ private func expectedPolicy(_ values: [String: Any]) -> ExpectedPolicy? {
             policy.booleans[name] = flag
         }
     }
+    for name in ageSettings {
+        if let raw = values[name] {
+            guard let value = plistInteger(raw), ageRange.contains(value) else { return nil }
+            policy.ages[name] = Int(value)
+        }
+    }
+    if let encrypt = policy.ages["PayloadEncryptMaxAgeSeconds"], let max = policy.ages["PayloadMaxAgeSeconds"], encrypt > max { return nil }
     // Fail-open has to be asked for twice.
     if policy.integers["SessionMaxRefreshFailures"] == 0 && policy.booleans["SessionAllowFailOpen"] != true { return nil }
     return policy
@@ -123,7 +138,8 @@ private func expectedPolicy(_ values: [String: Any]) -> ExpectedPolicy? {
 private let settingNames = ["MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum",
                             "machineServices", "RunnerGroup", "KekSuites", "",
                             "SessionRefreshSeconds", "SessionMaxRefreshFailures", "SessionAllowFailOpen", "SessionIdleSeconds",
-                            "SessionMaxSessions", "SessionRequireLockedMemory", "sessionRefreshSeconds", "SessionRefreshSecond"]
+                            "SessionMaxSessions", "SessionRequireLockedMemory", "sessionRefreshSeconds", "SessionRefreshSecond",
+                            "SessionMaxWrappedSessions", "PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds", "PayloadMaxAgeSecond"]
 private let stringValues = ["ML-KEM-1024", "P-256", "p-256", "ML-KEM-768", "_hkdfguard", "staff", "admin", "wheel", "-rf", "a.b-c_d", "",
                             SERVICE, SERVICE_UPPER, OTHER_SERVICE, "true"]
 private let serviceNames = [SERVICE, SERVICE_UPPER, OTHER_SERVICE, "com.example.app", "Com.Example.App", "..", ".hidden", "a..b", "a/b", ""]
@@ -136,7 +152,9 @@ private func text(_ input: inout FuzzInput, _ table: [String]) -> String {
 private func value(_ input: inout FuzzInput, depth: Int = 0) -> Any {
     switch input.choice(depth < 2 ? 12 : 9) {
     // Integers around the session settings' ranges, which an i16 mostly misses.
-    case 7 where depth >= 2, 10: return NSNumber(value: [0, 1, 2, 8, 60, 64, 65, 100, 101, 300, 301, 900, 86_400, 86_401][input.choice(14)])
+    case 7 where depth >= 2, 10:
+        let integers = [0, 1, 2, 8, 60, 64, 65, 100, 101, 300, 301, 900, 86_400, 86_401, 16, 59, 256, 257, 315_360_000, 315_360_001]
+        return NSNumber(value: integers[input.choice(integers.count)])
     case 8 where depth >= 2, 11: return NSNumber(value: Int64(input.i16()) << 32)
     case 0: return text(&input, stringValues)
     case 1: return true
@@ -339,8 +357,8 @@ private func checkInEffect(_ load: PolicyLoad, _ expected: ExpectedPolicy?) {
         check(services[name]?["runnerGroup"] == group, "\(name)'s runner group is reported as \(String(describing: services[name]))")
     }
     let session = report["session"] as? [String: Any] ?? [:]
-    check(session.count == expected.integers.count + expected.booleans.count, "the session settings are reported as \(session)")
-    for (name, value) in expected.integers {
+    check(session.count == expected.integers.count + expected.booleans.count + expected.ages.count, "the session settings are reported as \(session)")
+    for (name, value) in expected.integers.merging(expected.ages, uniquingKeysWith: { first, _ in first }) {
         check(session[name].flatMap(plistInteger) == Int64(value), "\(name) is reported as \(String(describing: session[name])), expected \(value)")
     }
     for (name, flag) in expected.booleans {
@@ -437,6 +455,9 @@ let policyTarget = FuzzTarget(name: "policy", run: { data in
                   && Int(sessions.maxRefreshFailures) == expected.integers["SessionMaxRefreshFailures"]
                   && Int(sessions.idleSeconds) == expected.integers["SessionIdleSeconds"]
                   && Int(sessions.maxSessions) == expected.integers["SessionMaxSessions"]
+                  && Int(sessions.maxWrappedSessions) == expected.integers["SessionMaxWrappedSessions"]
+                  && sessions.ages.encryptMaxAge.map { Int($0) } == expected.ages["PayloadEncryptMaxAgeSeconds"]
+                  && sessions.ages.maxAge.map { Int($0) } == expected.ages["PayloadMaxAgeSeconds"]
                   && sessions.allowFailOpen == expected.booleans["SessionAllowFailOpen"]
                   && sessions.requireLockedMemory == expected.booleans["SessionRequireLockedMemory"],
                   "the session settings were parsed as \(sessions) from \(values)")
@@ -484,7 +505,8 @@ let policyTarget = FuzzTarget(name: "policy", run: { data in
     plist("session-all", "<dict><key>SessionRefreshSeconds</key><integer>30</integer><key>SessionMaxRefreshFailures</key><integer>5</integer>"
         + "<key>SessionAllowFailOpen</key><false/><key>SessionIdleSeconds</key><integer>86400</integer>"
         + "<key>SessionMaxSessions</key><integer>64</integer><key>SessionRequireLockedMemory</key><false/></dict>")
-    for (name, low, high) in [("SessionRefreshSeconds", 1, 300), ("SessionMaxRefreshFailures", 1, 100), ("SessionIdleSeconds", 1, 86_400), ("SessionMaxSessions", 1, 64)] {
+    for (name, low, high) in [("SessionRefreshSeconds", 1, 300), ("SessionMaxRefreshFailures", 1, 100), ("SessionIdleSeconds", 1, 86_400), ("SessionMaxSessions", 1, 64),
+                              ("SessionMaxWrappedSessions", 1, 256), ("PayloadEncryptMaxAgeSeconds", 60, 315_360_000), ("PayloadMaxAgeSeconds", 60, 315_360_000)] {
         for value in [low - 1, low, high, high + 1, -1] {
             plist("session-\(name)-\(value)", "<dict><key>\(name)</key><integer>\(value)</integer></dict>")
         }
@@ -501,6 +523,8 @@ let policyTarget = FuzzTarget(name: "policy", run: { data in
     }
     plist("session-fail-open", "<dict><key>SessionMaxRefreshFailures</key><integer>0</integer><key>SessionAllowFailOpen</key><true/></dict>")
     plist("session-fail-open-not-allowed", "<dict><key>SessionMaxRefreshFailures</key><integer>0</integer><key>SessionAllowFailOpen</key><false/></dict>")
+    plist("ages-equal", "<dict><key>PayloadEncryptMaxAgeSeconds</key><integer>86400</integer><key>PayloadMaxAgeSeconds</key><integer>86400</integer></dict>")
+    plist("ages-encrypt-greater", "<dict><key>PayloadEncryptMaxAgeSeconds</key><integer>86401</integer><key>PayloadMaxAgeSeconds</key><integer>86400</integer></dict>")
     plist("session-misspelt", "<dict><key>sessionRefreshSeconds</key><integer>30</integer></dict>")
     plist("truncated", "<dict><key>MachineServices</key><dict><key>")
     plist("deep", String(repeating: "<array>", count: 64) + String(repeating: "</array>", count: 64))

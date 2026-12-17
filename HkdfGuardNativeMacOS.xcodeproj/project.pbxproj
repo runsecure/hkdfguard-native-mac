@@ -22,11 +22,13 @@
 		E5A7C6AF9E00A9AE115DE303 /* HkdfGuardDeliveryFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = B31D7481A172C66EC5512EE5 /* HkdfGuardDeliveryFormat.swift */; };
 		B6109B1BE854B0F27FB752A6 /* HkdfGuardDeliveryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90BC5613F004F8243DC3D224 /* HkdfGuardDeliveryStore.swift */; };
 		15F239A8718A1D7FC9B606B3 /* HkdfGuardDeliveryTestSeams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1738422A27E3430369252F7E /* HkdfGuardDeliveryTestSeams.swift */; };
+		DE0A6E5000000000000000B1 /* HkdfGuardDekAge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE0A6E5000000000000000F1 /* HkdfGuardDekAge.swift */; };
 		F3504546D1A18A8D84D6B821 /* HkdfGuardSessionTestSeams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 261BFFBA477C1B39FF6D5BD7 /* HkdfGuardSessionTestSeams.swift */; };
 		DC99845B360D6066F2FFC727 /* HkdfGuardDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA4FEB7D541CD9FAA31A0DBD /* HkdfGuardDelivery.swift */; };
 		FB2C1B02D6160ADB1ABA8D83 /* HkdfGuardDeliveryFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = B31D7481A172C66EC5512EE5 /* HkdfGuardDeliveryFormat.swift */; };
 		AADAAB5D7A3ACD369B9D0D47 /* HkdfGuardDeliveryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90BC5613F004F8243DC3D224 /* HkdfGuardDeliveryStore.swift */; };
 		4018DC808DCC955CAA81BA27 /* HkdfGuardDeliveryTestSeams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1738422A27E3430369252F7E /* HkdfGuardDeliveryTestSeams.swift */; };
+		DE0A6E5000000000000000B2 /* HkdfGuardDekAge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE0A6E5000000000000000F1 /* HkdfGuardDekAge.swift */; };
 		9A8F3F2E610A4537A82FD401 /* HkdfGuardNativeMacOS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FDB1512DACA46AC9A6F7B19 /* HkdfGuardNativeMacOS.swift */; };
 		A4F97C2173E6FEC90BBF7359 /* HkdfGuardAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9EB26A88FC06FB7BDF0067 /* HkdfGuardAudit.swift */; };
 		1B1CB804A10CCE17B7BB03C7 /* HkdfGuardAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9EB26A88FC06FB7BDF0067 /* HkdfGuardAudit.swift */; };
@@ -118,6 +120,7 @@
 		B31D7481A172C66EC5512EE5 /* HkdfGuardDeliveryFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardDeliveryFormat.swift; sourceTree = "<group>"; };
 		90BC5613F004F8243DC3D224 /* HkdfGuardDeliveryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardDeliveryStore.swift; sourceTree = "<group>"; };
 		1738422A27E3430369252F7E /* HkdfGuardDeliveryTestSeams.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardDeliveryTestSeams.swift; sourceTree = "<group>"; };
+		DE0A6E5000000000000000F1 /* HkdfGuardDekAge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HkdfGuardDekAge.swift; sourceTree = "<group>"; };
 		219DF893D63442E9B2C50B4A /* HkdfGuardNativeMacOS.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = HkdfGuardNativeMacOS.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		26F6201A383E44E0B578B634 /* libhkdfguard.dylib */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.dylib"; includeInIndex = 0; path = libhkdfguard.dylib; sourceTree = BUILT_PRODUCTS_DIR; };
 		5163436780C947B1A0E2BAC7 /* HkdfGuardNativeMacOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HkdfGuardNativeMacOS.entitlements; sourceTree = "<group>"; };
@@ -235,6 +238,7 @@
 				B31D7481A172C66EC5512EE5 /* HkdfGuardDeliveryFormat.swift */,
 				90BC5613F004F8243DC3D224 /* HkdfGuardDeliveryStore.swift */,
 				1738422A27E3430369252F7E /* HkdfGuardDeliveryTestSeams.swift */,
+				DE0A6E5000000000000000F1 /* HkdfGuardDekAge.swift */,
 				6F7623D1D4864AF684EF4BEE /* hkdfguard.h */,
 				AB5BB5BC98F7425A9B7B35FB /* Info.plist */,
 				5163436780C947B1A0E2BAC7 /* HkdfGuardNativeMacOS.entitlements */,
@@ -481,6 +485,7 @@
 				E5A7C6AF9E00A9AE115DE303 /* HkdfGuardDeliveryFormat.swift in Sources */,
 				B6109B1BE854B0F27FB752A6 /* HkdfGuardDeliveryStore.swift in Sources */,
 				15F239A8718A1D7FC9B606B3 /* HkdfGuardDeliveryTestSeams.swift in Sources */,
+				DE0A6E5000000000000000B1 /* HkdfGuardDekAge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -508,6 +513,7 @@
 				FB2C1B02D6160ADB1ABA8D83 /* HkdfGuardDeliveryFormat.swift in Sources */,
 				AADAAB5D7A3ACD369B9D0D47 /* HkdfGuardDeliveryStore.swift in Sources */,
 				4018DC808DCC955CAA81BA27 /* HkdfGuardDeliveryTestSeams.swift in Sources */,
+				DE0A6E5000000000000000B2 /* HkdfGuardDekAge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

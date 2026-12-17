@@ -43,7 +43,7 @@ FOUNDATION_EXPORT const unsigned char HkdfGuardNativeMacOSVersionString[];
 // hkdfguard_open_file, as on Linux (and on the macOS-only
 // hkdfguard_machine_policy, whose size is the JSON's length): a size probe passes `out = NULL` with
 // `*out_len = 0` and gets HKDFGUARD_ERR_BUFFER_TOO_SMALL with the size to
-// allocate in `*out_len` (125 for a payload, 32 for a DEK), without the
+// allocate in `*out_len` (133 for a payload, 32 for a DEK), without the
 // keychain, the Secure Enclave, or the file being touched. A NULL `out` with
 // a positive `*out_len` is HKDFGUARD_ERR_INVALID_ARGUMENT, and so is a
 // negative `*out_len` on any of the four.
@@ -73,9 +73,9 @@ extern "C" {
 /* Largest wrapped payload hkdfguard_wrap_dek / hkdfguard_generate_and_wrap_dek
  * can produce, for any valid service name. A buffer of this size never needs
  * a retry. Shared name with every platform's header; the value is
- * per-platform (Linux: 276). On macOS every payload is exactly this long
+ * per-platform (Linux: 284). On macOS every payload is exactly this long
  * (see "Buffer contract" below). */
-#define HKDFGUARD_WRAPPED_MAX_LEN 125
+#define HKDFGUARD_WRAPPED_MAX_LEN 133
 
 /*
  * Status codes returned by every hkdfguard_* function.
@@ -93,7 +93,7 @@ extern "C" {
  *    -64 ..  -79   Windows-specific
  *    -80 ..  -95   Linux-specific
  *    -96 .. -111   macOS-specific
- *   -112 .. -127   encrypt and decrypt (common to all platforms; -119..-127 reserved)
+ *   -112 .. -127   encrypt and decrypt (common to all platforms; -121..-127 reserved)
  *   -128 .. -143   envelope delivery (the command-line tool's reason codes: no
  *                  function returns one; -139..-143 reserved)
  *
@@ -166,7 +166,9 @@ extern "C" {
 #define HKDFGUARD_ERR_CIPHERTEXT_MALFORMED (-116)     /* the value is not strict, padded, standard base64, or decodes to fewer than 28 bytes */
 #define HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED (-117)   /* tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK */
 #define HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED (-118) /* key memory could not be locked, or put in isolated memory (secretmem / VBS enclave), and the policy requires it; on macOS: mlock failed and SessionRequireLockedMemory is true */
-/* -119..-127 reserved. */
+#define HKDFGUARD_ERR_KEY_ROTATION_REQUIRED (-119)    /* the DEK is older than the policy's PayloadEncryptMaxAgeSeconds: encrypt with a new DEK; decryption still works */
+#define HKDFGUARD_ERR_PAYLOAD_EXPIRED (-120)          /* the DEK is older than the policy's PayloadMaxAgeSeconds (or dated in the future while a limit is set) and can't be used */
+/* -121..-127 reserved. */
 
 /* ---- Envelope delivery (-128..-143), common to all platforms ----
  * Reason codes of the `hkdfguard` command-line tool's signed, ML-KEM-
@@ -205,7 +207,7 @@ extern "C" {
  *                              library has none on its export paths, and a
  *                              failure that "can't happen" is returned as -6
  *                              rather than ending the host process.
- *   PAYLOAD_MALFORMED (-10)    wrapped_len is not 125.
+ *   PAYLOAD_MALFORMED (-10)    wrapped_len is not 133.
  *   PAYLOAD_AUTH_FAILED (-11)  AES-GCM authentication failed: the payload or
  *                              its fingerprint was altered, or it was wrapped
  *                              for a different service under the same KEK.
@@ -265,13 +267,21 @@ extern "C" {
 // ---------------------------------------------------------------------------
 // Lengths are trusted: `dek_len`, `wrapped_len`, and `*out_len` on entry
 // must describe real, readable/writable memory of exactly that size. A
-// wrapped payload is always exactly 125 bytes:
+// wrapped payload is always exactly 133 bytes:
 //
 //   [ 32-byte KEK fingerprint (P-256: SHA-256 of the public key, 0x04||x||y)]
 //   [  1-byte suite id: HKDFGUARD_KEK_SUITE_*, the KEK's                    ]
 //   [ 32-byte random salt                                                   ]
 //   [ 12-byte random AES-GCM nonce                                          ]
+//   [  8-byte dek_created_at: seconds since 1970 (UTC), little-endian       ]
 //   [ 32-byte AES-256-GCM ciphertext || 16-byte tag                         ]
+//
+// dek_created_at is when the DEK was first wrapped, on this Mac's wall
+// clock: set by hkdfguard_wrap_dek and hkdfguard_generate_and_wrap_dek (a
+// clock earlier than 2026-01-01 is HKDFGUARD_ERR_INTERNAL_ERROR, nothing
+// written), and carried unchanged by hkdfguard_rewrap_dek. Payloads made
+// before 0.9.4 (125 bytes) are HKDFGUARD_ERR_PAYLOAD_MALFORMED: wrap their
+// DEKs again.
 //
 // The suite id names the construction, which is the KEK's: a KEK has one.
 // 0x01 (P-256): the Secure Enclave computes ECDH(KEK, H(salt)), where H
@@ -489,7 +499,10 @@ int hkdfguard_keychain_mode(
 // "production" (with "source", "securityAdminGroup",
 // "deploymentAdminGroup" and "machineServices": service -> "runnerGroup"),
 // or "invalid" (with "reason"; every other call then fails with
-// HKDFGUARD_ERR_POLICY_INVALID). Also "machineKeyFolder", and
+// HKDFGUARD_ERR_POLICY_INVALID). Unless invalid, "session" holds the
+// Session* settings in effect, defaults included, by their plist names,
+// and PayloadEncryptMaxAgeSeconds and PayloadMaxAgeSeconds when the policy
+// sets them (absent: no limit). Also "machineKeyFolder", and
 // "systemContext": whether this process may use machine KEKs at all. The
 // CLI uses it to enforce the admin roles. `*out_len` is the capacity on
 // entry; set to the length written, or to the length needed with
@@ -569,7 +582,7 @@ int hkdfguard_create_kek(
     const char* HKDFGUARD_NONNULL service);
 
 // Wraps the 32-byte DEK at `dek` under the KEK for `service` and writes the
-// 125-byte payload to `out`. Never creates a KEK: expects HKDFGUARD_ERR_KEK_NOT_FOUND (-17)
+// 133-byte payload to `out`, dated now (dek_created_at). Never creates a KEK: expects HKDFGUARD_ERR_KEK_NOT_FOUND (-17)
 // if hkdfguard_create_kek has not been called for this service in this
 // process's keychain mode.
 int hkdfguard_wrap_dek(
@@ -580,7 +593,7 @@ int hkdfguard_wrap_dek(
     int* HKDFGUARD_NONNULL out_len
 );
 
-// Unwraps a 125-byte payload produced by hkdfguard_wrap_dek or
+// Unwraps a 133-byte payload produced by hkdfguard_wrap_dek or
 // hkdfguard_generate_and_wrap_dek, writing the 32-byte DEK to `out`. Checks
 // the suite byte (HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED if unsupported) and then the payload's embedded KEK
 // fingerprint against the KEK `service` resolves to, before attempting any
@@ -591,10 +604,70 @@ int hkdfguard_wrap_dek(
 // is zeroed before returning, so no partial or stale key material is ever
 // left in `out` -- as on Linux. (With a NULL `out_len` there is no declared
 // capacity, so nothing is written.)
+//
+// DEK age: when the policy sets PayloadMaxAgeSeconds, a DEK whose payload
+// says it was created (dek_created_at) longer ago than that returns
+// HKDFGUARD_ERR_PAYLOAD_EXPIRED, after the payload authenticates and before
+// anything is written to `out`. While either age limit is set, so does a
+// payload dated more than 300 seconds ahead of this Mac's clock.
+// PayloadEncryptMaxAgeSeconds can't apply here -- the library doesn't know
+// what the DEK will be used for -- so a caller that encrypts with an
+// unwrapped DEK must apply it itself.
 int hkdfguard_unwrap_dek(
     const char* HKDFGUARD_NONNULL service,
     const uint8_t* HKDFGUARD_NONNULL wrapped,
     int wrapped_len,
+    uint8_t* HKDFGUARD_NULLABLE out,
+    int* HKDFGUARD_NONNULL out_len
+);
+
+// Re-wraps a DEK payload under the service's KEK. The DEK never
+// leaves the library: it is unwrapped into protected memory (locked as the
+// policy's SessionRequireLockedMemory requires, between guard pages, not
+// inherited by a forked child), wrapped again there with a new salt and
+// nonce, and wiped before the call returns. The new payload opens to the
+// same DEK and keeps the original's dek_created_at: re-wrapping does not
+// make a DEK younger, and it is not DEK rotation.
+//
+// Only the wrapped output changes: the DEK stays the same, and so does the
+// KEK. On macOS a service has exactly one KEK -- its keychain item -- and
+// the new payload is wrapped under it with a new salt and nonce, keeping
+// the KEK fingerprint, the suite and dek_created_at. A re-wrap is not KEK
+// rotation, which means a new service name (see the README).
+//
+// service:      the service the payload was wrapped for.
+// payload, payload_len:
+//                the payload, 1 .. HKDFGUARD_WRAPPED_MAX_LEN bytes.
+// out:           receives the new payload. Must not overlap `payload`.
+// out_len:       in: capacity of `out`, at least HKDFGUARD_WRAPPED_MAX_LEN.
+//                out: on HKDFGUARD_OK, 133; on
+//                HKDFGUARD_ERR_BUFFER_TOO_SMALL, HKDFGUARD_WRAPPED_MAX_LEN.
+//
+// Checks, in this order:
+//   1. payload NULL, payload_len < 1, out_len NULL, a negative capacity,
+//      out NULL with a positive capacity, or out overlapping payload:
+//      HKDFGUARD_ERR_INVALID_ARGUMENT, with nothing written.
+//   2. the service: HKDFGUARD_ERR_INVALID_SERVICE_NAME.
+//   3. capacity below HKDFGUARD_WRAPPED_MAX_LEN:
+//      HKDFGUARD_ERR_BUFFER_TOO_SMALL. Nothing is parsed and the keychain
+//      is not reached.
+//   4. a payload_len other than 133: HKDFGUARD_ERR_PAYLOAD_MALFORMED; an
+//      unknown suite byte: HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED.
+//   5. the policy: HKDFGUARD_ERR_POLICY_INVALID.
+//   6. the unwrap, with every check hkdfguard_unwrap_dek makes; its codes
+//      unchanged. HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED when the memory
+//      can't be locked and the policy requires it.
+//   7. PayloadMaxAgeSeconds, and the future-date rule:
+//      HKDFGUARD_ERR_PAYLOAD_EXPIRED. PayloadEncryptMaxAgeSeconds does not
+//      apply: a DEK too old to encrypt can still be re-wrapped.
+//   8. the wrap, with hkdfguard_wrap_dek's checks; its codes unchanged.
+// On any failure after step 3, every byte of `out`'s capacity is zeroed.
+// Success is audited as event 1016; failures as the matching unwrap or
+// wrap failure, with op=hkdfguard_rewrap_dek.
+int hkdfguard_rewrap_dek(
+    const char* HKDFGUARD_NONNULL service,
+    const uint8_t* HKDFGUARD_NONNULL payload,
+    int payload_len,
     uint8_t* HKDFGUARD_NULLABLE out,
     int* HKDFGUARD_NONNULL out_len
 );
@@ -610,7 +683,7 @@ int hkdfguard_generate_and_wrap_dek(
     int* HKDFGUARD_NONNULL out_len
 );
 
-// Reads the wrapped payload stored at `path` -- the 125-byte file the CLI's
+// Reads the wrapped payload stored at `path` -- the 133-byte file the CLI's
 // `wrap` command writes -- validates it, and copies it to `out`, ready to
 // pass to hkdfguard_unwrap_dek. Never touches the keychain or the Secure
 // Enclave, and never unwraps: the plaintext DEK does not pass through this
@@ -657,8 +730,9 @@ int hkdfguard_generate_and_wrap_dek(
 // HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH). Use a path whose only symbolic
 // links are the root-owned system ones (/tmp, /var, /etc).
 //
-// Replay: a genuine payload stays genuine. It records neither when it was
-// made nor whether it is the latest, so whoever can write the key file as
+// Replay: a genuine payload stays genuine. It records when its DEK was
+// first wrapped (dek_created_at), which the policy's age limits can bound,
+// but not whether it is the latest, so whoever can write the key file as
 // its owner (or root) can put back an OLDER payload wrapped under the same
 // KEK, and it opens and unwraps normally, to the older DEK; neither this
 // function nor hkdfguard_unwrap_dek can tell. Wrapping a new DEK does not
@@ -666,8 +740,8 @@ int hkdfguard_generate_and_wrap_dek(
 // DEK would matter, record which payload is current (its SHA-256, say)
 // somewhere the file's writer can't change.
 //
-// `*out_len` is the capacity of `out` on entry (at least 125). It is
-// written with 125 -- the number of bytes read -- on success, and with 125
+// `*out_len` is the capacity of `out` on entry (at least 133). It is
+// written with 133 -- the number of bytes read -- on success, and with 133
 // on HKDFGUARD_ERR_BUFFER_TOO_SMALL (reported before the file is opened).
 // Every other failure leaves it as the caller set it, as on Linux and as
 // with hkdfguard_wrap_dek and hkdfguard_unwrap_dek. The file's bytes are copied to `out` only on
@@ -776,6 +850,17 @@ int hkdfguard_open_file(
 // HKDFGUARD_ERR_SESSION_LIMIT_REACHED; or
 // HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED when the keys can't be locked in
 // RAM and the policy's SessionRequireLockedMemory is true (the default).
+//
+// DEK age. The policy can limit how old a DEK may be, from its payload's
+// dek_created_at (when it was first wrapped), on this Mac's wall clock.
+// Past PayloadMaxAgeSeconds, every call returns
+// HKDFGUARD_ERR_PAYLOAD_EXPIRED: an open session is ended (its keys wiped)
+// by the first call past the limit, and opening one is refused, so an
+// expired DEK is never cached. Past PayloadEncryptMaxAgeSeconds, encrypt
+// returns HKDFGUARD_ERR_KEY_ROTATION_REQUIRED and decrypt still works:
+// encrypt with a new DEK. While either limit is set, a payload dated more
+// than 300 seconds ahead is refused as expired. A policy change reaches an
+// open session at its next refresh. Refusals are audited as event 2014.
 // ===========================================================================
 
 /* hkdfguard_encrypt / hkdfguard_decrypt `algorithm`. */
@@ -819,7 +904,9 @@ int hkdfguard_open_file(
 // (HKDFGUARD_ERR_INVALID_SERVICE_NAME) and the path
 // (HKDFGUARD_ERR_INVALID_ARGUMENT); capacity
 // (HKDFGUARD_ERR_BUFFER_TOO_SMALL); the session (see above); suspension or
-// hard expiry (HKDFGUARD_ERR_SESSION_SUSPENDED); the key's encryption budget
+// hard expiry (HKDFGUARD_ERR_SESSION_SUSPENDED); the DEK's age
+// (HKDFGUARD_ERR_PAYLOAD_EXPIRED, then HKDFGUARD_ERR_KEY_ROTATION_REQUIRED;
+// see above); the key's encryption budget
 // (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31 encryptions
 // per key and algorithm per process, kept across idle evictions; rotate the
 // DEK to reset it. An RNG or cipher failure is HKDFGUARD_ERR_CRYPTO_ERROR.
@@ -851,7 +938,8 @@ int hkdfguard_encrypt(
 //
 // Checks, in this order: arguments; the algorithm; the service and path; the
 // value (HKDFGUARD_ERR_CIPHERTEXT_MALFORMED); capacity; the session;
-// suspension or hard expiry; the tag (HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED:
+// suspension or hard expiry; the DEK's age (HKDFGUARD_ERR_PAYLOAD_EXPIRED);
+// the tag (HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED:
 // tampered, wrong AAD, wrong algorithm, or another DEK). Authentication
 // failures are audited as event 2011, at most once a minute per key file
 // after the first. Never uses encryption budget.
@@ -865,6 +953,136 @@ int hkdfguard_decrypt(
     int value_len,
     uint8_t* HKDFGUARD_NULLABLE out,
     int* HKDFGUARD_NONNULL out_len
+);
+
+// ===========================================================================
+// Encrypt and decrypt with a wrapped key (spec: docs/specs/aead-sessions-v1.md
+// section 16; ADR-0005 in hkdfguard-native-linux, docs/adr/0002-wrapped-key-
+// sessions.md here). First in 0.9.4.
+//
+// hkdfguard_encrypt_wrapped and hkdfguard_decrypt_wrapped are
+// hkdfguard_encrypt and hkdfguard_decrypt with the key passed as a payload
+// -- a wrapped DEK, as hkdfguard_generate_and_wrap_dek or
+// hkdfguard_wrap_dek returned it -- in place of a key file path. Use them
+// for keys an application keeps in memory rather than on disk: generate a
+// payload, encrypt and decrypt with it, and make a new one to rotate.
+//
+// The payload is the key. It is not secret: it opens only through this
+// service's KEK, in this Mac's Secure Enclave, with every check
+// hkdfguard_unwrap_dek makes. But anyone on this Mac who can call the
+// library with that KEK, and has a copy of the payload, can decrypt what it
+// encrypted, for as long as the KEK exists. Data encrypted under a payload
+// kept only in memory is gone when every copy of the payload is; a payload
+// written anywhere keeps it recoverable.
+//
+// Everything said above of hkdfguard_encrypt and hkdfguard_decrypt holds
+// -- the value format, the algorithms, the buffer conventions, sessions,
+// refresh, suspension, idle eviction, fork, the encryption budget, DEK age
+// -- with these differences:
+//   - A session is identified by the caller's identity, the service and the
+//     payload's bytes, all of them. A copy of the payload in another buffer
+//     finds the same session. Two payloads of one DEK (re-wrapped) are two
+//     sessions, which share the DEK's encryption budget, as does a key file
+//     holding either.
+//   - A refresh reveals the stored payload again, re-checking the KEK and
+//     the policy: a deleted KEK suspends the session within
+//     SessionRefreshSeconds * (SessionMaxRefreshFailures + 1). It reads no
+//     file, and the key never changes under a session.
+//   - A process holds at most SessionMaxWrappedSessions (default 16, at most
+//     256) wrapped-key sessions, counted apart from SessionMaxSessions.
+//   - The library keeps its own copy of the payload: the caller may free
+//     or reuse its buffer as soon as a call returns. The caller's buffer is
+//     never written. `out` must not overlap `payload`
+//     (HKDFGUARD_ERR_INVALID_ARGUMENT, with nothing written).
+//   - A value encrypted here decrypts with hkdfguard_decrypt given a key
+//     file holding the same DEK, and the reverse.
+//   - The codes hkdfguard_open_file returns for a key file do not apply.
+//     In their place, on the call that opens a session, come the payload's
+//     codes from hkdfguard_unwrap_dek, with its meanings:
+//     HKDFGUARD_ERR_PAYLOAD_MALFORMED, HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED,
+//     HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH (a payload made under another
+//     KEK: the wrong service, or a KEK since replaced) and
+//     HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED (a tampered payload). A failed open
+//     caches nothing; the next call tries again.
+//
+// Ending a session is not destroying a key: release, idle eviction and
+// fork wipe the cached DEK, and the next call with the payload reveals it
+// again. Rotation is the caller's: make a new payload with
+// hkdfguard_generate_and_wrap_dek, encrypt with it, keep the old one for as
+// long as its values must decrypt, and release it when they needn't.
+// HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED and
+// HKDFGUARD_ERR_KEY_ROTATION_REQUIRED mean: make a new payload.
+// ===========================================================================
+
+// hkdfguard_encrypt with the DEK in `payload`.
+//
+// service:        the service the payload was wrapped for.
+// payload, payload_len:
+//                 the wrapped DEK, 1 .. HKDFGUARD_WRAPPED_MAX_LEN bytes;
+//                 never NULL. A longer one is HKDFGUARD_ERR_PAYLOAD_MALFORMED,
+//                 unread.
+// algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len:
+//                 as for hkdfguard_encrypt.
+//
+// Checks, in this order: arguments (HKDFGUARD_ERR_INVALID_ARGUMENT); the
+// algorithm; the service; the payload's length
+// (HKDFGUARD_ERR_PAYLOAD_MALFORMED); capacity (a size probe opens no
+// session); the session; suspension or hard expiry; the DEK's age; the
+// encryption budget.
+int hkdfguard_encrypt_wrapped(
+    const char* HKDFGUARD_NONNULL service,
+    const uint8_t* HKDFGUARD_NONNULL payload,
+    int payload_len,
+    int algorithm,
+    const uint8_t* HKDFGUARD_NULLABLE aad,
+    int aad_len,
+    const uint8_t* HKDFGUARD_NULLABLE plaintext,
+    int plaintext_len,
+    char* HKDFGUARD_NULLABLE out,
+    int* HKDFGUARD_NONNULL out_len
+);
+
+// hkdfguard_decrypt with the DEK in `payload`.
+//
+// service, payload, payload_len:  as for hkdfguard_encrypt_wrapped.
+// algorithm, aad, aad_len, value, value_len, out, out_len:
+//                 as for hkdfguard_decrypt.
+//
+// Checks, in this order: arguments; the algorithm; the service; the
+// payload's length; the value (a malformed value opens no session);
+// capacity; the session; suspension or hard expiry; the DEK's age
+// (HKDFGUARD_ERR_PAYLOAD_EXPIRED); the tag
+// (HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED, audited as event 2011). Never
+// uses encryption budget.
+int hkdfguard_decrypt_wrapped(
+    const char* HKDFGUARD_NONNULL service,
+    const uint8_t* HKDFGUARD_NONNULL payload,
+    int payload_len,
+    int algorithm,
+    const uint8_t* HKDFGUARD_NULLABLE aad,
+    int aad_len,
+    const char* HKDFGUARD_NULLABLE value,
+    int value_len,
+    uint8_t* HKDFGUARD_NULLABLE out,
+    int* HKDFGUARD_NONNULL out_len
+);
+
+// Ends the calling identity's session for (service, payload), if there is
+// one: its keys are wiped now, after the encrypt and decrypt calls already
+// using it return, instead of at its idle timeout. Never waits for a
+// refresh, reads the policy or reaches the keychain. The key is not
+// destroyed: a later call with the payload opens a new session.
+//
+// Returns HKDFGUARD_OK, also when there was no session (releasing twice,
+// or a payload never used); HKDFGUARD_ERR_INVALID_ARGUMENT for a NULL
+// payload or payload_len < 1; HKDFGUARD_ERR_INVALID_SERVICE_NAME;
+// HKDFGUARD_ERR_PAYLOAD_MALFORMED for payload_len over
+// HKDFGUARD_WRAPPED_MAX_LEN. Another identity's session for the same
+// payload is never ended.
+int hkdfguard_wrapped_key_release(
+    const char* HKDFGUARD_NONNULL service,
+    const uint8_t* HKDFGUARD_NONNULL payload,
+    int payload_len
 );
 
 #ifdef __cplusplus

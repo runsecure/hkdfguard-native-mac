@@ -155,6 +155,19 @@ struct HkdfGuardDeliveryFaultTests {
 
     // MARK: The clock and the home folder
 
+    @available(macOS 26.0, *)
+    @Test func aDeliveryOnAMacWhoseClockIsNotSetWrapsNothing() throws {
+        // The new payload's dek_created_at is this Mac's clock (spec
+        // aead-sessions-v1 §17.1), never the envelope's created_at: a clock
+        // before 2026 can't date it.
+        let (fixture, sealer, policy) = try Self.world()
+        defer { Self.cleanUp(fixture) }
+        let envelope = try sealer.seal(service: fixture.service, dek: Self.dek, createdAt: Self.now, expiresAt: Self.now + 60)
+        let unset = WallClockTestSeam.$frozen.withValue(1_000) { fixture.deliver(envelope, now: Self.now, policy: policy) }
+        #expect(unset == .unexpectedOutputLength)
+        #expect(fixture.deliver(envelope, now: Self.now, policy: policy) == .success, "nothing was recorded as delivered")
+    }
+
     @Test func theClockIsTheSystemsWhenNoTestSetsOne() {
         let before = UInt64(Date().timeIntervalSince1970)
         let now = deliveryNow()
@@ -691,8 +704,8 @@ struct HkdfGuardDeliveryFaultTests {
                 }
             }
             #expect(wrap(envelope) == 0)
-            #expect(handle > 0 && payloadLength == 125)
-            #expect(Self.unwrap(Array(payload.prefix(125)), service: service) == Self.dek)
+            #expect(handle > 0 && payloadLength == 133)
+            #expect(Self.unwrap(Array(payload.prefix(133)), service: service) == Self.dek)
             // Given up: nothing is recorded, and the same envelope can be delivered.
             #expect(hkdfguardDeliveryAbandon(handle) == 0)
             #expect(hkdfguardDeliveryCommit(handle) != 0)

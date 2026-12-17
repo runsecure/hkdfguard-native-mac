@@ -248,6 +248,7 @@ final class HkdfGuardSessionTests {
         SessionTestSeams.failWith = 0
         SessionTestSeams.substituteDek = false
         SessionTestSeams.lockFails = false
+        SessionTestSeams.mapFails = false
         SessionTestSeams.policy = nil
         SessionTestSeams.identity = nil
         SessionTestSeams.setProbe(false)
@@ -725,7 +726,7 @@ final class HkdfGuardSessionTests {
         #expect(Self.events(1008, service).count == 1)
 
         // A failing open: every thread gets its error, and nothing is cached.
-        let broken = try write([UInt8](repeating: 0x7E, count: 125), "broken.key")
+        let broken = try write([UInt8](repeating: 0x7E, count: 133), "broken.key")
         statuses.withLock { $0.removeAll() }
         DispatchQueue.concurrentPerform(iterations: 16) { _ in
             let status = Self.encrypt(service, broken, Self.aes, [1]).status
