@@ -249,8 +249,8 @@ func rewrapPayload(service: String, old: Data, auditSuccess: Bool) -> (status: I
             }
             return (revealed, nil)
         }
-        // 8. Wrap under the service's current KEK, with hkdfguard_wrap_dek's
-        // checks, a new salt and nonce, and the original's creation time.
+        // 8. Wrap under the service's KEK, with hkdfguard_wrap_dek's checks, a
+        // new salt and nonce, and the original's creation time.
         #if DEBUG || HKDFGUARD_FUZZING
         RewrapTestSeam.beforeSeal?()
         #endif
@@ -258,6 +258,14 @@ func rewrapPayload(service: String, old: Data, auditSuccess: Bool) -> (status: I
         page.wipe()
         guard let sealed else {
             return fail(sealStatus)
+        }
+        // A re-wrap changes only the wrapped output: the KEK stays the
+        // service's, the one that unwrapped it. A KEK replaced meanwhile
+        // (deleted and created again under the service name) is refused,
+        // not moved to.
+        guard sealed.prefix(hkdfguardFingerprintLength) == old.prefix(hkdfguardFingerprintLength) else {
+            dekAgeLog.error("hkdfguard: refusing to re-wrap for service \"\(service, privacy: .public)\": its KEK was replaced while the payload was being re-wrapped")
+            return fail(HKDFGuardStatus.fingerprintMismatch.rawValue)
         }
         // 9. Event 1016.
         if auditSuccess {

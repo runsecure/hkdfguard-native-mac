@@ -661,6 +661,9 @@ int hkdfguard_unwrap_dek(
 //      HKDFGUARD_ERR_PAYLOAD_EXPIRED. PayloadEncryptMaxAgeSeconds does not
 //      apply: a DEK too old to encrypt can still be re-wrapped.
 //   8. the wrap, with hkdfguard_wrap_dek's checks; its codes unchanged.
+//      A KEK replaced since step 6 (its fingerprint differs):
+//      HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH -- a re-wrap never moves a
+//      DEK to another KEK.
 // On any failure after step 3, every byte of `out`'s capacity is zeroed.
 // Success is audited as event 1016; failures as the matching unwrap or
 // wrap failure, with op=hkdfguard_rewrap_dek.

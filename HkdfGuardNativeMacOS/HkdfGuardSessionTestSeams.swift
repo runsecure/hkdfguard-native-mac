@@ -62,6 +62,8 @@ enum SessionTestSeams {
     nonisolated(unsafe) private static var policyValue: PolicyLoad?
     nonisolated(unsafe) private static var identityValue: SessionIdentity?
     nonisolated(unsafe) private static var mapFailsValue = false
+    nonisolated(unsafe) private static var protectFailsValue = false
+    nonisolated(unsafe) private static var slabRandomFailsValue = false
     nonisolated(unsafe) private static var rewrapPageValue: (address: UInt, count: Int)?
 
     // MARK: Clock
@@ -142,6 +144,19 @@ enum SessionTestSeams {
     static var mapFails: Bool {
         get { lock.withLock { mapFailsValue } }
         set { lock.withLock { mapFailsValue = newValue } }
+    }
+
+    /// Guarding session key memory, or keeping it from a forked child,
+    /// fails from now on: mprotect or minherit refusing.
+    static var protectFails: Bool {
+        get { lock.withLock { protectFailsValue } }
+        set { lock.withLock { protectFailsValue = newValue } }
+    }
+
+    /// The RNG fails to fill a new slab's process keys from now on.
+    static var slabRandomFails: Bool {
+        get { lock.withLock { slabRandomFailsValue } }
+        set { lock.withLock { slabRandomFailsValue = newValue } }
     }
 
     /// Where the last re-wrap's protected page was: the reveal-path probe

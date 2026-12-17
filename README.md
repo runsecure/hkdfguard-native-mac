@@ -913,8 +913,10 @@ and so does the KEK: a macOS service has exactly one KEK, its keychain
 item, and the new payload is wrapped under it, as the old one was. Only the
 salt, the nonce, the wrapped DEK and the tag are new; the KEK fingerprint,
 the suite and `dek_created_at` are copied, and event 1016's
-`old_kek_fingerprint` and `kek_fingerprint` are equal. A re-wrap is not
-KEK rotation. Rotating a KEK on the Mac means a new service name: provision it, wrap the DEK under it (from
+`old_kek_fingerprint` and `kek_fingerprint` are equal. If the service's
+KEK is replaced while a re-wrap runs, the re-wrap is refused with `-16`
+(`KEK_FINGERPRINT_MISMATCH`) rather than moving the DEK to the new KEK. A
+re-wrap is not KEK rotation. Rotating a KEK on the Mac means a new service name: provision it, wrap the DEK under it (from
 its source, or through `hkdfguard_unwrap_dek` in a process you trust), then
 retire the old service. Neither re-wrapping nor that is DEK rotation,
 which is a new DEK from `hkdfguard_generate_and_wrap_dek` and re-encrypting

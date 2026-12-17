@@ -34,7 +34,9 @@ stays the same and so does the KEK. A macOS service has exactly one KEK,
 its keychain item, so `hkdfguard_rewrap_dek` wraps the DEK again under it,
 with a new salt and nonce, keeping the KEK fingerprint, the suite and
 `dek_created_at`; event 1016's `old_kek_fingerprint` and `kek_fingerprint`
-are equal. It has the spec's checks, codes and event. A re-wrap is not KEK
+are equal, and a KEK replaced while a re-wrap runs is refused as `-16`
+(`KEK_FINGERPRINT_MISMATCH`) rather than moved to. Otherwise it has the
+spec's checks, codes and event. A re-wrap is not KEK
 rotation, unlike the Linux spec's §17.5, which describes it as moving a DEK
 to the service's current KEK; rotating a KEK on macOS remains a new
 service name. The CLI's `rewrap` refuses machine-scoped services, whose KEK

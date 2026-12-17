@@ -535,14 +535,14 @@ func auditDekAgeRefused(_ refused: DekAgeRefused, _ refusal: DekAgeRefusal, mean
     }
 }
 
-/// A DEK was re-wrapped under `service`'s current KEK (spec §17.5): event
+/// A DEK was re-wrapped under `service`'s KEK, the same one (spec §17.5): event
 /// 1016. `old` and `new` are the payloads before and after (public bytes);
 /// `keyFile` is the file the command-line tool's `rewrap` replaced.
 func auditDekRewrapped(service: String, old: Data, new: Data, keyFile: [UInt8]?) {
     auditEmit(
         .info, .dekRewrapped,
         fields: "op=\(AuditOp.rewrap.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) old_payload_sha256=\(auditHex(SHA256.hash(data: old))) payload_sha256=\(auditHex(SHA256.hash(data: new))) old_kek_fingerprint=\(auditHex(old.prefix(hkdfguardFingerprintLength))) kek_fingerprint=\(auditHex(new.prefix(hkdfguardFingerprintLength))) provider=\(auditProvider)\(auditCreatedAt(new))",
-        message: "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload",
+        message: "DEK re-wrapped under the service's KEK: the same DEK under the same KEK, with the same creation time, in a new payload",
         labelled: keyFile.map { ("key_file", $0) })
 }
 

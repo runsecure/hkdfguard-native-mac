@@ -249,6 +249,8 @@ final class HkdfGuardSessionTests {
         SessionTestSeams.substituteDek = false
         SessionTestSeams.lockFails = false
         SessionTestSeams.mapFails = false
+        SessionTestSeams.protectFails = false
+        SessionTestSeams.slabRandomFails = false
         SessionTestSeams.policy = nil
         SessionTestSeams.identity = nil
         SessionTestSeams.setProbe(false)

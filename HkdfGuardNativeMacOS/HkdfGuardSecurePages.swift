@@ -85,7 +85,11 @@ final class SessionSlab: @unchecked Sendable {
             return (.memoryProtectionFailed, nil)
         }
         // The header's two process keys, straight from the RNG into the slab.
-        guard SecRandomCopyBytes(kSecRandomDefault, 64, slab.base) == errSecSuccess else {
+        var filled = SecRandomCopyBytes(kSecRandomDefault, 64, slab.base) == errSecSuccess
+        #if DEBUG || HKDFGUARD_FUZZING
+        filled = filled && !SessionTestSeams.slabRandomFails
+        #endif
+        guard filled else {
             return (.encryptionFailed, nil) // the slab is wiped and unmapped as it goes
         }
         return (.success, slab)
@@ -128,7 +132,10 @@ final class SessionSlab: @unchecked Sendable {
         let guardsSet = mprotect(raw, page, PROT_NONE) == 0
             && mprotect(raw + page + usable, page, PROT_NONE) == 0
         // A forked child gets no mapping here (spec §6.3: MUST).
-        let notInherited = minherit(raw, total, Int32(VM_INHERIT_NONE)) == 0
+        var notInherited = minherit(raw, total, Int32(VM_INHERIT_NONE)) == 0
+        #if DEBUG || HKDFGUARD_FUZZING
+        notInherited = notInherited && !SessionTestSeams.protectFails
+        #endif
         guard guardsSet, notInherited else {
             machineLog.error("hkdfguard: could not protect session key memory (\(guardsSet ? "minherit" : "mprotect", privacy: .public): \(String(cString: strerror(errno)), privacy: .public))")
             munmap(raw, total)

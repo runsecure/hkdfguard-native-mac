@@ -445,6 +445,29 @@ extension HkdfGuardSessionTests {
     }
 
     @available(macOS 26.0, *)
+    @Test func aSlabThatCantBeGuardedOrGivenItsKeysIsRefused() throws {
+        sessionCache().dropSlabForTests()
+        let (service, _) = try Self.plantedService("slab.faults")
+        let payload = try Self.wrap(Self.randomDek(), service: service)
+        defer {
+            SessionTestSeams.protectFails = false
+            SessionTestSeams.slabRandomFails = false
+        }
+        // The guard pages or minherit refused: nothing mapped stays.
+        SessionTestSeams.protectFails = true
+        #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == HKDFGuardStatus.memoryProtectionFailed.rawValue)
+        #expect(sessionCache().existingSlab == nil)
+        // The RNG failing to fill the process keys: the slab is dropped.
+        SessionTestSeams.protectFails = false
+        SessionTestSeams.slabRandomFails = true
+        #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == HKDFGuardStatus.encryptionFailed.rawValue)
+        #expect(sessionCache().existingSlab == nil)
+        SessionTestSeams.slabRandomFails = false
+        #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == 0)
+        #expect(sessionCache().existingSlab != nil)
+    }
+
+    @available(macOS 26.0, *)
     @Test func aWrappedSessionsKeysAreInItsChunkAndANewChunkThatCantBeMappedIsRefused() throws {
         SessionTestSeams.policy = Self.policy { $0.maxWrappedSessions = 256 }
         sessionCache().dropSlabForTests()
@@ -708,6 +731,14 @@ extension HkdfGuardSessionTests {
             Self.rewrap(service, payload)
         }
         #expect(gone.status == HKDFGuardStatus.kekNotFound.rawValue && gone.zeroed)
+        // The KEK replaced between the unwrap and the wrap: refused, never
+        // moved to, since a re-wrap keeps the KEK.
+        SessionTestSeams.plantKEK(kek, service: service)
+        let other = try Self.softwareKEK()
+        let replaced = RewrapTestSeam.$beforeSeal.withValue({ SessionTestSeams.plantKEK(other, service: service) }) {
+            Self.rewrap(service, payload)
+        }
+        #expect(replaced.status == HKDFGuardStatus.fingerprintMismatch.rawValue && replaced.zeroed)
         SessionTestSeams.plantKEK(kek, service: service)
         let unknown = Self.rewrap(Self.service("rewrap.nokek"), payload)
         #expect(unknown.status != 0 && unknown.zeroed)
