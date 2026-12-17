@@ -103,7 +103,10 @@ struct DeliveryVectorFile: Sendable {
         let signer = try table(root, "signer")
         let other = try table(root, "other_signer")
         let host = try table(root, "host")
-        let valid = try (root["valid"] as? [Any] ?? []).map { item in
+        // Typed in two steps: an older Xcode 26 took `(x as? [Any] ?? []).map`
+        // for Optional's map.
+        let validItems: [Any] = root["valid"] as? [Any] ?? []
+        let valid: [Valid] = try validItems.map { item in
             try Valid(
                 name: text(item, "name"), service: text(item, "service"), envelopeID: bytes(item, "envelope_id"),
                 createdAt: number(item, "created_at"), expiresAt: number(item, "expires_at"),
@@ -111,7 +114,8 @@ struct DeliveryVectorFile: Sendable {
                 kdfInput: bytes(item, "kdf_input"), key: bytes(item, "key"), aad: bytes(item, "aad"),
                 message: bytes(item, "message"), signature: bytes(item, "signature"), envelope: bytes(item, "envelope"))
         }
-        let invalid = try (root["invalid"] as? [Any] ?? []).map { item in
+        let invalidItems: [Any] = root["invalid"] as? [Any] ?? []
+        let invalid: [Invalid] = try invalidItems.map { item in
             try Invalid(name: text(item, "name"), reason: text(item, "reason"), service: text(item, "service"),
                         envelope: bytes(item, "envelope"))
         }
