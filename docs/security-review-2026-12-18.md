@@ -1,6 +1,6 @@
 # Security review, December 2026: findings and resolution order
 
-**Date:** 2026-12-18 · **Branch:** `security/PostEphemeralReview` · **Reviewed at:** commit `1e5de1c`
+**Date:** 2026-12-18 · **Branch:** `security/PostEphemeralReview` · **Reviewed at:** commit `1e5de1c` · **Specs aligned with:** `hkdfguard-native-linux` `05955ce` (step 2)
 
 This document records the findings of a read-only security review of the
 library, the command-line tool and the build, packaging and CI surface, and
@@ -25,7 +25,7 @@ puts the fixes in the order to resolve them on a Mac.
 | --- | --- | --- | --- |
 | 0 | Confirm the unverified claims | V1 to V7 | Mac; V1 and V2 also need a Secure Enclave |
 | 1 | Medium fixes | M1, M2 | Mac; M1's test needs root and a production policy |
-| 2 | Behaviour the spec already commits to | L1a, L1b, L1c | Mac, Debug test suite |
+| 2 | Behaviour the specs already commit to (ports of the Linux remediation) | L1a to L1e | Mac, Debug test suite |
 | 3 | Library fixes | L2 to L7 | Mac, Debug test suite |
 | 4 | CLI fixes | C1 to C7 | Mac; C1, C5 and C7 need root |
 | 5 | Build and packaging scripts | B1, B5, B6 | Mac with Xcode; B5 and B6 need a dist build |
@@ -98,10 +98,35 @@ Record the outcome next to the finding before starting on it.
 
 ## Step 2: behaviour the spec already commits to
 
-The uncommitted amendment to `docs/specs/aead-sessions-v1.md` (dated
-2026-12-18) describes behaviour the code does not have yet. These go
-before the other library fixes because the spec is the contract the other
-platforms implement.
+The 2026-12-18 amendments to the shared specifications (committed here in
+`8a90cde`) describe behaviour the Mac code does not have yet. They come
+from the Linux library's December 2026 remediation,
+`hkdfguard-native-linux/docs/specs/security-review-2026-12-remediation.md`,
+which says the Mac needs its F5, F6, F7 and F8 as behaviour changes. The
+amended `aead-sessions-v1.md` binds every platform to its F1, F9 and N5
+`rewrap` rules as well. These go before the other library fixes because
+the specs are the contract the other platforms implement.
+
+**Spec alignment, checked 2026-12-18** against `hkdfguard-native-linux`
+at `05955ce`:
+
+- `aead-sessions-v1.md` and both vector files are byte-identical to the
+  Linux canonical copies.
+- `dek-delivery-v1.md` is the Mac's own specification. Its §4, §6, §10
+  and §11 differ from Linux's only in platform wording, plus the sealing
+  text the Mac deliberately leaves out (unsigned envelopes, `mu`, and
+  hedged signing in `seal-dek`). Its §5.3, which it says is "the Linux
+  spec's format and rule", lacked the Linux amendment for F8. It has now
+  been amended to match Linux, along with its §12 replay tests. Its status
+  line marks the rule as not yet implemented on macOS (L1e).
+
+| Item | Linux ID | Spec |
+| --- | --- | --- |
+| L1a | F6 | `aead-sessions-v1.md` §17.4 |
+| L1b | F5 | `aead-sessions-v1.md` §8, §16.9 |
+| L1c | F1, F9, N5 | `aead-sessions-v1.md` §17.6 |
+| L1d | F7 | `aead-sessions-v1.md` §17.7 |
+| L1e | F8 | `dek-delivery-v1.md` §5.3 |
 
 ### L1a. Age limits do not reach a session whose refresh is failing (§17.4)
 
@@ -134,17 +159,81 @@ platforms implement.
   DEK, one ended, keep the entry; a count at or above the threshold
   survives a reopen.
 
-### L1c. CLI `rewrap` steps (§17.6, §17.7)
+### L1c. CLI `rewrap` does not follow the amended §17.6
 
-- **Where:** `hkdfguard-cli/Sources/hkdfguard/main.swift`, the `rewrap`
-  command.
-- **Problem:** not checked in this review. The amendment adds
-  `--fingerprint`, the owner and group pre-check, the fingerprint
-  comparison before any provider call, the `old & 0o640` mode rule, and
-  event 1016 only after the file is replaced.
-- **Fix:** compare the command against §17.6 steps 2 to 8 and implement
-  what is missing.
-- **Verify:** the §17.8 CLI tests.
+- **Where:** `hkdfguard-cli/Sources/hkdfguard/main.swift:761-784`
+  (`parseRewrap`), `3050-3094` (`runRewrap`), and the mode choice in
+  `writeWrappedKeyFile` at about `2601`.
+- **Already done:** event 1016 is written only after the file is replaced,
+  through `hkdfguard.rewrap.replaced` (§17.6 step 7, first half).
+- **Missing, by step:**
+  - **Step 2.** There is no owner and group check before the provider
+    call. A non-root owner outside the file's group fails only at the
+    `fchown`, after an unwrap and a wrap.
+  - **Step 4.** `parseRewrap` refuses `--fingerprint`. Nothing compares the
+    payload's fingerprint with the current KEK's, so a re-wrap that changes
+    nothing exits 0. That is the Linux F1 case: a KEK that was never
+    created looks like a successful rotation.
+  - **Step 5.** The new payload's fingerprint is not checked against the
+    one read before the re-wrap.
+  - **Step 6, mode.** The group-read bit picks `0640` or `0600`, so a
+    `0400` file comes back `0600` and a `0440` file comes back `0640` (Linux
+    N5). The rule is now `old & 0o640`, with owner read always set.
+  - **Step 7, failure.** A failure after the re-wrap throws without
+    writing event 2005 naming the key file.
+- **Fix:** accept `--fingerprint|-fp` (at most once, 64 hex, exit 2
+  otherwise). Then, in this order: the owner and group pre-check, the
+  `hkdfguard_open_file` read, the fingerprint comparison with the no-op
+  rule (exit 0 only when `--fingerprint` matches; otherwise exit 1 naming
+  `provision` and `--fingerprint`), the re-wrap, the post-re-wrap
+  fingerprint check, publishing with the new mode rule, and 1016 or 2005.
+  The CLI needs a Swift-only entry point to write 2005, like
+  `hkdfguard.rewrap.replaced`.
+- **Verify:** the §17.8 CLI tests. Same KEK without `--fingerprint`: exit
+  1, file bytes and inode unchanged, no 1016. Same KEK with a matching
+  `--fingerprint`: exit 0, "unchanged". Another KEK named: exit 1 with no
+  Secure Enclave call. One case per starting mode: 0400, 0440, 0600, 0640
+  and 0644, and 0660 refused as `FILE_UNTRUSTED`. A forced publish failure
+  writes 2005 and no 1016.
+
+### L1d. Event 1016 has no `old_provider` field (§17.7)
+
+- **Where:** `HkdfGuardNativeMacOS/HkdfGuardAudit.swift:541-548`
+  (`auditDekRewrapped`).
+- **Problem:** §17.7 now lists `old_provider` before `provider`, at
+  warning severity when they differ. The Mac record has `provider` only.
+- **Fix:** add `old_provider=`. On the Mac a re-wrap never changes
+  provider: the CLI refuses machine-scoped services, and there is no
+  `allow_unwrap_from_lower_provider` setting. So the field equals
+  `provider`, the record stays at info, and Linux's once-per-process
+  lower-provider warning does not apply. Note this as a platform
+  difference in the README's audit table, so the field set matches across
+  platforms.
+- **Verify:** an audit-capture test asserts the field order and info
+  severity for both `hkdfguard_rewrap_dek` and the CLI's 1016.
+
+### L1e. Delivery accepts an envelope older than the newest accepted (`dek-delivery-v1.md` §5.3)
+
+- **Where:** `HkdfGuardNativeMacOS/HkdfGuardDeliveryFormat.swift:312-323`
+  (`ReplayState.verdict`).
+- **Problem:** the floor rises only to `min(created_at, now)`. After an
+  envelope B dated up to S ahead of the Mac's clock is accepted, an older
+  envelope A that was never delivered, dated between the floor and B's
+  `created_at`, is still accepted and replaces B's DEK.
+- **Fix:** in `verdict`, after the floor check, refuse as
+  `ENVELOPE_REPLAYED` an envelope whose `createdAt` is earlier than the
+  largest `createdAt` in `entries`; equal times pass. The message names
+  the time deliveries resume (that largest `createdAt`). The state file
+  format does not change. Update the comment on `recording`, which still
+  gives the old reason.
+- **Verify:** unit tests on `verdict`. A after B as above is refused. An
+  envelope dated after B is accepted. A correctly dated envelope is refused
+  until `now` passes B's time and accepted after. The existing test at
+  `HkdfGuardNativeMacOSTests/HkdfGuardDeliveryTests.swift:484-493` asserts
+  the behaviour this change reverses: it expects an envelope dated 131 to
+  be `.fresh` right after one dated 400 was accepted. Change it to expect
+  `.replayed` until `now` passes 400, and keep its floor and "still
+  remembered" checks.
 
 ---
 
