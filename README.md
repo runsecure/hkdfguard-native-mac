@@ -215,7 +215,8 @@ altered, or sealed for a different service.
 - A key file can be **swapped** for another genuine one only by someone who
   can write it as its owner (or root). `hkdfguard_open_file` refuses files
   owned by anyone else, writable by anyone else, reached through a
-  symbolic link, or in a folder someone else can write (`-39`); the AEAD rejects any alteration of a
+  symbolic link someone else could change, or in a folder someone else
+  can write (`-39`); the AEAD rejects any alteration of a
   genuine file; `wrap --fingerprint` and the fingerprint check at unwrap
   reject a payload for the wrong KEK.
 - Whoever **is** the owning user — or has code running as them — can wrap a
@@ -471,8 +472,10 @@ reach `out` only on success; on any failure the whole declared capacity of
 
 - **Safe opening.** The path must name a regular file. A symbolic link as
   its last component is refused, not followed (`O_NOFOLLOW`), as
-  `fileInsecure` (-39); symlinks in
-  directory components resolve as usual, so `/etc/...` works. A FIFO,
+  `fileInsecure` (-39). A symlink to a folder partway along the path is
+  followed only if it, and the folder holding it, pass the same checks as
+  the folders the file sits in (see **Symbolic links to folders in the
+  path**), so `/etc/...` and `/tmp/...` work. A FIFO,
   socket, directory, or device is refused without blocking. Every check is
   made on the opened descriptor (`fstat`), so it describes the file that is
   actually read. At most 126 bytes are read, and a file larger than a
@@ -530,16 +533,18 @@ reach `out` only on success; on any failure the whole declared capacity of
   privileged process is pointed at arbitrary files), and don't use relative
   paths, which resolve against a working directory the caller may not
   control. Keep the file in a directory only its owner can write.
-- **Symbolic links to folders in the path.** A link to a folder
-  partway along the path is followed, and is not itself checked: the
-  checks above apply to the folders the file really sits in. So whoever
-  can change that link — anyone who can write the folder holding it —
-  decides which folder the path names. If they point it at another folder
-  that passes the checks (one of this user's own, say), they choose which
-  of this user's genuine key files is read: an older one for the same
-  service (see **Replay**), or another service's, which unwrap refuses as
-  a fingerprint mismatch (-16). Use a path whose only symbolic links are
-  the root-owned system ones (`/tmp`, `/var`, `/etc`).
+- **Symbolic links to folders in the path.** Whoever can change a link
+  partway along the path decides which folder the path names: pointed at
+  another folder that passes the checks, it picks which of this user's
+  genuine key files is read, an older one for the same service included
+  (see **Replay**). So the path is opened one component at a time, and a
+  link is followed only if it is owned by this user or root, no ACL lets
+  anyone else delete or change it, and the folder holding it passes the
+  folder checks above (a sticky folder is excused, since others cannot
+  remove or replace this user's link there). Otherwise the open fails
+  with `fileInsecure` (-39). A `current -> releases/41` link in a
+  group-writable `/opt/app` is refused; the root-owned system links
+  (`/tmp`, `/var`, `/etc`) pass. At most 32 links are followed.
 - **Replay.** A genuine payload is genuine forever. Nothing in it records
   when it was made or whether it is the latest, so someone who can write
   the key file as its owner (or as root) can put back an *older* payload
@@ -606,7 +611,7 @@ CLI prints, and the audit trail records, for
 | `-36` | `ERR_FILE_TOO_LONG` | `fileTooLong` | more than 133 bytes |
 | `-37` | `ERR_FILE_PLAINTEXT_KEY` | `fileUnprotectedKey` | the file appears to hold a bare, unwrapped DEK (any 32-byte value as raw/base64/hex matches). **Treat the key as exposed** and rotate it |
 | `-38` | `ERR_FILE_MALFORMED` | `fileMalformed` | 133 bytes, but the fingerprint is all zeros |
-| `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed); owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file is directly in), or has an ACL letting someone else add or remove entries |
+| `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed), or a path through a link to a folder that someone else could retarget; owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file is directly in), or has an ACL letting someone else add or remove entries |
 | `-96` | `ERR_MAC_ACCESS_CONTROL_CREATION_FAILED` | `accessControlCreationFailed` | refines `ERR_PROVIDER_ERROR` (-4) |
 | `-97` | `ERR_MAC_KEY_GENERATION_FAILED` | `keyGenerationFailed` | the enclave refused to generate a key; refines -4 |
 | `-98` | `ERR_MAC_KEYCHAIN_WRITE_FAILED` | `keychainWriteFailed` | refines -4 |
@@ -788,8 +793,14 @@ What keeps a cached key honest, all set in the
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `-114` and event 2010). The count is per key and algorithm, shared by every
 session with that DEK and kept across idle evictions; decryption never uses
-it. It is not counted across processes or machines: rotate the DEK well
-before the total gets near the limit.
+it. It is not counted across processes or machines, and it starts again
+at every restart and in every forked child: it bounds one process's use
+of a DEK, not the DEK's. Across a fleet, or over a DEK's life, nothing
+here counts the encryptions made. The bound that holds there is the DEK's
+age: set `PayloadEncryptMaxAgeSeconds` (see
+[DEK age](#dek-age-and-re-wrapping)) so a DEK stops encrypting before the
+processes using it could together make anywhere near 2^31 encryptions,
+and rotate it. It is off by default.
 
 ### Encrypting with a wrapped key
 

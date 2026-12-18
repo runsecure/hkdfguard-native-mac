@@ -26,6 +26,11 @@ import os
 @Suite
 struct HkdfGuardOpenFileTests {
 
+    /// Sets the calling thread's own working directory (nil: back to the
+    /// process's). In libSystem, but in no public header.
+    @_silgen_name("pthread_chdir_np")
+    private static func pthreadChdir(_ path: UnsafePointer<CChar>?) -> Int32
+
     private static let wrappedLength = 133 // 32 fingerprint + 1 suite + 32 salt + 12 nonce + 8 dek_created_at + 32 ct + 16 tag
 
     /// A fresh, empty directory for one test; removed by the caller's defer.
@@ -496,6 +501,82 @@ struct HkdfGuardOpenFileTests {
         #expect(Self.openFile(viaAlias).status == 0)
         try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: real.path)
         #expect(Self.openFile(viaAlias).status == -39, "the real folder is writable, whatever the path says")
+    }
+
+    /// Security review L2: a symlink in the folder part of the path is
+    /// followed only if nobody but this user or root can retarget it. A link
+    /// in a folder others can write -- `/opt/app/current` in a group-writable
+    /// `/opt/app`, say -- could be pointed at another genuine payload, an
+    /// older one included, by whoever can write there.
+    @Test func refusesAPathThroughASymlinkInAFolderOthersCanWrite() throws {
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = dir.appendingPathComponent("app", isDirectory: true)
+        let release = app.appendingPathComponent("releases", isDirectory: true)
+        try FileManager.default.createDirectory(at: release, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: release.path)
+        let file = release.appendingPathComponent("ingest.key")
+        try Self.write(Self.structurallyValidPayload(), to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        // Relative, as a deployment's `current` link usually is.
+        try FileManager.default.createSymbolicLink(atPath: app.appendingPathComponent("current").path, withDestinationPath: "releases")
+        let viaLink = app.appendingPathComponent("current/ingest.key").path
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.path)
+        #expect(Self.openFile(viaLink).status == 0, "a link in a folder only this user can write is followed")
+        #expect(Self.openFile(file.path).status == 0)
+
+        // The folder holding the link is group-writable; the folder the
+        // key is in (the link's target) is still trusted.
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: app.path)
+        let refused = Self.openFile(viaLink)
+        #expect(refused.status == -39, "the link's folder is writable by its group")
+        #expect(refused.zeroed)
+
+        // Sticky: others can't remove or replace this user's link.
+        try FileManager.default.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: app.path)
+        #expect(Self.openFile(viaLink).status == 0, "a sticky folder protects this user's link")
+
+        // A link whose ACL lets others delete it is refused even there.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.path)
+        let chmod = Process()
+        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmod.arguments = ["-h", "+a", "everyone allow delete", app.appendingPathComponent("current").path]
+        try chmod.run()
+        chmod.waitUntilExit()
+        try #require(chmod.terminationStatus == 0)
+        #expect(Self.openFile(viaLink).status == -39, "the link's ACL lets everyone delete it")
+    }
+
+    @Test func followsLinksInTrustedFoldersAsTheKernelWould() throws {
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let real = dir.appendingPathComponent("real", isDirectory: true)
+        let sub = real.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let file = real.appendingPathComponent("ingest.key")
+        try Self.write(Self.structurallyValidPayload(), to: file)
+        let fm = FileManager.default
+        // An absolute target, a chain of two links, ".." after a link (the
+        // target's parent, not the link's), and /tmp-style system links.
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("absolute").path, withDestinationPath: real.path)
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("chain").path, withDestinationPath: "absolute")
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("deep").path, withDestinationPath: "real/sub")
+        for path in ["absolute/ingest.key", "chain/ingest.key", "deep/../ingest.key", "./real/./ingest.key"] {
+            #expect(Self.openFile(dir.appendingPathComponent(path).path).status == 0, "\(path)")
+        }
+        // A loop is an error, not a hang.
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("loop").path, withDestinationPath: "loop")
+        #expect(Self.openFile(dir.appendingPathComponent("loop/ingest.key").path).status != 0)
+        // A dangling link is "not found", as before.
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("gone").path, withDestinationPath: "nowhere")
+        #expect(Self.openFile(dir.appendingPathComponent("gone/ingest.key").path).status == Self.openFile(dir.appendingPathComponent("nowhere/ingest.key").path).status)
+        // And a relative path from the current folder: this thread's own
+        // (pthread_chdir_np), so tests running alongside keep theirs.
+        try #require(Self.pthreadChdir(dir.path) == 0)
+        let relative = Self.openFile("chain/ingest.key").status
+        _ = Self.pthreadChdir(nil)
+        #expect(relative == 0)
     }
 
     @Test func checksEveryFolderEvenOneWhoseNameStartsWithACombiningMark() throws {

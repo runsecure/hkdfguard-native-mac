@@ -51,9 +51,8 @@ private func fileOpenStatus(errno code: Int32) -> HKDFGuardStatus {
 /// was found. (Working back from
 /// the open file instead, with F_GETPATH, fails for a hard-linked file:
 /// macOS reports whichever of its names was looked up last.)
-/// Folders that symlinks inside the path live in are not walked: someone
-/// able to retarget one could at most send the path to a different file
-/// that itself passes every check here.
+/// The folders that symlinks inside the path live in are checked as the
+/// path is opened (`openKeyFileFolder`), not here.
 ///
 /// A folder writable by the `admin` group (`/Applications`, say) fails.
 /// Every administrator could replace the key there without root.
@@ -61,7 +60,11 @@ private func fileOpenStatus(errno code: Int32) -> HKDFGuardStatus {
 /// `rootOnly` (the policy file's and machine keys' folders): every folder
 /// must be root's, not this user's, and no group or other write bit is
 /// excused by the sticky bit either.
-func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false) -> Bool {
+///
+/// `holdsKeyFile` false: `folderFd` is a folder further up the path -- one
+/// holding a symlink the path goes through -- so the sticky bit excuses it
+/// as it does every folder above the key's own.
+func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false, holdsKeyFile: Bool = true) -> Bool {
     // Walked by descriptor, from the key file's own folder up through
     // openat(fd, "..") until a folder is its own parent (/): no path string
     // is decoded, split or looked up again, so neither an odd folder name
@@ -75,7 +78,7 @@ func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false) -> Bool {
     defer { close(current) }
 
     let uid = geteuid()
-    var isKeyFolder = true
+    var isKeyFolder = holdsKeyFile
     for _ in 0..<Int(MAXPATHLEN) { // a path has at most this many folders
         var info = stat()
         guard fstat(current, &info) == 0,
@@ -109,6 +112,104 @@ func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false) -> Bool {
         current = parent
     }
     return false
+}
+
+/// What opening the folder part of a key-file path came to.
+enum KeyFileFolderOpen: Equatable {
+    case opened(Int32)
+    /// The open failed with this errno.
+    case failed(Int32)
+    /// A symlink in the path is one someone other than this user or root
+    /// could retarget: FILE_INSECURE.
+    case untrustedLink
+}
+
+/// Opens the folder `path` names, one component at a time, following no
+/// symlink until the folder holding it, and the link itself, have been
+/// found trustworthy (security review L2).
+///
+/// The folders the key file sits in are walked after the open
+/// (`keyFileFoldersAreTrusted`, going up through ".."). That walk never
+/// sees a folder that only holds a symlink the path goes through --
+/// `/opt/app/current -> releases/41`, say: the folder walked up from is the
+/// link's target. Whoever can retarget such a link can send the service to
+/// another genuine payload for the same KEK, an older one included. So each
+/// link met is checked where it is: the folder holding it must pass the
+/// same walk (with the sticky bit excusing it, as for any folder above the
+/// key's own), and the link must be this user's or root's, with no ACL
+/// letting anyone else delete or change it. `/etc`, `/tmp` and `/var` work:
+/// they are root's links in `/`.
+///
+/// A relative path starts at the current folder; absolute link targets
+/// restart at `/`. At most `MAXSYMLINKS` links are followed (ELOOP past
+/// that), as the kernel would.
+func openKeyFileFolder(_ path: [UInt8]) -> KeyFileFolderOpen {
+    func openRetrying(_ open: () -> Int32) -> Int32 {
+        var fd: Int32
+        repeat { fd = open() } while fd < 0 && errno == EINTR
+        return fd
+    }
+    func start(_ absolute: Bool) -> Int32 {
+        openRetrying { Darwin.open(absolute ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+    }
+    func components(_ bytes: ArraySlice<UInt8>) -> [[UInt8]] {
+        bytes.split(separator: 0x2F, omittingEmptySubsequences: true).map(Array.init).filter { $0 != [0x2E] } // "." changes nothing
+    }
+
+    var current = start(path.first == 0x2F)
+    guard current >= 0 else { return .failed(errno) }
+    var pending = Array(components(path[...]).reversed()) // a stack: next component last
+    var linksFollowed = 0
+    let uid = geteuid()
+
+    while let name = pending.popLast() {
+        let cName = name.map { CChar(bitPattern: $0) } + [0]
+        let next = openRetrying { openat(current, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        if next >= 0 {
+            close(current)
+            current = next
+            continue
+        }
+        let openErrno = errno
+        // Not a folder: a symlink to follow, or the open's own error.
+        let link = openRetrying { openat(current, cName, O_RDONLY | O_SYMLINK | O_NONBLOCK | O_CLOEXEC) }
+        var info = stat()
+        guard link >= 0, fstat(link, &info) == 0, info.st_mode & S_IFMT == S_IFLNK else {
+            if link >= 0 { close(link) }
+            close(current)
+            return .failed(openErrno)
+        }
+        let linkTrusted = (info.st_uid == 0 || info.st_uid == uid)
+            && !onVolumeIgnoringOwnership(link)
+            && !aclGrantsOthersAChange(fd: link, isFolder: false)
+        close(link)
+        linksFollowed += 1
+        guard linksFollowed <= Int(MAXSYMLINKS) else {
+            close(current)
+            return .failed(ELOOP)
+        }
+        guard linkTrusted, keyFileFoldersAreTrusted(folderFd: current, holdsKeyFile: false) else {
+            close(current)
+            return .untrustedLink
+        }
+        // The link and its folder are this user's or root's alone, so what
+        // is read here is what was just checked.
+        var target = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let length = readlinkat(current, cName, &target, target.count)
+        guard length > 0, length < target.count else {
+            let readErrno = length < 0 ? errno : ENAMETOOLONG
+            close(current)
+            return .failed(readErrno)
+        }
+        let targetBytes = target[..<length].map { UInt8(bitPattern: $0) }
+        pending += components(targetBytes[...]).reversed()
+        if targetBytes.first == 0x2F {
+            close(current)
+            current = start(true)
+            guard current >= 0 else { return .failed(errno) }
+        }
+    }
+    return .opened(current)
 }
 
 /// Whether `fd` is on a volume mounted with ownership ignored (the default
@@ -255,14 +356,14 @@ private func readWrappedFile(
         ? [0x2E, 0] // "." -- a bare file name is in the current folder
         : lastSlash == 0 ? [0x2F, 0] : Array(UnsafeBufferPointer(start: path, count: lastSlash)) + [0]
 
-    // Symlinks in the folder part resolve as usual, so /etc and /tmp --
-    // themselves symlinks into /private -- work.
-    var folderFd: Int32
-    repeat {
-        folderFd = open(folderPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-    } while folderFd < 0 && errno == EINTR
-    guard folderFd >= 0 else {
-        return (fileOpenStatus(errno: errno), 0)
+    // Symlinks in the folder part are followed only where nobody but this
+    // user or root can retarget them (openKeyFileFolder), so /etc and
+    // /tmp -- root's symlinks into /private -- work.
+    let folderFd: Int32
+    switch openKeyFileFolder(folderPath.dropLast().map { UInt8(bitPattern: $0) }) {
+    case .opened(let fd): folderFd = fd
+    case .failed(let error): return (fileOpenStatus(errno: error), 0)
+    case .untrustedLink: return (.fileInsecure, 0)
     }
     defer { close(folderFd) }
 

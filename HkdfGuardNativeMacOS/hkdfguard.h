@@ -223,7 +223,9 @@ extern "C" {
  *   FILE_IO (-34)              also: the path names a directory, FIFO,
  *                              socket, or device.
  *   FILE_UNTRUSTED (-39)       also: the path's last component is a symbolic
- *                              link (refused, never followed).
+ *                              link (refused, never followed), or a link
+ *                              to a folder in the path is one someone
+ *                              else could retarget.
  * PROVIDER_ERROR (-4) itself is never returned: macOS always reports one of
  * its refinements (-96..-100) instead.
  */
@@ -710,8 +712,11 @@ int hkdfguard_generate_and_wrap_dek(
 // /Applications, is refused. A root-owned file deployed by an administrator must
 // still be readable by the caller -- 0644, or 0640 with a shared group --
 // or it is HKDFGUARD_ERR_FILE_ACCESS_DENIED. A
-// symbolic link as its last component is refused (HKDFGUARD_ERR_FILE_UNTRUSTED), not followed;
-// symlinks in directory components resolve as usual (/etc, /tmp). A FIFO,
+// symbolic link as its last component is refused (HKDFGUARD_ERR_FILE_UNTRUSTED), not followed.
+// A symlink in a directory component is followed only if it is owned by
+// root or this user, no ACL lets anyone else change it, and the folder
+// holding it passes the folder checks above (sticky excused);
+// otherwise HKDFGUARD_ERR_FILE_UNTRUSTED. /etc, /tmp and /var pass. A FIFO,
 // socket, directory, or device is refused (HKDFGUARD_ERR_FILE_IO) without blocking. Every
 // check is made on the opened descriptor, so it describes the file that is
 // read.
@@ -912,7 +917,10 @@ int hkdfguard_open_file(
 // see above); the key's encryption budget
 // (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31 encryptions
 // per key and algorithm per process, kept across idle evictions; rotate the
-// DEK to reset it. An RNG or cipher failure is HKDFGUARD_ERR_CRYPTO_ERROR.
+// DEK to reset it. It starts again in every new process and forked child,
+// so it does not bound a DEK's total use across processes, machines or
+// time: PayloadEncryptMaxAgeSeconds (off by default) is that bound. An RNG
+// or cipher failure is HKDFGUARD_ERR_CRYPTO_ERROR.
 int hkdfguard_encrypt(
     const char* HKDFGUARD_NONNULL service,
     const char* HKDFGUARD_NONNULL key_file_path,

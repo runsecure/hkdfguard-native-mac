@@ -95,7 +95,8 @@ Record the outcome next to the finding before starting on it.
   review's command as a security admin who is not a deployer and expects
   the refusal and the machine key file byte-identical; it needs root, so it
   is still to be run. The role-refusal audit record is `requireAdminRole`'s
-  own, unchanged.
+  own, unchanged. Run 2026-12-18 by the maintainer (`sudo
+  scripts/verify-machine-scope.sh`): passes.
 
 ### M2. A plain Release build of `hkdfguard-app` carries the production keychain group
 
@@ -118,9 +119,9 @@ Record the outcome next to the finding before starting on it.
   now defaults to `hkdfguard.tests.entitlements` in the app's Release
   configuration; `-showBuildSettings` confirms Release takes the test file
   by default and the production file when `build-dist.sh` passes it.
-  `CODE_SIGN_INJECT_BASE_ENTITLEMENTS` is unchanged. Still to run: V2 again
-  (`phase0-user-checks.sh v2`, expecting the test group) and a
-  `./build-dist.sh` export, expecting the production group.
+  `CODE_SIGN_INJECT_BASE_ENTITLEMENTS` is unchanged. V2 rerun and a
+  `./build-dist.sh` export, 2026-12-18 by the maintainer: a plain Release
+  app carries the test group, and the exported app the production group.
 
 ---
 
@@ -276,6 +277,10 @@ belongs in the Linux repository first.
 
 ## Step 3: library fixes
 
+Verified 2026-12-18 by the maintainer on Apple silicon: the full suite in
+legacy and hosted mode and `scripts/verify-machine-scope.sh` all pass with
+L2 to L7 applied.
+
 ### L2. A symlink in the key-file path's prefix is outside the folder trust walk
 
 - **Where:** `HkdfGuardNativeMacOS/HkdfGuardKeyFile.swift:260-263`
@@ -295,6 +300,18 @@ belongs in the Linux repository first.
   links.
 - **Verify:** a test in `HkdfGuardOpenFileTests` with a symlink in a
   group-writable folder pointing at a trusted folder; expect `-39`.
+- **Status (uncommitted on this branch):** done, the preferred fix.
+  `openKeyFileFolder` opens the folder part one component at a time with
+  `O_NOFOLLOW`. A link is followed only if it is owned by this user or
+  root, sits on a volume that keeps ownership, has no ACL letting anyone
+  else change it, and the folder holding it passes
+  `keyFileFoldersAreTrusted` (sticky excused, as for any folder above the
+  key's own). Otherwise `-39`. Absolute targets restart at `/`; at most
+  `MAXSYMLINKS` links (ELOOP). Tests:
+  `refusesAPathThroughASymlinkInAFolderOthersCanWrite` (0775 holding
+  folder: `-39`; 1777: accepted; an `everyone allow delete` ACL on the
+  link: `-39`) and `followsLinksInTrustedFoldersAsTheKernelWould`. README
+  and `hkdfguard.h` updated.
 
 ### L3. The unwrap audit record hashes the caller's buffer, not the bytes opened
 
@@ -307,6 +324,12 @@ belongs in the Linux repository first.
   audit from that.
 - **Verify:** a test that rewrites the buffer from inside a seam between
   the copy and the audit and checks the record's hash is the original's.
+- **Status (uncommitted on this branch):** done. The core returns the copy
+  it opened, and event 1003 is written from it. The test-only
+  `UnwrapTestSeam.afterOpen` runs between the open and the audit;
+  `theUnwrapRecordNamesThePayloadOpenedNotTheBufferAfterwards` overwrites
+  the caller's buffer there and finds the original's `payload_sha256` and
+  `kek_fingerprint` in the record.
 
 ### L4. The "more than one keychain holds this item" check fails open
 
@@ -320,6 +343,14 @@ belongs in the Linux repository first.
 - **Verify:** the delivery store already takes an injectable
   `copyMatching`; add the same seam for the KEK lookup and test each
   status.
+- **Status (uncommitted on this branch):** done. Both lookups go through
+  `searchForDuplicateKeychainItems`: success with at most one item, or
+  `errSecItemNotFound`, lets the read go ahead; more than one is refused as
+  before; the four access statuses are `.accessDenied`; any other status,
+  or success with no list, is `.failed`. `loadKEKDataRepresentation` takes
+  `copyMatching`. Test:
+  `aSearchForASecondItemThatCannotBeAnsweredRefusesTheLookup`, which also
+  checks that no read follows a refused search.
 
 ### L5. The encryption budget is per process
 
@@ -333,6 +364,11 @@ belongs in the Linux repository first.
   or default `PayloadEncryptMaxAgeSeconds`; that is a cross-platform policy
   decision.
 - **Verify:** none needed for the documentation change.
+- **Status (uncommitted on this branch):** documented in the README's
+  "Encryption budget" paragraph and at `hkdfguard_encrypt` in
+  `hkdfguard.h`. Whether production mode should require or default
+  `PayloadEncryptMaxAgeSeconds` is still open, as a cross-platform
+  decision.
 
 ### L6. The hardening check is a point-in-time read of two status bits
 
@@ -345,6 +381,9 @@ belongs in the Linux repository first.
   with a comment saying so.
 - **Verify:** `codeSignatureWeaknesses` against a hardened and an
   unhardened test host.
+- **Status (uncommitted on this branch):** closed with a comment. V3
+  showed the Hardened Runtime implies `CS_HARD` and `CS_KILL`, so the
+  `CS_RUNTIME` check covers them.
 
 ### L7. Minor hygiene
 
@@ -361,6 +400,8 @@ belongs in the Linux repository first.
   passes through `[UInt8]` copies whose zeroing depends on the array being
   uniquely referenced (V7). If V7 fails, carry the blob in a `Data` with a
   zeroing deallocator, as `takeKeychainSecret` does for a KEK.
+- **Status (uncommitted on this branch):** L7a and L7b done. L7c needs no
+  change: V7 holds.
 
 ---
 

@@ -36,6 +36,12 @@ enum RewrapTestSeam {
     @TaskLocal static var beforeSeal: (@Sendable () -> Void)?
 }
 
+/// Runs inside hkdfguard_unwrap_dek once the payload has opened, before its
+/// audit record is written: a test rewrites the caller's buffer here.
+enum UnwrapTestSeam {
+    @TaskLocal static var afterOpen: (@Sendable () -> Void)?
+}
+
 /// Every seam is process-wide: the session tests that use them run
 /// serialized, and nothing else in the test run opens a session.
 enum SessionTestSeams {

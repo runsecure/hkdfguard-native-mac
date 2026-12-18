@@ -666,6 +666,32 @@ extension HkdfGuardSessionTests {
 
     // MARK: Section 17: unwrap and re-wrap
 
+    // Security review L3: the unwrap record names the payload that was
+    // opened, even if the caller rewrites its buffer before the record.
+    @available(macOS 26.0, *)
+    @Test func theUnwrapRecordNamesThePayloadOpenedNotTheBufferAfterwards() throws {
+        let (service, kek) = try Self.plantedService("unwrap.audit")
+        let payload = try Self.sealed(Self.randomDek(), kek, service: service, createdAt: wallClockNow())
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: payload.count)
+        defer { buffer.deallocate() }
+        buffer.initialize(from: payload, count: payload.count)
+        let address = UInt(bitPattern: buffer)
+        let count = payload.count
+        var out = [UInt8](repeating: 0, count: 32)
+        var outLen: Int32 = 32
+        let status = UnwrapTestSeam.$afterOpen.withValue({
+            UnsafeMutablePointer<UInt8>(bitPattern: address)!.update(repeating: 0xEE, count: count)
+        }) {
+            service.withCString { hkdfguard_unwrap_dek(servicePtr: $0, wrappedPtr: buffer, wrappedLen: Int32(count), outPtr: &out, outLen: &outLen) }
+        }
+        #expect(status == 0)
+        #expect(buffer.pointee == 0xEE, "the seam ran before the record")
+        let hex = { (bytes: [UInt8]) in bytes.map { String(format: "%02x", $0) }.joined() }
+        let record = try #require(Self.events(1003, service).last)
+        #expect(record.contains(" payload_sha256=\(hex(Array(SHA256.hash(data: payload)))) "), "\(record)")
+        #expect(record.contains(" kek_fingerprint=\(hex(Array(kek.fingerprint))) "), "\(record)")
+    }
+
     @available(macOS 26.0, *)
     @Test func unwrapRefusesAnExpiredDekBeforeWritingIt() throws {
         let (service, kek) = try Self.plantedService("age.unwrap")

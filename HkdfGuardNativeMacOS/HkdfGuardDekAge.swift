@@ -320,7 +320,7 @@ public func hkdfguardRewrapReplaced(
     }
     auditDekRewrapped(service: service, old: Data(bytes: oldPtr, count: hkdfguardWrappedLength),
                       new: Data(bytes: newPtr, count: hkdfguardWrappedLength),
-                      keyFile: Array(UnsafeRawBufferPointer(start: keyFilePtr, count: strlen(keyFilePtr))))
+                      keyFile: Array(UnsafeRawBufferPointer(start: keyFilePtr, count: strnlen(keyFilePtr, Int(PATH_MAX)))))
     return HKDFGuardStatus.success.rawValue
 }
 
