@@ -1,4 +1,5 @@
-// CLI tool with four commands:
+// CLI tool with eight commands (`delivery-key` and `delivery-signer`, and
+// `wrap`'s envelope sources, are in Delivery.swift):
 //
 //   provision  creates the persistent Secure Enclave KEK for a service if it
 //              does not exist yet. The ONLY command that creates keys.
@@ -22,6 +23,17 @@
 //              revives every payload under it.
 //   status     reports the keychain mode, whether a service's KEK exists, and
 //              its fingerprint. Read-only: never creates or deletes a key.
+//   rewrap     re-wraps a key file in place: the same DEK, with the same
+//              creation time, in a new payload with a new salt and nonce,
+//              through hkdfguard_rewrap_dek's checks (spec section 17.6).
+//              The DEK never leaves the library.
+//   decrypt    decrypts one value written by hkdfguard_encrypt or by a .NET,
+//              Go, Java, Node or Python port, with a key file's DEK, through
+//              hkdfguard_decrypt (docs/specs/aead-sessions-v1.md section 15).
+//              It never handles the DEK itself.
+//   delivery-key     creates, rotates, retires and shows the key a pipeline
+//              seals DEK envelopes to (docs/specs/dek-delivery-v1.md).
+//   delivery-signer  prints an envelope signer's fingerprint.
 //
 // Calls into the HkdfGuard library through its stable C ABI (`provision`:
 // `hkdfguard_kek_exists`, then `hkdfguard_create_kek`; `wrap`:
@@ -44,6 +56,14 @@
 //       ( --fingerprint|-fp <64 hex chars> | --corrupt )
 //
 //   hkdfguard status --service-name|-sn <name>
+//
+//   hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+//
+//   hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
+//       --algorithm|-alg <aesgcm256|chachapoly> \
+//       ( --value|-v <base64> | --value-stdin | --value-file <path> ) \
+//       ( --secret-name|-sid <name> [--purpose configuration|cache] |
+//         --purpose none | --aad-hex <hex> ) [--raw | --base64]
 //
 //   hkdfguard wrap \
 //       --key-file-path|-kf <key-file-path> \
@@ -142,6 +162,50 @@ func hkdfguard_wrap_dek(
     _ outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32
 
+// `decrypt`'s only library call: the plaintext of one encrypted value,
+// through the key file's session (docs/specs/aead-sessions-v1.md section 4).
+@_silgen_name("hkdfguard_decrypt")
+func hkdfguard_decrypt(
+    _ service: UnsafePointer<CChar>?,
+    _ keyFilePath: UnsafePointer<CChar>?,
+    _ algorithm: Int32,
+    _ aad: UnsafePointer<UInt8>?,
+    _ aadLen: Int32,
+    _ value: UnsafePointer<CChar>?,
+    _ valueLen: Int32,
+    _ out: UnsafeMutablePointer<UInt8>?,
+    _ outLen: UnsafeMutablePointer<Int32>?
+) -> Int32
+
+// `rewrap`: the key file, read with every check the library makes of one.
+@_silgen_name("hkdfguard_open_file")
+func hkdfguard_open_file(
+    _ path: UnsafePointer<CChar>?,
+    _ out: UnsafeMutablePointer<UInt8>?,
+    _ outLen: UnsafeMutablePointer<Int32>?
+) -> Int32
+
+// `rewrap`'s re-wrap: hkdfguard_rewrap_dek's checks, without event 1016,
+// which this tool asks for once the key file holds the new payload. Swift-
+// only entry points, exported under names no header declares, as the
+// delivery ones are (Delivery.swift). `out` has room for
+// wrappedPayloadLength bytes.
+@_silgen_name("hkdfguard.rewrap.key_file")
+func hkdfguardRewrapKeyFile(
+    _ service: UnsafePointer<CChar>?,
+    _ payload: UnsafePointer<UInt8>?,
+    _ payloadLen: Int32,
+    _ out: UnsafeMutablePointer<UInt8>?
+) -> Int32
+
+@_silgen_name("hkdfguard.rewrap.replaced")
+func hkdfguardRewrapReplaced(
+    _ service: UnsafePointer<CChar>?,
+    _ old: UnsafePointer<UInt8>?,
+    _ new: UnsafePointer<UInt8>?,
+    _ keyFile: UnsafePointer<CChar>?
+) -> Int32
+
 // The library's wrap calls never create a KEK. `provision` is the only
 // command that calls hkdfguard_create_kek (see `provisionKEK` below);
 // hkdfguard_kek_exists also answers `retire` and `status`.
@@ -234,8 +298,10 @@ let programName = "hkdfguard"
 enum HKDFGuardStatus: Int32 {
     case success = 0                // OK
     case outputBufferTooSmall = -2  // ERR_BUFFER_TOO_SMALL
+    case internalError = -6         // ERR_INTERNAL_ERROR
     case kekNotFound = -17          // ERR_KEK_NOT_FOUND
     case kekCorrupted = -19         // ERR_KEK_INVALID
+    case ciphertextMalformed = -116 // ERR_CIPHERTEXT_MALFORMED
 }
 
 let statusDescriptions: [Int32: String] = [
@@ -244,7 +310,7 @@ let statusDescriptions: [Int32: String] = [
     -2:   "output buffer too small", // ERR_BUFFER_TOO_SMALL
     -3:   "the Secure Enclave is not available on this machine, or can't create the KEK suite the policy asks for (ML-KEM-1024 needs macOS 26 or later; KekSuite P-256 in the policy opts in to a classical KEK)", // ERR_PROVIDER_UNAVAILABLE
     -5:   "a cryptographic operation failed", // ERR_CRYPTO_ERROR
-    -6:   "internal error: the library produced an unexpected output length", // ERR_INTERNAL_ERROR
+    -6:   "internal error: the library produced an unexpected output length, or this Mac's clock is not set (it reads earlier than 2026), so a new DEK can't be dated", // ERR_INTERNAL_ERROR
     -8:   "the service name is missing, empty, longer than 128 characters, or contains a character other than an ASCII letter, digit, or '.', starts with '.', or contains \"..\"", // ERR_INVALID_SERVICE_NAME
     -9:   "the hkdfguard policy (a managed com.hkdfguard profile, or /Library/Application Support/HkdfGuard/policy.plist) can't be used -- run `\(programName) status` to see why", // ERR_POLICY_INVALID
     -10:  "the wrapped payload is malformed", // ERR_PAYLOAD_MALFORMED
@@ -268,6 +334,82 @@ let statusDescriptions: [Int32: String] = [
     -98:  "failed to persist the newly generated key to the keychain", // ERR_MAC_KEYCHAIN_WRITE_FAILED
     -99:  "the newly created key could not be verified after being stored", // ERR_MAC_KEK_VERIFICATION_FAILED
     -100: "reading the keychain failed", // ERR_MAC_KEYCHAIN_READ_FAILED
+    -112: "the key file's session is suspended: its DEK could not be revealed again from the key file and KEK (see the audit log); retry later", // ERR_SESSION_SUSPENDED
+    -113: "this process already holds the policy's maximum number of key files (SessionMaxSessions)", // ERR_SESSION_LIMIT_REACHED
+    -114: "this key has reached its encryption limit in this process; rotate the DEK", // ERR_ENCRYPTION_LIMIT_REACHED
+    -115: "the algorithm is not one this library supports", // ERR_ALGORITHM_UNSUPPORTED
+    -116: "value is not a valid encrypted value", // ERR_CIPHERTEXT_MALFORMED
+    -117: "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value was altered", // ERR_CIPHERTEXT_AUTH_FAILED
+    -118: "the session's key memory could not be locked into RAM as the policy requires (see SessionRequireLockedMemory)", // ERR_MEMORY_PROTECTION_FAILED
+    -119: "the key is older than the policy's PayloadEncryptMaxAgeSeconds: encrypt with a new DEK; decryption still works", // ERR_KEY_ROTATION_REQUIRED
+    -120: "the key is older than the policy's PayloadMaxAgeSeconds, or dated in the future while an age limit is set, and can't be used (see the audit log, event 2014)", // ERR_PAYLOAD_EXPIRED
+    -128: "envelope delivery is not available here: it needs macOS 26 or later and a user-scoped service", // ERR_DELIVERY_UNSUPPORTED
+    -129: "no delivery key exists for this service -- run `\(programName) delivery-key create` first", // ERR_DELIVERY_KEY_NOT_FOUND
+    -130: "the input is not a well-formed DEK envelope", // ERR_ENVELOPE_MALFORMED
+    -131: "the envelope was sealed for a different service", // ERR_ENVELOPE_WRONG_SERVICE
+    -132: "the envelope was sealed to a delivery key that is not this service's current or previous one", // ERR_ENVELOPE_WRONG_DELIVERY_KEY
+    -133: "the envelope's signer is not one the policy pins for this service (DeliveryPinnedSigners)", // ERR_ENVELOPE_SIGNER_UNTRUSTED
+    -134: "the envelope's signature does not verify", // ERR_ENVELOPE_SIGNATURE_INVALID
+    -135: "the envelope has expired, is dated in the future, or allows a longer lifetime than the policy does", // ERR_ENVELOPE_EXPIRED
+    -136: "the envelope has been delivered before, or is older than one already delivered", // ERR_ENVELOPE_REPLAYED
+    -137: "the envelope's contents failed authentication", // ERR_ENVELOPE_AUTH_FAILED
+    -138: "the policy requires this service's DEK to arrive in a signed envelope (DeliveryRequireSigned): use --dek-envelope-stdin or --dek-envelope-file", // ERR_SIGNED_DELIVERY_REQUIRED
+]
+
+// Each code's HKDFGUARD_ERR_* name without the HKDFGUARD_ prefix, for
+// `decrypt`'s messages (section 15.6 of the spec: a library failure names
+// its code). The tests check every entry against hkdfguard.h, and that it
+// names every code statusDescriptions explains.
+let statusNames: [Int32: String] = [
+    0:    "OK",
+    -1:   "ERR_INVALID_ARGUMENT",
+    -2:   "ERR_BUFFER_TOO_SMALL",
+    -3:   "ERR_PROVIDER_UNAVAILABLE",
+    -5:   "ERR_CRYPTO_ERROR",
+    -6:   "ERR_INTERNAL_ERROR",
+    -8:   "ERR_INVALID_SERVICE_NAME",
+    -9:   "ERR_POLICY_INVALID",
+    -10:  "ERR_PAYLOAD_MALFORMED",
+    -11:  "ERR_PAYLOAD_AUTH_FAILED",
+    -12:  "ERR_PAYLOAD_UNSUPPORTED",
+    -16:  "ERR_KEK_FINGERPRINT_MISMATCH",
+    -17:  "ERR_KEK_NOT_FOUND",
+    -18:  "ERR_KEK_ACCESS_DENIED",
+    -19:  "ERR_KEK_INVALID",
+    -20:  "ERR_PROCESS_HARDENING_FAILED",
+    -32:  "ERR_FILE_NOT_FOUND",
+    -33:  "ERR_FILE_ACCESS_DENIED",
+    -34:  "ERR_FILE_IO",
+    -35:  "ERR_FILE_TOO_SHORT",
+    -36:  "ERR_FILE_TOO_LONG",
+    -37:  "ERR_FILE_PLAINTEXT_KEY",
+    -38:  "ERR_FILE_MALFORMED",
+    -39:  "ERR_FILE_UNTRUSTED",
+    -96:  "ERR_MAC_ACCESS_CONTROL_CREATION_FAILED",
+    -97:  "ERR_MAC_KEY_GENERATION_FAILED",
+    -98:  "ERR_MAC_KEYCHAIN_WRITE_FAILED",
+    -99:  "ERR_MAC_KEK_VERIFICATION_FAILED",
+    -100: "ERR_MAC_KEYCHAIN_READ_FAILED",
+    -112: "ERR_SESSION_SUSPENDED",
+    -113: "ERR_SESSION_LIMIT_REACHED",
+    -114: "ERR_ENCRYPTION_LIMIT_REACHED",
+    -115: "ERR_ALGORITHM_UNSUPPORTED",
+    -116: "ERR_CIPHERTEXT_MALFORMED",
+    -117: "ERR_CIPHERTEXT_AUTH_FAILED",
+    -118: "ERR_MEMORY_PROTECTION_FAILED",
+    -119: "ERR_KEY_ROTATION_REQUIRED",
+    -120: "ERR_PAYLOAD_EXPIRED",
+    -128: "ERR_DELIVERY_UNSUPPORTED",
+    -129: "ERR_DELIVERY_KEY_NOT_FOUND",
+    -130: "ERR_ENVELOPE_MALFORMED",
+    -131: "ERR_ENVELOPE_WRONG_SERVICE",
+    -132: "ERR_ENVELOPE_WRONG_DELIVERY_KEY",
+    -133: "ERR_ENVELOPE_SIGNER_UNTRUSTED",
+    -134: "ERR_ENVELOPE_SIGNATURE_INVALID",
+    -135: "ERR_ENVELOPE_EXPIRED",
+    -136: "ERR_ENVELOPE_REPLAYED",
+    -137: "ERR_ENVELOPE_AUTH_FAILED",
+    -138: "ERR_SIGNED_DELIVERY_REQUIRED",
 ]
 
 func describeStatus(_ code: Int32) -> String {
@@ -284,7 +426,8 @@ let dekLen = 32
 let initialWrappedCapacity = 512
 
 // Where the DEK comes from. Exactly one must be given (see parseArgs).
-enum DekSource {
+/// Where `wrap` takes a plaintext DEK from.
+enum PlaintextDekSource {
     case stdin               // --dek-stdin
     case file(String)        // --dek-file <path>
 
@@ -293,6 +436,30 @@ enum DekSource {
         case .stdin: return "--dek-stdin"
         case .file: return "--dek-file"
         }
+    }
+}
+
+/// Where `wrap` takes a signed, encrypted envelope from (see Delivery.swift).
+enum EnvelopeSource {
+    case stdin               // --dek-envelope-stdin
+    case file(String)        // --dek-envelope-file <path>
+
+    var flag: String {
+        switch self {
+        case .stdin: return "--dek-envelope-stdin"
+        case .file: return "--dek-envelope-file"
+        }
+    }
+}
+
+enum DekSource {
+    case plaintext(PlaintextDekSource)
+    case envelope(EnvelopeSource)
+
+    /// A signed, encrypted envelope, not a plaintext DEK.
+    var isEnvelope: Bool {
+        if case .envelope = self { return true }
+        return false
     }
 }
 
@@ -318,6 +485,11 @@ enum RetireConfirmation {
     case corrupt              // --corrupt: an item the library reports as kekCorrupted
 }
 
+struct RewrapArgs {
+    var keyFilePath: String
+    var serviceName: String
+}
+
 struct RetireArgs {
     var serviceName: String
     var confirmation: RetireConfirmation
@@ -328,11 +500,16 @@ enum Command {
     case wrap(WrapArgs)
     case retire(RetireArgs)
     case status(serviceName: String)
+    case rewrap(RewrapArgs)
+    case decrypt(DecryptArgs)
+    case deliveryKey(DeliveryKeyArgs)       // see Delivery.swift
+    case deliverySigner(DeliverySignerArgs) // see Delivery.swift
     case systemJob(folder: String) // internal: see MachineScope.swift
     case help
 }
 
 let dekSourceFlags = "--dek-stdin | --dek-file <path>"
+let envelopeSourceFlags = "--dek-envelope-stdin | --dek-envelope-file <path>"
 
 // Writes `text` to standard error with write(2). FileHandle.standardError
 // raises an Objective-C exception, which Swift can't catch, when descriptor
@@ -355,10 +532,23 @@ func printUsage() {
         Usage:
           \(programName) provision --service-name|-sn <name>
           \(programName) wrap --key-file-path|-kf <path> --service-name|-sn <name> \\
-                                    ( \(dekSourceFlags) ) [--group|-g <name>]
+                                    ( \(dekSourceFlags) |
+                                      \(envelopeSourceFlags) ) [--group|-g <name>]
                                     [--fingerprint|-fp <hex>] [--force|-f]
           \(programName) retire --service-name|-sn <name> ( --fingerprint|-fp <hex> | --corrupt )
           \(programName) status --service-name|-sn <name>
+          \(programName) rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+          \(programName) delivery-key create --service-name|-sn <name> --public-key-out <path>
+          \(programName) delivery-key rotate --service-name|-sn <name> --public-key-out <path>
+          \(programName) delivery-key retire --service-name|-sn <name> --fingerprint|-fp <hex>
+          \(programName) delivery-key show --service-name|-sn <name> \\
+                                    ( --public-key-out <path> | --stdout ) [--previous]
+          \(programName) delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
+          \(programName) decrypt --key-file-path|-kf <path> --service-name|-sn <name> \\
+                                    --algorithm|-alg <aesgcm256|chachapoly> \\
+                                    ( --value|-v <base64> | --value-stdin | --value-file <path> ) \\
+                                    ( --secret-name|-sid <name> [--purpose configuration|cache]
+                                      | --purpose none | --aad-hex <hex> ) [--raw | --base64]
 
         Commands:
           provision   create the Secure Enclave KEK for <name> if it does not exist yet.
@@ -382,6 +572,26 @@ func printUsage() {
                       one the library refuses for its ownership or permissions is not.
           status     report the KEK's scope (and keychain mode), whether it exists,
                       and its fingerprint. Read-only: never creates or deletes anything.
+          rewrap     re-wrap the key file at <path> in place under <name>'s KEK: the same
+                      DEK, with the same creation time, in a new payload. Not DEK
+                      rotation, and on macOS not KEK rotation either: a service has one
+                      KEK. The file keeps its owner, group and mode, and is replaced
+                      atomically. User-scoped services only.
+          delivery-key  manage the key a pipeline seals DEK envelopes to: an ML-KEM-1024
+                      key in the Secure Enclave, for a user-scoped service on macOS 26
+                      or later. create makes it if there is none and writes its public
+                      half (1568 raw bytes) to <path>; rotate makes a new one and keeps
+                      the old as the previous key, still accepted; retire deletes the
+                      previous key, by its fingerprint; show writes the public half
+                      again. Each prints the key's fingerprint -- pin it in the
+                      pipeline. This Mac opens envelopes and does not make them: seal
+                      with the Linux or Windows tool.
+          delivery-signer fingerprint  print the fingerprint of an ML-DSA-87 signer's
+                      public key (2592 raw bytes, or its DER SubjectPublicKeyInfo); with
+                      --service-name, the entry for the policy's DeliveryPinnedSigners.
+          decrypt    decrypt one value written by hkdfguard_encrypt or by a .NET, Go, Java,
+                      Node or Python port, with the DEK wrapped in <path>, and print the
+                      plaintext. Never handles the DEK itself: the library reveals it.
 
         Production mode: when a com.hkdfguard policy (an MDM profile, or
         /Library/Application Support/HkdfGuard/policy.plist) lists <name> in
@@ -395,6 +605,12 @@ func printUsage() {
           --dek-stdin         read the base64 DEK from standard input
           --dek-file <path>   read the base64 DEK from a file (a regular file, not a
                       symlink, owned by you or root, no group or other access)
+          --dek-envelope-stdin  read a signed, ML-KEM-encrypted DEK envelope (raw bytes)
+                      from standard input, in place of a plaintext DEK: it must be
+                      sealed to this service's delivery key, signed by a signer the
+                      policy pins, unexpired and not delivered before
+          --dek-envelope-file <path>  the same, from a file (a regular file, not a
+                      symlink; it holds no secret, so its permissions are not checked)
           --group|-g <name>   also let this group read the file (mode 0640): a dedicated
                       group for the service that unwraps it, which you belong to;
                       broad groups (staff, everyone, admin, wheel, ...) are refused
@@ -407,6 +623,30 @@ func printUsage() {
 
         The DEK is never accepted as a command-line argument (it would be visible
         to other processes via ps and recorded in shell history).
+
+        decrypt options:
+          --key-file-path|-kf <path>  the wrapped DEK (key file)
+          --service-name|-sn <name>   the service the DEK was wrapped for
+          --algorithm|-alg <name>     aesgcm256 or chachapoly
+          --value|-v <base64>         the encrypted value, bare base64 (strip an enc::v<n>::
+                      prefix first); or --value-stdin, or --value-file <path>, where one
+                      trailing newline is ignored
+          --secret-name|-sid <name>   the secret's name, bound as associated data the way
+                      the ports bind it (ASCII a-z upper-cased)
+          --purpose configuration|cache|none  which ports' binding (default configuration);
+                      none binds no associated data and takes no --secret-name
+          --aad-hex <hex>     the associated data itself, instead of --secret-name and --purpose
+          --raw               write the exact plaintext bytes, nothing added
+          --base64            write the plaintext as base64, then a newline
+                      (default: the plaintext as text, then a newline; refused if it is not
+                      UTF-8, or if stdout is a terminal and it holds control characters)
+
+        decrypt examples:
+          \(programName) decrypt -kf key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db -v "${VALUE#enc::v*::}"
+          printf '%s' "$VALUE" | \(programName) decrypt -kf key.bin -sn svc -alg chachapoly --purpose none --value-stdin --raw | consumer
+
+        Prefer piping --raw into the program that needs the secret: a shell variable,
+        and above all an exported one, hands it to every child process.
 
         """
     )
@@ -458,7 +698,7 @@ func setOnce(_ flag: inout Bool, _ name: String) throws {
     flag = true
 }
 
-let subcommandList = "`provision`, `wrap`, `retire` or `status`"
+let subcommandList = "`provision`, `wrap`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"
 
 func parseArgs(_ arguments: [String]) throws -> Command {
     var rest = Array(arguments.dropFirst()) // skip argv[0]
@@ -484,6 +724,18 @@ func parseArgs(_ arguments: [String]) throws -> Command {
         return try parseRetire(rest)
     case "status":
         return try parseStatus(rest)
+    case "rewrap":
+        return try parseRewrap(rest)
+    case "delivery-key":
+        return try parseDeliveryKey(rest)
+    case "delivery-signer":
+        return try parseDeliverySigner(rest)
+    case "seal-dek", "signer-key", "attach-signature":
+        // The Linux and Windows tools' commands for making an envelope.
+        throw CLIError("`\(command)` is not available on macOS: a Mac opens DEK envelopes and does not make them; seal and sign envelopes with the Linux or Windows hkdfguard tool")
+    case "decrypt":
+        // argv[0] and the subcommand precede `rest`.
+        return try parseDecrypt(rest, rawArgumentOffset: 2)
     default:
         throw CLIError("unknown subcommand \"\(command)\": expected \(subcommandList)")
     }
@@ -504,6 +756,31 @@ func parseStatus(_ arguments: [String]) throws -> Command {
     }
     guard let serviceName else { throw CLIError("status: missing required --service-name|-sn") }
     return .status(serviceName: serviceName)
+}
+
+func parseRewrap(_ arguments: [String]) throws -> Command {
+    var keyFilePath: String?
+    var serviceName: String?
+    var iterator = arguments.makeIterator()
+    while let arg = iterator.next() {
+        switch arg {
+        case "--help", "-h":
+            return .help
+        case "--service-name", "-sn":
+            try setOnce(&serviceName, "--service-name", parseServiceName(arg, &iterator))
+        case "--key-file-path", "-kf":
+            let value = try flagValue(arg, "--key-file-path", &iterator)
+            try setOnce(&keyFilePath, "--key-file-path", value)
+        case "--dek-stdin", "--dek-file", "--dek-envelope-stdin", "--dek-envelope-file", "--force", "-f", "--group", "-g",
+             "--fingerprint", "-fp":
+            throw CLIError("\(arg) is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, keeping its owner, group and mode")
+        default:
+            throw CLIError("unrecognized argument for `rewrap`: \(arg)")
+        }
+    }
+    guard let keyFilePath else { throw CLIError("rewrap: missing required --key-file-path|-kf") }
+    guard let serviceName else { throw CLIError("rewrap: missing required --service-name|-sn") }
+    return .rewrap(RewrapArgs(keyFilePath: keyFilePath, serviceName: serviceName))
 }
 
 func parseRetire(_ arguments: [String]) throws -> Command {
@@ -608,8 +885,11 @@ func parseWrap(_ arguments: [String]) throws -> Command {
     // the kind of ambiguity that leads to wrapping the wrong key. The Linux
     // tool's message.
     func setSource(_ source: DekSource) throws {
-        guard dekSource == nil else {
-            throw CLIError("give exactly one of --dek-stdin or --dek-file")
+        if let first = dekSource {
+            // Two plaintext sources keep the Linux tool's message.
+            throw CLIError(first.isEnvelope || source.isEnvelope
+                ? "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file"
+                : "give exactly one of --dek-stdin or --dek-file")
         }
         dekSource = source
     }
@@ -633,10 +913,15 @@ func parseWrap(_ arguments: [String]) throws -> Command {
             let value = try flagValue(arg, "--group", &iterator)
             try setOnce(&groupName, "--group", value)
         case "--dek-stdin":
-            try setSource(.stdin)
+            try setSource(.plaintext(.stdin))
         case "--dek-file":
             let value = try flagValue(arg, "--dek-file", &iterator)
-            try setSource(.file(value))
+            try setSource(.plaintext(.file(value)))
+        case "--dek-envelope-stdin":
+            try setSource(.envelope(.stdin))
+        case "--dek-envelope-file":
+            let value = try flagValue(arg, "--dek-envelope-file", &iterator)
+            try setSource(.envelope(.file(value)))
         case "--dek", "-d":
             // Rejected explicitly, with the reason, rather than falling
             // through to a generic "unrecognized argument" -- anyone
@@ -657,7 +942,7 @@ func parseWrap(_ arguments: [String]) throws -> Command {
     guard let keyFilePath else { throw CLIError("wrap: missing required --key-file-path|-kf") }
     guard let serviceName else { throw CLIError("wrap: missing required --service-name|-sn") }
     guard let dekSource else {
-        throw CLIError("wrap: missing required --dek-stdin or --dek-file <path>")
+        throw CLIError("wrap: missing required --dek-stdin or --dek-file <path> (or, for a signed envelope, --dek-envelope-stdin or --dek-envelope-file <path>)")
     }
 
     return .wrap(
@@ -670,6 +955,196 @@ func parseWrap(_ arguments: [String]) throws -> Command {
             groupName: groupName
         )
     )
+}
+
+// MARK: - decrypt's arguments (docs/specs/aead-sessions-v1.md section 15.1)
+
+// Where the encrypted value comes from. Unlike a DEK, it may be an
+// argument: it is ciphertext.
+enum ValueSource {
+    case argument(String) // --value
+    case stdin            // --value-stdin
+    case file(String)     // --value-file <path>
+}
+
+// The associated data: the ports' binding of a secret name (section 15.3),
+// none, or given outright.
+enum DecryptAad {
+    case purpose(prefix: String, secretName: String)
+    case empty
+    case hex([UInt8])
+}
+
+enum DecryptOutput {
+    case text
+    case raw
+    case base64
+}
+
+struct DecryptArgs {
+    var keyFilePath: String
+    var serviceName: String
+    var algorithm: Int32
+    var value: ValueSource
+    var aad: DecryptAad
+    var output: DecryptOutput
+}
+
+// Even-length hex, either case (or empty), or nil.
+func parseHex(_ text: String) -> [UInt8]? {
+    let digits = Array(text.utf8)
+    guard digits.count % 2 == 0 else { return nil }
+    func nibble(_ c: UInt8) -> UInt8? {
+        switch c {
+        case 0x30...0x39: return c - 0x30
+        case 0x41...0x46: return c - 0x41 + 10
+        case 0x61...0x66: return c - 0x61 + 10
+        default: return nil
+        }
+    }
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(digits.count / 2)
+    for i in stride(from: 0, to: digits.count, by: 2) {
+        guard let hi = nibble(digits[i]), let lo = nibble(digits[i + 1]) else { return nil }
+        bytes.append(hi << 4 | lo)
+    }
+    return bytes
+}
+
+// Whether argv[index] is valid UTF-8 as it arrived. CommandLine.arguments
+// repairs invalid bytes to U+FFFD, which would bind an AAD the operator
+// never typed, so a secret name is checked against the raw argument.
+func rawArgumentIsValidUTF8(_ index: Int) -> Bool {
+    guard index >= 0, index < Int(CommandLine.argc), let pointer = CommandLine.unsafeArgv[index] else {
+        return true // not from this process's argv: nothing to check against
+    }
+    return isValidUTF8(UnsafeRawBufferPointer(start: pointer, count: strlen(pointer)))
+}
+
+// `arguments` are argv[rawArgumentOffset...].
+func parseDecrypt(_ arguments: [String], rawArgumentOffset: Int) throws -> Command {
+    var keyFilePath: String?
+    var serviceName: String?
+    var secretName: String?
+    var algorithm: Int32?
+    var value: ValueSource?
+    var purpose: String?
+    var aadHex: [UInt8]?
+    var output: DecryptOutput?
+
+    func setValue(_ source: ValueSource) throws {
+        guard value == nil else {
+            throw CLIError("give exactly one of --value, --value-stdin or --value-file")
+        }
+        value = source
+    }
+    func setOutput(_ mode: DecryptOutput) throws {
+        guard output == nil else {
+            throw CLIError("give at most one of --raw or --base64")
+        }
+        output = mode
+    }
+
+    var iterator = arguments.makeIterator()
+    var consumed = 0 // how many of `arguments` the iterator has handed out
+    func nextIndex() -> Int { rawArgumentOffset + consumed - 1 }
+    while let arg = iterator.next() {
+        consumed += 1
+        // flagValue takes one more argument for every flag that has a value.
+        func takeValue(_ longName: String) throws -> String {
+            let v = try flagValue(arg, longName, &iterator)
+            consumed += 1
+            return v
+        }
+        switch arg {
+        case "--help", "-h":
+            return .help
+        case "--key-file-path", "-kf":
+            try setOnce(&keyFilePath, "--key-file-path", takeValue("--key-file-path"))
+        case "--service-name", "-sn":
+            try setOnce(&serviceName, "--service-name", takeValue("--service-name"))
+        case "--secret-name", "-sid":
+            let name = try takeValue("--secret-name")
+            guard rawArgumentIsValidUTF8(nextIndex()) else {
+                throw CLIError("--secret-name must be valid UTF-8")
+            }
+            try setOnce(&secretName, "--secret-name", name)
+        case "--algorithm", "-alg":
+            let name = try takeValue("--algorithm")
+            let code: Int32
+            switch name {
+            case "aesgcm256": code = 1  // HKDFGUARD_AEAD_AES_256_GCM
+            case "chachapoly": code = 2 // HKDFGUARD_AEAD_CHACHA20_POLY1305
+            default: throw CLIError("--algorithm must be aesgcm256 or chachapoly, not \"\(name)\"")
+            }
+            try setOnce(&algorithm, "--algorithm", code)
+        case "--value", "-v":
+            try setValue(.argument(takeValue("--value")))
+        case "--value-stdin":
+            try setValue(.stdin)
+        case "--value-file":
+            try setValue(.file(takeValue("--value-file")))
+        case "--purpose":
+            let name = try takeValue("--purpose")
+            guard ["configuration", "cache", "none"].contains(name) else {
+                throw CLIError("--purpose must be configuration, cache or none, not \"\(name)\"")
+            }
+            try setOnce(&purpose, "--purpose", name)
+        case "--aad-hex":
+            // May be empty (--aad-hex ""), unlike every other value.
+            guard let hex = iterator.next() else {
+                throw CLIError("--aad-hex requires a value (\"\" for none)")
+            }
+            consumed += 1
+            guard !hex.hasPrefix("-") else {
+                throw CLIError("--aad-hex requires a value, but the next argument is \"\(hex)\"")
+            }
+            guard let bytes = parseHex(hex) else {
+                throw CLIError("--aad-hex must be an even number of hex digits")
+            }
+            try setOnce(&aadHex, "--aad-hex", bytes)
+        case "--raw":
+            try setOutput(.raw)
+        case "--base64":
+            try setOutput(.base64)
+        case "--dek-stdin", "--dek-file", "--dek", "-d", "--force", "-f", "--group", "-g",
+             "--fingerprint", "-fp", "--corrupt":
+            throw CLIError("\(arg) is not valid for `decrypt`")
+        default:
+            throw CLIError("unrecognized argument for `decrypt`: \(arg)")
+        }
+    }
+
+    guard let keyFilePath else { throw CLIError("decrypt: missing required --key-file-path|-kf") }
+    guard let serviceName else { throw CLIError("decrypt: missing required --service-name|-sn") }
+    guard let algorithm else { throw CLIError("decrypt: missing required --algorithm|-alg <aesgcm256|chachapoly>") }
+    guard let value else { throw CLIError("decrypt: missing required --value, --value-stdin or --value-file <path>") }
+    let aad: DecryptAad
+    switch (aadHex, purpose, secretName) {
+    case (_?, _?, _), (_?, _, _?):
+        throw CLIError("decrypt: --aad-hex can't be combined with --secret-name or --purpose")
+    case (let hex?, nil, nil):
+        aad = .hex(hex)
+    case (nil, "none", _?):
+        throw CLIError("decrypt: --purpose none takes no --secret-name")
+    case (nil, "none", nil):
+        aad = .empty
+    case (nil, _, nil):
+        throw CLIError("decrypt: missing required --secret-name|-sid (or --purpose none, or --aad-hex)")
+    case (nil, let purpose, let secretName?):
+        aad = .purpose(
+            prefix: purpose == "cache" ? "HkdfGuard.Cache:" : "HkdfGuard.EncryptedConfiguration:",
+            secretName: secretName
+        )
+    }
+    return .decrypt(DecryptArgs(
+        keyFilePath: keyFilePath,
+        serviceName: serviceName,
+        algorithm: algorithm,
+        value: value,
+        aad: aad,
+        output: output ?? .text
+    ))
 }
 
 struct CLIError: Error, CustomStringConvertible {
@@ -1513,7 +1988,7 @@ func decodeBase64ConstantTime(_ text: UnsafeRawBufferPointer, into out: UnsafeMu
 //   index range over the raw bytes, and decoding writes straight into the
 //   locked allocation.
 // - Zeroed (memset_s) on every path before it is unlocked and freed.
-func withSuppliedDek<T>(_ source: DekSource, _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
+func withSuppliedDek<T>(_ source: PlaintextDekSource, _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
     let inputCapacity = maxDekInputLength + 1
     let pageSize = Int(getpagesize())
     let byteCount = (inputCapacity + dekLen + pageSize - 1) / pageSize * pageSize
@@ -1734,7 +2209,7 @@ func requireRegularFile(_ st: stat, path: String) throws {
         guard st.st_nlink <= 1 else {
             throw CLIError("\(path) has \(st.st_nlink) hard links; refusing to overwrite it, since that would also destroy the other linked file -- remove \(path) yourself if it should be replaced")
         }
-        // A wrapped key is 125 bytes; something far bigger at the key path
+        // A wrapped key is 133 bytes; something far bigger at the key path
         // isn't one. The Linux tool's MAX_REPLACEABLE_KEY_FILE_LEN.
         guard st.st_size <= off_t(maxReplaceableKeyFileSize) else {
             throw CLIError("\(path) is \(st.st_size) bytes, far larger than any wrapped key; refusing to overwrite it")
@@ -1761,7 +2236,7 @@ func keyFileNameIsTaken(_ folder: CheckedFolder) -> Bool {
 
 // A wrapped payload's length, and the suite id bytes the library
 // implements: 0x01 (P-256) and 0x02 (ML-KEM-1024) (see hkdfguard.h).
-let wrappedPayloadLength = 125
+let wrappedPayloadLength = 133
 let wrappedPayloadSuites: Set<UInt8> = [0x01, 0x02]
 
 // The file `--force` is about to replace: open, and confirmed -- on that
@@ -1776,12 +2251,15 @@ struct ReplaceableKeyFile {
     /// existing payload was sealed to, and so the pin for a re-wrap without
     /// --fingerprint (see runWrap).
     let fingerprint: [UInt8]
+    /// The whole payload, as read through `fd`: `rewrap` replaces the file
+    /// only if it still holds the payload that was re-wrapped.
+    let payload: [UInt8]
 }
 
 // Opens the file `--force` would replace, or returns nil when nothing has
 // the key file's name. `--force` replaces a wrapped key and nothing else:
 // the file must be a regular file with one link (requireRegularFile) whose
-// contents read as a wrapped payload -- 125 bytes, a suite this library
+// contents read as a wrapped payload -- 133 bytes, a suite this library
 // implements, a fingerprint that isn't all zeros. Anything else is refused
 // and left untouched, for the operator to remove if it really should go.
 //
@@ -1855,7 +2333,7 @@ func openReplaceableKeyFile(_ folder: CheckedFolder, display path: String) throw
         throw CLIError("\(path) is not a wrapped key (it has a wrapped key's length, but not its format); \(notAKey)")
     }
     keep = true
-    return ReplaceableKeyFile(fd: fd, writable: writable, fingerprint: fingerprint)
+    return ReplaceableKeyFile(fd: fd, writable: writable, fingerprint: fingerprint, payload: payload)
 }
 
 // Removes `name` (by default the key file's own, `folder.leaf`) from the
@@ -2100,12 +2578,27 @@ func renameIfNameIsFree(_ folder: CheckedFolder, from tempName: String, display 
 // the payload never sits in it under any other group.
 // A caller who isn't root can only give a group they belong to: the
 // kernel's rule, reported plainly.
-func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [UInt8], force: Bool, group: (gid: gid_t, name: String)?) throws {
+//
+// `rewrap` passes `replacing`: the payload it re-wrapped, which the file
+// must still hold when it is replaced (a file changed meanwhile -- a
+// concurrent `wrap --force` -- is left as it is, and nothing is written),
+// and the file is given that file's owner, group and mode in place of
+// `group`'s. Only root can give a file to another account.
+func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [UInt8], force: Bool, group: (gid: gid_t, name: String)?,
+                         replacing expected: [UInt8]? = nil) throws {
     let replaced = force ? try openReplaceableKeyFile(folder, display: path) : nil
     defer {
         if let replaced {
             close(replaced.fd)
         }
+    }
+    var keep: (uid: uid_t, gid: gid_t, mode: mode_t)?
+    if let expected {
+        var st = stat()
+        guard let replaced, replaced.payload == expected, fstat(replaced.fd, &st) == 0 else {
+            throw CLIError("\(path) changed while it was being re-wrapped; nothing was written -- run the command again")
+        }
+        keep = (st.st_uid, st.st_gid, st.st_mode & 0o040 != 0 ? keyFileGroupPermissions : keyFilePermissions)
     }
 
     // Not derived from the key file's name, which may already be as long as
@@ -2121,12 +2614,25 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
         close(fd)
     }
 
-    if let group {
+    if let keep {
+        // Only what differs is changed, so an owner re-wrapping their own
+        // file in its own folder's group needs no privilege. A new file
+        // that can't be examined is given both.
+        var made = stat()
+        let examined = fstat(fd, &made) == 0
+        let uid = examined && made.st_uid == keep.uid ? uid_t.max : keep.uid
+        let gid = examined && made.st_gid == keep.gid ? gid_t.max : keep.gid
+        if uid != uid_t.max || gid != gid_t.max {
+            guard fchown(fd, uid, gid) == 0 else {
+                throw CLIError("could not give \(path) its owner (uid \(keep.uid)) and group (gid \(keep.gid)) back: \(String(cString: strerror(errno))) (only root can give a file to another account, or to a group it is not a member of)")
+            }
+        }
+    } else if let group {
         guard fchown(fd, uid_t.max, group.gid) == 0 else { // uid -1: the owner stays as it is
             throw CLIError("could not give \(path) to group \"\(group.name)\": \(String(cString: strerror(errno))) (only root, or a member of the group, can)")
         }
     }
-    guard fchmod(fd, group == nil ? keyFilePermissions : keyFileGroupPermissions) == 0 else {
+    guard fchmod(fd, keep?.mode ?? (group == nil ? keyFilePermissions : keyFileGroupPermissions)) == 0 else {
         throw CLIError("failed to set permissions on \(path): \(String(cString: strerror(errno)))")
     }
     // A folder with an inheritable access control entry passes it to the new
@@ -2233,10 +2739,12 @@ func runRetire(_ args: RetireArgs) throws {
         auditKekRetired(service: service, fingerprint: fingerprint, scope: keychainModeName())
         print("retired KEK for service \"\(service)\" (fingerprint \(hexString(fingerprint)), keychain: \(keychainModeName()))")
         print("no payload wrapped under it unwraps now -- unless the keychain is restored from a backup or APFS snapshot taken before this retire")
+        try removeDeliveryKeysAfterRetire(service: service)
     case .corrupt:
         try retireCorruptKEK(service: service)
         auditKekRetired(service: service, fingerprint: [], scope: keychainModeName())
         print("retired corrupt KEK item for service \"\(service)\" (keychain: \(keychainModeName())); service \"\(service)\" can now be provisioned again")
+        try removeDeliveryKeysAfterRetire(service: service)
     }
 }
 
@@ -2367,11 +2875,42 @@ func refuseHkdfGuardOwnLocations(_ folder: CheckedFolder, display path: String, 
 }
 
 func runWrap(_ spelledArgs: WrapArgs) throws {
+    let args = spelledArgs
+
+    // `args.serviceName` is not secret -- it's a logical identifier, not key
+    // material -- so no special scoping is needed for it. Validated before
+    // any DEK is read.
+    try validateServiceCharset(args.serviceName)
+
+    // A machine-scoped service: the deployment admin's role, checked before
+    // the DEK is read -- and before the key file path is looked at at all.
+    // `wrap` runs as root here, and what it reports about a path (whether
+    // it exists, what kind of file it is, its size, whether it is a wrapped
+    // key) is for deployment admins only: someone refused the role learns
+    // nothing about the filesystem first, and the refusal is audited.
+    let policy = try loadPolicy()
+    let machine = policy.isMachineScoped(args.serviceName)
+    if machine {
+        try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
+    }
+
+    // Envelope delivery (docs/specs/dek-delivery-v1.md). A machine-scoped
+    // service takes a plaintext DEK only. For a user-scoped one, a plaintext
+    // DEK is refused here when the policy's DeliveryRequireSigned covers the
+    // service: before the DEK is read and before the key file's path is
+    // looked at.
+    let envelope = args.dekSource.isEnvelope
+    if machine, case .envelope(let source) = args.dekSource {
+        throw CLIError("\(source.flag): envelope delivery is for user-scoped services, and the policy lists \"\(args.serviceName.lowercased())\" in MachineServices; a machine-scoped service takes \(dekSourceFlags) (ERR_DELIVERY_UNSUPPORTED, -128)")
+    }
+    if !machine && !envelope {
+        try refusePlaintextIfSignedDeliveryIsRequired(service: args.serviceName.lowercased())
+    }
+
     // The key file's folder must be a real folder with no symbolic link in
-    // it (openRealFolder), checked first, before any Secure Enclave or
+    // it (openRealFolder), checked before any Secure Enclave or
     // keychain work. It is held open, and every filesystem call below goes
     // through it; messages name the path as the operator spelled it.
-    let args = spelledArgs
     try refuseParentReferencesAsRoot(spelledArgs.keyFilePath)
     let keyFolder = try openRealFolder(spelledArgs.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
@@ -2398,20 +2937,9 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         close(existing.fd)
     }
 
-    // `args.serviceName` is not secret -- it's a logical identifier, not key
-    // material -- so no special scoping is needed for it. Validated before
-    // any DEK is read.
-    try validateServiceCharset(args.serviceName)
-
-    // A machine-scoped service: the deployment admin's role, checked before
-    // the DEK is read; and the key file goes, by default, to the runner
-    // group whose daemons unwrap it.
-    let policy = try loadPolicy()
+    // For a machine-scoped service the key file goes, by default, to the
+    // runner group whose daemons unwrap it (below).
     try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
-    let machine = policy.isMachineScoped(args.serviceName)
-    if machine {
-        try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
-    }
 
     // Resolved before the DEK is read or the Secure Enclave is used, so a
     // bad --group fails fast and costs nothing. Without --group: owner-only
@@ -2425,10 +2953,29 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     // zeroes every copy it made (raw input, decoded bytes) as soon as wrapDek
     // returns the wrapped form -- before the file write and the --force
     // secure overwrite below.
-    let wrapped = try withSuppliedDek(args.dekSource) { dek in
-        machine
-            ? try wrapDekInSystemContext(service: args.serviceName.lowercased(), dek: dek)
-            : try wrapDek(service: args.serviceName, dek: dek)
+    //
+    // An envelope's DEK is never in this tool's hands at all: the library
+    // checks the envelope, opens it and returns the wrapped form, and holds
+    // the delivery lock under `pending` until the key file is written
+    // (commit: the envelope is recorded as delivered) or is not (abandon:
+    // it can be delivered again).
+    var pending: Int64?
+    defer {
+        if let pending { _ = hkdfguardDeliveryAbandon(pending) }
+    }
+    let wrapped: [UInt8]
+    switch args.dekSource {
+    case .envelope(let source):
+        let bytes = try readEnvelope(source)
+        let opened = try wrapEnvelope(service: args.serviceName.lowercased(), envelope: bytes)
+        pending = opened.handle
+        wrapped = opened.payload
+    case .plaintext(let source):
+        wrapped = try withSuppliedDek(source) { dek in
+            machine
+                ? try wrapDekInSystemContext(service: args.serviceName.lowercased(), dek: dek)
+                : try wrapDek(service: args.serviceName, dek: dek)
+        }
     }
 
     // The KEK this payload was actually sealed to, as the library embedded
@@ -2461,6 +3008,16 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
 
     try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
 
+    // The key file is in place: record the envelope as delivered, so it is
+    // refused if it arrives again.
+    if let handle = pending {
+        pending = nil
+        let rc = hkdfguardDeliveryCommit(handle)
+        guard rc == HKDFGuardStatus.success.rawValue else {
+            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
+        }
+    }
+
     // The Linux tool's wording for who can read it.
     let access = group.map { "owner read/write + \($0.name) read-only" } ?? "owner read/write"
     print("wrapped key written to \(spelledArgs.keyFilePath) (\(wrapped.count) bytes, \(access), service \"\(args.serviceName)\", \(machine ? "scope: machine" : "keychain: \(keychainModeName())"))")
@@ -2481,6 +3038,71 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
             writeStderr("warning: this wrap was not pinned to a KEK -- no --fingerprint, and no existing key file to compare with. In \(mode) keychain mode \(planters) could have created the service's KEK item before provision did; pass --fingerprint <value printed by provision> on the first wrap\n")
         }
     }
+}
+
+// `rewrap` (docs/specs/aead-sessions-v1.md section 17.6): the key file's
+// DEK, re-wrapped by the library without leaving it, written back over the
+// file atomically with the file's owner, group and mode. The folder rules
+// are `wrap --force`'s. On macOS a service has one KEK, so the new payload
+// is under the same KEK as the old: a new salt and nonce, nothing more.
+// Machine-scoped services are refused: their KEK is usable only by their
+// LaunchDaemons, and moving a service to a new KEK means a new service name.
+func runRewrap(_ args: RewrapArgs) throws {
+    try validateServiceCharset(args.serviceName)
+    let service = args.serviceName.lowercased()
+    let policy = try loadPolicy()
+    guard !policy.isMachineScoped(service) else {
+        throw CLIError("rewrap is for user-scoped services, and the policy lists \"\(service)\" in MachineServices: a machine KEK is usable only by the service's LaunchDaemons, and a service's KEK is never replaced in place -- move to a new service name and wrap the DEK under it")
+    }
+
+    // 1. The folder, as `wrap --force` checks it, and the file, which must
+    // be a wrapped key (openReplaceableKeyFile).
+    try refuseParentReferencesAsRoot(args.keyFilePath)
+    let keyFolder = try openRealFolder(args.keyFilePath, what: "--key-file-path")
+    defer { keyFolder.close() }
+    try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
+    guard let existing = try openReplaceableKeyFile(keyFolder, display: args.keyFilePath) else {
+        throw CLIError("\(args.keyFilePath): ERR_FILE_NOT_FOUND: \(describeStatus(-32))")
+    }
+    close(existing.fd)
+
+    // 2. The key file, with every check hkdfguard_open_file makes.
+    var old = [UInt8](repeating: 0, count: wrappedPayloadLength)
+    var oldLen = Int32(old.count)
+    let rc = hkdfguard_open_file(args.keyFilePath, &old, &oldLen)
+    guard rc == HKDFGuardStatus.success.rawValue else {
+        throw CLIError("\(args.keyFilePath): \(statusNames[rc] ?? "status \(rc)"): \(describeStatus(rc))")
+    }
+
+    // 3. The re-wrap, in the library.
+    var new = [UInt8](repeating: 0, count: wrappedPayloadLength)
+    let wrapped = hkdfguardRewrapKeyFile(service, old, oldLen, &new)
+    guard wrapped == HKDFGuardStatus.success.rawValue else {
+        throw CLIError("\(args.keyFilePath): \(statusNames[wrapped] ?? "status \(wrapped)"): \(describeStatus(wrapped))")
+    }
+
+    // 4. Replaced atomically, only if it still holds what was read, with
+    // its owner, group and mode; its old contents are then overwritten.
+    try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: new, force: true, group: nil, replacing: old)
+    _ = hkdfguardRewrapReplaced(service, old, new, args.keyFilePath)
+
+    // 5. One line.
+    print("re-wrapped \(args.keyFilePath) (service \"\(service)\"): old KEK \(hexString(Array(old.prefix(fingerprintLength)))), new KEK \(hexString(Array(new.prefix(fingerprintLength)))), dek_created_at \(rfc3339UTC(payloadCreatedAt(new)))")
+}
+
+// Where dek_created_at sits in a payload (hkdfguard.h, "Buffer contract"):
+// after the fingerprint, the suite id, the salt and the nonce.
+let payloadCreatedAtOffset = fingerprintLength + 1 + 32 + 12
+
+func payloadCreatedAt(_ payload: [UInt8]) -> UInt64 {
+    payload[payloadCreatedAtOffset ..< payloadCreatedAtOffset + 8].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+}
+
+// Seconds since 1970 as RFC 3339 UTC, e.g. 2026-12-16T09:30:00Z.
+func rfc3339UTC(_ seconds: UInt64) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.timeZone = TimeZone(identifier: "UTC")
+    return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
 }
 
 // MARK: - Machine-scoped services (production mode; see MachineScope.swift)
@@ -2571,6 +3193,284 @@ func wrapDekInSystemContext(service: String, dek: UnsafeRawBufferPointer) throws
     return result.payload
 }
 
+// MARK: - decrypt (docs/specs/aead-sessions-v1.md section 15)
+
+// The CLI's own failure categories (section 15.6): stable stems the tests
+// match on every platform.
+let valueMalformedMessage = "value is not a valid encrypted value"
+let plaintextNotTextMessage = "plaintext is not printable text; use --raw or --base64"
+// The most text a value may be, from any source.
+let maxValueInputLength = 1 << 20
+// What hkdfguard_encrypt adds to a plaintext: a 12-byte nonce and a
+// 16-byte tag (HKDFGUARD_AEAD_OVERHEAD).
+let aeadOverhead = 28
+
+// A page-aligned buffer, locked into RAM where the system allows it, and
+// zeroed before it is unlocked and freed. Everything `decrypt` holds -- the
+// value, the associated data, the plaintext and its rendering -- lives in
+// one of these and is never turned into a String or Data, whose copies
+// nothing could zero. Never grown: its size is fixed when it is made.
+final class LockedScratch {
+    let bytes: UnsafeMutableRawBufferPointer
+    private let locked: Bool
+
+    init(byteCount: Int, what: String) {
+        let pageSize = Int(getpagesize())
+        let size = max(pageSize, (byteCount + pageSize - 1) / pageSize * pageSize)
+        bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: pageSize)
+        bytes.initializeMemory(as: UInt8.self, repeating: 0)
+        locked = mlock(bytes.baseAddress!, size) == 0
+        if !locked {
+            writeStderr("warning: could not lock \(what) into memory (mlock: \(String(cString: strerror(errno)))); it could be written to swap\n")
+        }
+    }
+
+    deinit {
+        _ = memset_s(bytes.baseAddress!, bytes.count, 0, bytes.count)
+        if locked { munlock(bytes.baseAddress!, bytes.count) }
+        bytes.deallocate()
+    }
+}
+
+// Strict UTF-8 (RFC 3629): no overlong forms, no surrogates, nothing past
+// U+10FFFF. Reads the bytes in place.
+func isValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    var i = 0
+    let n = bytes.count
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80 { i += 1; continue }
+        let length: Int
+        var lo: UInt8 = 0x80, hi: UInt8 = 0xBF // the second byte's range
+        switch b0 {
+        case 0xC2...0xDF: length = 2
+        case 0xE0: length = 3; lo = 0xA0
+        case 0xE1...0xEC, 0xEE...0xEF: length = 3
+        case 0xED: length = 3; hi = 0x9F
+        case 0xF0: length = 4; lo = 0x90
+        case 0xF1...0xF3: length = 4
+        case 0xF4: length = 4; hi = 0x8F
+        default: return false
+        }
+        guard i + length <= n, bytes[i + 1] >= lo, bytes[i + 1] <= hi else { return false }
+        for k in 2..<max(2, length) where bytes[i + k] < 0x80 || bytes[i + k] > 0xBF {
+            return false
+        }
+        i += length
+    }
+    return true
+}
+
+// Whether valid UTF-8 `text` holds a character that could rewrite a
+// terminal: a C0 control other than TAB or LF, DEL, or a C1 control
+// (U+0080-U+009F, encoded C2 80 - C2 9F).
+func hasTerminalControls(_ text: UnsafeRawBufferPointer) -> Bool {
+    for i in 0..<text.count {
+        let b = text[i]
+        if (b < 0x20 && b != 0x09 && b != 0x0A) || b == 0x7F {
+            return true
+        }
+        if b == 0xC2, i + 1 < text.count, text[i + 1] >= 0x80, text[i + 1] <= 0x9F {
+            return true
+        }
+    }
+    return false
+}
+
+// Standard, padded base64 of `input`, written into `out` (at least
+// 4 * ceil(count / 3) bytes); returns how many bytes it wrote. Straight
+// into the caller's locked buffer: base64 of the plaintext is the
+// plaintext, and gets no copy of its own.
+func encodeBase64(_ input: UnsafeRawBufferPointer, into out: UnsafeMutableRawBufferPointer) -> Int {
+    let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+    var o = 0
+    var i = 0
+    while i < input.count {
+        let remaining = input.count - i
+        let b0 = UInt32(input[i])
+        let b1 = remaining > 1 ? UInt32(input[i + 1]) : 0
+        let b2 = remaining > 2 ? UInt32(input[i + 2]) : 0
+        let triple = b0 << 16 | b1 << 8 | b2
+        out[o] = alphabet[Int(triple >> 18 & 0x3F)]
+        out[o + 1] = alphabet[Int(triple >> 12 & 0x3F)]
+        out[o + 2] = remaining > 1 ? alphabet[Int(triple >> 6 & 0x3F)] : 0x3D
+        out[o + 3] = remaining > 2 ? alphabet[Int(triple & 0x3F)] : 0x3D
+        o += 4
+        i += 3
+    }
+    return o
+}
+
+// Reads the value into `buffer` (maxValueInputLength + 1 bytes) and returns
+// its length. From stdin or a file, one trailing LF or CRLF is dropped
+// (section 15.2); an argument is taken exactly as given. Empty or oversized
+// input is VALUE_MALFORMED.
+func readValue(_ source: ValueSource, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+    let fd: Int32
+    switch source {
+    case .argument(let text):
+        let count = text.utf8.count
+        guard count > 0, count <= maxValueInputLength else { throw CLIError(valueMalformedMessage) }
+        var mutableText = text
+        mutableText.withUTF8 { utf8 in
+            buffer.copyMemory(from: UnsafeRawBufferPointer(utf8))
+        }
+        return count
+    case .stdin:
+        fd = STDIN_FILENO
+    case .file(let path):
+        // Ciphertext: no owner or mode rule, unlike --dek-file. But never
+        // through a symlink at the final component, only a regular file
+        // (O_NONBLOCK so a FIFO can't block the open), and a bounded read.
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw CLIError("--value-file \(path): \(String(cString: strerror(errno)))")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let message = String(cString: strerror(errno))
+            close(fd)
+            throw CLIError("--value-file \(path): \(message)")
+        }
+        guard st.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            throw CLIError("--value-file \(path): not a regular file")
+        }
+    }
+    defer {
+        if case .file = source { close(fd) }
+    }
+    // Until EOF, or one byte past the limit: enough to know it is too long.
+    var total = 0
+    while total < buffer.count {
+        let n = read(fd, buffer.baseAddress! + total, buffer.count - total)
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw CLIError(valueMalformedMessage)
+        }
+        if n == 0 { break }
+        total += n
+    }
+    guard total <= maxValueInputLength else { throw CLIError(valueMalformedMessage) }
+    if total >= 2 && buffer[total - 2] == 0x0D && buffer[total - 1] == 0x0A {
+        total -= 2
+    } else if total >= 1 && buffer[total - 1] == 0x0A {
+        total -= 1
+    }
+    guard total > 0 else { throw CLIError(valueMalformedMessage) }
+    return total
+}
+
+// The plaintext capacity a value needs: its decoded length less the nonce
+// and tag, or 0 for text too malformed to size (the library then refuses it
+// as CIPHERTEXT_MALFORMED before anything else).
+func plaintextCapacity(_ value: UnsafeRawBufferPointer) -> Int {
+    guard value.count > 0, value.count % 4 == 0 else { return 0 }
+    var padding = 0
+    if value[value.count - 1] == 0x3D {
+        padding = value[value.count - 2] == 0x3D ? 2 : 1
+    }
+    return max(0, value.count / 4 * 3 - padding - aeadOverhead)
+}
+
+// "HKDFGUARD_ERR_<NAME>: <description>" for a library failure (section 15.6).
+func describeLibraryFailure(_ code: Int32) -> String {
+    "HKDFGUARD_\(statusNames[code] ?? "ERR_\(code)"): \(describeStatus(code))"
+}
+
+func runDecrypt(_ args: DecryptArgs) throws {
+    try validateServiceCharset(args.serviceName)
+    guard !args.keyFilePath.utf8.contains(0) else {
+        throw CLIError("--key-file-path must not contain a NUL byte")
+    }
+
+    let valueScratch = LockedScratch(byteCount: maxValueInputLength + 1, what: "the encrypted value")
+    let valueLength = try readValue(args.value, into: valueScratch.bytes)
+    let value = UnsafeRawBufferPointer(rebasing: valueScratch.bytes[0..<valueLength])
+
+    // The ports' associated data: the prefix and the secret name, with ASCII
+    // a-z upper-cased and every other character unchanged, as UTF-8.
+    let aadLength: Int
+    switch args.aad {
+    case .empty: aadLength = 0
+    case .hex(let bytes): aadLength = bytes.count
+    case .purpose(let prefix, let secretName): aadLength = prefix.utf8.count + secretName.utf8.count
+    }
+    let aadScratch = LockedScratch(byteCount: aadLength, what: "the associated data")
+    switch args.aad {
+    case .empty:
+        break
+    case .hex(let bytes):
+        aadScratch.bytes.copyBytes(from: bytes)
+    case .purpose(let prefix, let secretName):
+        var o = 0
+        for byte in prefix.utf8 {
+            aadScratch.bytes[o] = byte
+            o += 1
+        }
+        for byte in secretName.utf8 {
+            aadScratch.bytes[o] = (0x61...0x7A).contains(byte) ? byte - 0x20 : byte
+            o += 1
+        }
+    }
+
+    let capacity = plaintextCapacity(value)
+    let plaintextScratch = LockedScratch(byteCount: capacity, what: "the plaintext")
+    var outLength = Int32(capacity) // at most 3/4 of 1 MiB
+    let status = args.serviceName.withCString { service in
+        args.keyFilePath.withCString { path in
+            hkdfguard_decrypt(
+                service, path, args.algorithm,
+                aadLength == 0 ? nil : aadScratch.bytes.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                Int32(aadLength),
+                value.baseAddress!.assumingMemoryBound(to: CChar.self), Int32(valueLength),
+                capacity == 0 ? nil : plaintextScratch.bytes.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                &outLength
+            )
+        }
+    }
+    switch status {
+    case HKDFGuardStatus.success.rawValue:
+        break
+    case HKDFGuardStatus.ciphertextMalformed.rawValue, HKDFGuardStatus.outputBufferTooSmall.rawValue: // or a value the sizing misread
+        throw CLIError(valueMalformedMessage)
+    default:
+        throw CLIError(describeLibraryFailure(status))
+    }
+    guard outLength >= 0, Int(outLength) <= capacity else {
+        throw CLIError(describeLibraryFailure(HKDFGuardStatus.internalError.rawValue))
+    }
+    let plaintext = UnsafeRawBufferPointer(rebasing: plaintextScratch.bytes[0..<Int(outLength)])
+
+    // Rendered into its own locked buffer, sized once.
+    let rendered = LockedScratch(byteCount: (plaintext.count + 2) / 3 * 4 + 1, what: "the plaintext")
+    var renderedLength = 0
+    switch args.output {
+    case .raw:
+        rendered.bytes.copyMemory(from: plaintext)
+        renderedLength = plaintext.count
+    case .base64:
+        renderedLength = encodeBase64(plaintext, into: rendered.bytes)
+        rendered.bytes[renderedLength] = 0x0A
+        renderedLength += 1
+    case .text:
+        guard isValidUTF8(plaintext) else { throw CLIError(plaintextNotTextMessage) }
+        if isatty(STDOUT_FILENO) == 1 && hasTerminalControls(plaintext) {
+            throw CLIError(plaintextNotTextMessage)
+        }
+        rendered.bytes.copyMemory(from: plaintext)
+        rendered.bytes[plaintext.count] = 0x0A
+        renderedLength = plaintext.count + 1
+    }
+    // A closed pipe is a failed write (EPIPE, exit 1), not a silent SIGPIPE.
+    signal(SIGPIPE, SIG_IGN)
+    try writeAll(
+        fd: STDOUT_FILENO,
+        bytes: UnsafeBufferPointer(rebasing: rendered.bytes.bindMemory(to: UInt8.self)[0..<renderedLength]),
+        context: "the plaintext to stdout"
+    )
+}
+
 // MARK: - Entry point
 
 // Runs a command body; a runtime failure prints the error and exits 1 --
@@ -2588,6 +3488,21 @@ func runOrExit(_ body: () throws -> Void) -> Never {
 // A write past RLIMIT_FSIZE fails with EFBIG instead of killing the process,
 // so writeWrappedKeyFile still removes the temporary file it created.
 signal(SIGXFSZ, SIG_IGN)
+
+// As root, before any library function is called: this executable and the
+// libhkdfguard it loaded must be root's and writable by root alone, whatever
+// the command. Otherwise whoever can write either file -- a build tree the
+// executable's rpath still points into, say -- runs their code as root the
+// next time an administrator uses `sudo hkdfguard`. (The system job checks
+// the same again before it hands the executable to launchd.)
+if geteuid() == 0 {
+    do {
+        _ = try rootOwnedSelf()
+    } catch {
+        writeStderr("error: \(error)\n")
+        exit(1)
+    }
+}
 
 // Before anything is read: this process holds a plaintext DEK, so it must
 // not be dumpable or debuggable by other processes of the same user. Refuse
@@ -2617,6 +3532,14 @@ do {
         runOrExit { try runRetire(args) }
     case .status(let serviceName):
         runOrExit { try runStatus(serviceName: serviceName) }
+    case .rewrap(let args):
+        runOrExit { try runRewrap(args) }
+    case .decrypt(let args):
+        runOrExit { try runDecrypt(args) }
+    case .deliveryKey(let args):
+        runOrExit { try runDeliveryKey(args) }
+    case .deliverySigner(let args):
+        runOrExit { try runDeliverySigner(args) }
     case .systemJob(let folder):
         runOrExit { try runSystemJobSide(folder: folder) }
     }

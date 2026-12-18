@@ -8,7 +8,7 @@
 //  and hkdfguard_harden_process_with_flags's refusal of unknown flags.
 //
 //  Beyond "no crash": the status is the one hkdfguard.h's order of checks
-//  gives; whatever wrap produces is 125 bytes, starts with the KEK's
+//  gives; whatever wrap produces is 133 bytes, starts with the KEK's
 //  fingerprint and suite, unwraps to the same DEK under either spelling of
 //  the service, and is never the same payload twice; a failure leaves the
 //  buffer untouched; the fingerprint and suite match the ones payloads
@@ -193,7 +193,7 @@ let wrapRoundTripTarget = FuzzTarget(name: "wrap_round_trip", run: { data in
     func dek(_ bytes: [UInt8], null: Bool = false, lie: UInt8 = 0) -> (Seed) -> Void {
         { $0.blob(bytes).u8(null ? 1 : 0).u8(lie) }
     }
-    let payloadCaps = [125, 124, 126, 0, 1, -1, Int(Int16.min), Int(Int16.max)]
+    let payloadCaps = [133, 132, 134, 0, 1, -1, Int(Int16.min), Int(Int16.max)]
     for cap in payloadCaps {
         for (suffix, shape) in [("", Call(cap: Int16(cap))), ("-out-null", Call(cap: Int16(cap), outNull: true)),
                                 ("-out-len-null", Call(cap: Int16(cap), outLenNull: true))] {

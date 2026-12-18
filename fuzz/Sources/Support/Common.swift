@@ -62,7 +62,7 @@ let OTHER_SERVICE = "com.hkdfguard.other"
 /// hkdfguard.h's constants, restated: a harness must not learn them from
 /// the code it is checking.
 let DEK_LEN = 32
-let WRAPPED_LEN = 125
+let WRAPPED_LEN = 133
 let FINGERPRINT_LEN = 32
 let SUITE_OFFSET = 32
 let KNOWN_SUITES: Set<UInt8> = [1, 2]

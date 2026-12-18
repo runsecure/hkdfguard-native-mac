@@ -120,7 +120,7 @@ struct HkdfGuardNativeMacOSWrapUnwrapTests {
     // MARK: - Helpers
 
     private static let dekLength = 32
-    private static let wrappedLength = 125 // 32-byte KEK fingerprint + 1-byte suite id + 32-byte salt + 12-byte nonce + 32-byte ciphertext + 16-byte tag
+    private static let wrappedLength = 133 // 32-byte KEK fingerprint + 1-byte suite id + 32-byte salt + 12-byte nonce + 8-byte dek_created_at + 32-byte ciphertext + 16-byte tag
     private static let saltOffset = 33
     private static let nonceOffset = 65
     private static let maxServiceNameLength = 128
@@ -1391,6 +1391,7 @@ struct HkdfGuardNativeMacOSWrapUnwrapTests {
         header.append(0x01)
         header.append(salt)
         header.append(nonceBytes)
+        header.append(contentsOf: withUnsafeBytes(of: wallClockNow().littleEndian, Array.init)) // dek_created_at
         let key = sharedSecret.hkdfDerivedSymmetricKey(
             using: SHA512.self, salt: salt,
             sharedInfo: wrappingKeyInfo(service: service, header: header), outputByteCount: 32)
@@ -1828,6 +1829,34 @@ struct HkdfGuardCrossPlatformABITests {
         }
         #expect(Set(described.keys) == Set(expected.keys), "statusDescriptions is missing \(Set(expected.keys).subtracting(described.keys).sorted()), or has extra \(Set(described.keys).subtracting(expected.keys).sorted())")
     }
+
+    @Test func cliNamesEveryStatusItDescribes() throws {
+        // decrypt names a library failure by its HKDFGUARD_ERR_* code
+        // (spec section 15.6), from `statusNames`: `<code>: "<NAME>",`.
+        let header = Self.statusCodes(Self.defines(in: try Self.read(Self.macHeader)))
+        let source = try Self.read(Self.macRoot.appendingPathComponent("hkdfguard-cli/Sources/hkdfguard/main.swift"))
+        func table(_ marker: String) throws -> Substring {
+            let start = try #require(source.range(of: marker), "no \(marker) in main.swift")
+            let end = try #require(source.range(of: "\n]\n", range: start.upperBound..<source.endIndex))
+            return source[start.upperBound..<end.lowerBound]
+        }
+        var named: [Int: String] = [:]
+        for line in try table("let statusNames: [Int32: String] = [\n").split(separator: "\n") {
+            guard let match = line.firstMatch(of: /^\s*(-?[0-9]+):\s*"([A-Z0-9_]+)",\s*$/) else {
+                Issue.record("statusNames: a malformed entry: \(line)")
+                continue
+            }
+            let code = Int(match.1)!
+            #expect(named[code] == nil, "statusNames names \(code) twice")
+            named[code] = String(match.2)
+            #expect(header["HKDFGUARD_" + match.2] == code, "statusNames: \(match.2) is \(code), the header says \(header["HKDFGUARD_" + match.2].map(String.init) ?? "it isn't defined")")
+        }
+        var described: Set<Int> = []
+        for line in try table("let statusDescriptions: [Int32: String] = [\n").split(separator: "\n") {
+            if let match = line.firstMatch(of: /^\s*(-?[0-9]+):/) { described.insert(Int(match.1)!) }
+        }
+        #expect(Set(named.keys) == described, "statusNames and statusDescriptions cover different codes")
+    }
 }
 
 
@@ -1910,8 +1939,8 @@ struct HkdfGuardAuditTests {
         try Data(repeating: 0x41, count: 32).write(to: file)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
 
-        var out = [UInt8](repeating: 0, count: 125)
-        var outLen: Int32 = 125
+        var out = [UInt8](repeating: 0, count: 133)
+        var outLen: Int32 = 133
         let rc = out.withUnsafeMutableBufferPointer { hkdfguard_open_file(pathPtr: file.path, outPtr: $0.baseAddress, outLen: &outLen) }
         #expect(rc == -37)
         let record = Self.last(file.lastPathComponent)
@@ -1919,8 +1948,8 @@ struct HkdfGuardAuditTests {
     }
 
     @Test func otherOpenFileFailuresAreNotAudited() {
-        var out = [UInt8](repeating: 0, count: 125)
-        var outLen: Int32 = 125
+        var out = [UInt8](repeating: 0, count: 133)
+        var outLen: Int32 = 133
         let missing = "/nonexistent/hkdfguard-audit-quiet/absent.key"
         _ = out.withUnsafeMutableBufferPointer { hkdfguard_open_file(pathPtr: missing, outPtr: $0.baseAddress, outLen: &outLen) }
         #expect(Self.records(containing: "hkdfguard-audit-quiet").isEmpty)
@@ -2119,6 +2148,26 @@ struct HkdfGuardPayloadPointTests {
         #expect(kekFingerprint(key) == Data(SHA256.hash(data: key.x963Representation)))
         #expect(key.x963Representation.count == 65 && key.x963Representation.first == 0x04)
     }
+
+    @Test func aDomainSeparationTagLongerThanOneLengthByteIsRefused() {
+        // RFC 9380 section 5.3.1: the tag's length is one byte of the hash input.
+        #expect(hashToCurveP256(message: Data("abc".utf8), dst: Data(count: 255)) != nil)
+        #expect(hashToCurveP256(message: Data("abc".utf8), dst: Data(count: 256)) == nil)
+    }
+
+    @Test func reducingA48ByteIntegerHandlesALowPartAtOrAboveThePrime() {
+        // The low 32 bytes can themselves be p or more; all ones is the most
+        // they can be: 2^256 - 1 - p = 2^224 - 2^192 - 2^96.
+        let allOnes = [UInt8](repeating: 0, count: 16) + [UInt8](repeating: 0xFF, count: 32)
+        #expect(P256Field.reduce(allOnes[...])
+            == P256Field.Element([0, 0xffff_ffff_0000_0000, 0xffff_ffff_ffff_ffff, 0x0000_0000_ffff_fffe]))
+        // p itself reduces to zero, and p + 1 to one.
+        let p = [UInt8](Self.hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"))
+        let zeros = [UInt8](repeating: 0, count: 16)
+        #expect(P256Field.reduce((zeros + p)[...]) == P256Field.Element([0, 0, 0, 0]))
+        let pPlusOne = [UInt8](Self.hex("ffffffff00000001000000000000000000000001000000000000000000000000"))
+        #expect(P256Field.reduce((zeros + pPlusOne)[...]) == P256Field.Element([1, 0, 0, 0]))
+    }
 }
 
 /// Suite 0x02: an ML-KEM-1024 KEK, through `sealDek`/`openPayload` -- the
@@ -2141,8 +2190,11 @@ struct HkdfGuardMLKEMKEKTests {
                        classical: P256.KeyAgreement.PrivateKey()), key)
     }
 
+    /// The dek_created_at these tests seal with: any time after the floor.
+    private static let createdAt: UInt64 = 1_790_000_000
+
     private static func seal(_ dek: [UInt8], _ kek: KEK) -> (status: Int32, payload: Data?) {
-        dek.withUnsafeBytes { sealDek($0, kek: kek, service: service) }
+        dek.withUnsafeBytes { sealDek($0, kek: kek, service: service, createdAt: createdAt) }
     }
 
     @Test func takingAKeychainResultZeroesTheKeychainsOwnBuffer() throws {
@@ -2289,15 +2341,19 @@ struct HkdfGuardMLKEMKEKTests {
         let sealed = Self.seal(dek, kek)
         #expect(sealed.status == 0)
         let payload = try #require(sealed.payload)
-        #expect(payload.count == 125)
+        #expect(payload.count == 133)
         // The fingerprint covers both public keys and the stored ciphertext.
         #expect(payload.prefix(32) == Data(SHA256.hash(data: kem.publicKey + kem.encapsulated + kem.classical.publicKey.x963Representation)))
         #expect(kek.fingerprint == Data(SHA256.hash(data: kem.publicKey + kem.encapsulated + kem.classical.publicKey.x963Representation)))
         #expect(payload[32] == 0x02)
+        // dek_created_at, little-endian, after the nonce.
+        #expect(Array(payload[77..<85]) == withUnsafeBytes(of: Self.createdAt.littleEndian, Array.init))
+        #expect(payloadDekCreatedAt(payload) == Self.createdAt)
 
         let opened = openPayload(payload, kek: kek, service: Self.service)
         #expect(opened.status == 0)
         #expect(opened.plaintext.map(Array.init) == dek)
+        #expect(opened.createdAt == Self.createdAt)
     }
 
     @available(macOS 26.0, *)
@@ -2317,6 +2373,7 @@ struct HkdfGuardMLKEMKEKTests {
         header.append(0x02)
         header.append(salt)
         header.append(nonceBytes)
+        header.append(contentsOf: withUnsafeBytes(of: Self.createdAt.littleEndian, Array.init))
         let info = wrappingKeyInfo(service: Self.service, header: header)
         let dst = Data("HkdfGuard-payload-ECDH-point-V01-CS02-with-P256_XMD:SHA-256_SSWU_RO_".utf8)
         let point = try #require(hashToCurveP256(message: salt, dst: dst))
@@ -2405,7 +2462,7 @@ struct HkdfGuardMLKEMKEKTests {
             #expect(openPayload(tampered, kek: kek, service: Self.service).status == expected, "byte \(offset)")
         }
         #expect(openPayload(payload, kek: kek, service: "com.hkdfguard.tests.mlkem.other").status == -11)
-        #expect(openPayload(payload.prefix(124), kek: kek, service: Self.service).status == -10)
+        #expect(openPayload(payload.prefix(132), kek: kek, service: Self.service).status == -10)
     }
 
     @available(macOS 26.0, *)

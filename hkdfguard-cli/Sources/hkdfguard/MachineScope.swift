@@ -81,9 +81,28 @@ func loadPolicy() throws -> CLIPolicy {
     if mode == "invalid" {
         throw CLIError("the hkdfguard policy is invalid -- \(object["reason"] as? String ?? "no reason given"); every operation fails until it is fixed")
     }
+    // Strict, as the library's own policy parser is: a mode or a
+    // machineServices table this build doesn't understand must stop the
+    // command. Read leniently, it would leave `machineServices` empty, every
+    // service would look user-scoped, and the role checks would be skipped.
+    guard mode == "production" || mode == "development" else {
+        throw CLIError("hkdfguard_machine_policy reported a mode this tool doesn't know (\"\(mode)\"); the library and this tool are not the same version")
+    }
     var services: [String: String?] = [:]
-    for (service, settings) in object["machineServices"] as? [String: [String: String]] ?? [:] {
-        services[service] = settings["runnerGroup"]
+    if let raw = object["machineServices"] {
+        guard let table = raw as? [String: [String: Any]] else {
+            throw CLIError("hkdfguard_machine_policy returned machineServices in a form this tool doesn't understand; the library and this tool are not the same version")
+        }
+        for (service, settings) in table {
+            guard let runnerGroup = settings["runnerGroup"] else {
+                services[service] = .some(nil)
+                continue
+            }
+            guard let name = runnerGroup as? String else {
+                throw CLIError("hkdfguard_machine_policy returned a runnerGroup for \(service) that is not a group name; the library and this tool are not the same version")
+            }
+            services[service] = name
+        }
     }
     return CLIPolicy(
         production: mode == "production",
@@ -296,7 +315,8 @@ func rootControls(_ path: String, privateFolder: Bool = false) -> Bool {
 }
 
 /// This executable, if it and the libhkdfguard it loaded are root's: the
-/// only code a root LaunchDaemon job may run.
+/// only code that may run as root -- checked at startup whenever the tool
+/// runs as root (main.swift), and again before a LaunchDaemon job is made.
 func rootOwnedSelf() throws -> String {
     var size: UInt32 = 0
     _ = _NSGetExecutablePath(nil, &size)
@@ -315,7 +335,7 @@ func rootOwnedSelf() throws -> String {
         free(real)
     }
     guard rootControls(executable), rootControls(library) else {
-        throw CLIError("machine-scoped operations run part of this tool as root in a LaunchDaemon job, so this executable (\(executable)) and the library it loaded (\(library)) must be owned by root and writable by root alone -- use the installed hkdfguard (/Library/Application Support/HkdfGuard/v1/hkdfguard)")
+        throw CLIError("as root, this tool runs only code that root alone controls: this executable (\(executable)) and the library it loaded (\(library)) must be owned by root and writable by root alone, as must every folder above them -- use the installed hkdfguard (/Library/Application Support/HkdfGuard/v1/hkdfguard)")
     }
     return executable
 }

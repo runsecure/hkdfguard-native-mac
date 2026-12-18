@@ -26,7 +26,7 @@ import os
 @Suite
 struct HkdfGuardOpenFileTests {
 
-    private static let wrappedLength = 125 // 32 fingerprint + 1 suite + 32 salt + 12 nonce + 32 ct + 16 tag
+    private static let wrappedLength = 133 // 32 fingerprint + 1 suite + 32 salt + 12 nonce + 8 dek_created_at + 32 ct + 16 tag
 
     /// A fresh, empty directory for one test; removed by the caller's defer.
     private static func makeTempDirectory() throws -> URL {
@@ -41,13 +41,13 @@ struct HkdfGuardOpenFileTests {
     }
 
     /// A payload that passes every structural check: a non-zero fingerprint,
-    /// the supported suite byte, and random salt, nonce, ciphertext and tag.
+    /// the supported suite byte, and random salt, nonce, dek_created_at, ciphertext and tag.
     /// It would fail the AEAD at unwrap, which is not `hkdfguard_open_file`'s
     /// concern.
     private static func structurallyValidPayload() -> [UInt8] {
         var payload = (0..<32).map { _ in UInt8.random(in: 1 ... .max) }
         payload.append(0x01) // suite id
-        payload += (0..<(32 + 12 + 32 + 16)).map { _ in UInt8.random(in: .min ... .max) }
+        payload += (0..<(32 + 12 + 8 + 32 + 16)).map { _ in UInt8.random(in: .min ... .max) }
         return payload
     }
 
@@ -270,7 +270,7 @@ struct HkdfGuardOpenFileTests {
     // MARK: - Path and file type
 
     @Test func aSizeProbeWithANullOutReportsTheSizeWithoutOpeningTheFile() {
-        // As on Linux: `out = NULL, *out_len = 0` is -2 with 125, answered
+        // As on Linux: `out = NULL, *out_len = 0` is -2 with 133, answered
         // before the path is opened -- so even a missing file gives the size.
         var len: Int32 = 0
         #expect(hkdfguard_open_file(pathPtr: "/nonexistent/hkdfguard/probe.key", outPtr: nil, outLen: &len) == -2)
@@ -747,5 +747,30 @@ struct HkdfGuardOpenFileTests {
             #expect(hkdfguard_open_file(pathPtr: "/tmp/x", outPtr: nil, outLen: &outLen) == -1)
             #expect(hkdfguard_open_file(pathPtr: "/tmp/x", outPtr: outBuf.baseAddress, outLen: nil) == -1)
         }
+    }
+
+    @Test func aPathEndingInASlashNamesAFolderNotAFile() throws {
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let result = Self.openFile(dir.path + "/")
+        #expect(result.status == HKDFGuardStatus.fileIO.rawValue)
+        #expect(result.zeroed)
+    }
+
+    @Test func theFolderAndVolumeChecksFailClosedOnADescriptorTheyCannotRead() {
+        // A descriptor that is not open: nothing can be learned about it,
+        // so it is not trusted.
+        #expect(!keyFileFoldersAreTrusted(folderFd: -1))
+        #expect(!keyFileFoldersAreTrusted(folderFd: -1, rootOnly: true))
+        #expect(onVolumeIgnoringOwnership(-1), "a volume that can't be examined is treated as one that ignores ownership")
+    }
+
+    @Test func copyOutRefusesWhatItCannotCopyWhole() {
+        var out = [UInt8](repeating: 0xA5, count: 4)
+        #expect(!copyOut([UInt8]([1, 2, 3]), to: &out, count: 0))
+        #expect(!copyOut([UInt8]([1, 2, 3]), to: &out, count: 4), "more than the source holds")
+        #expect(out == [0xA5, 0xA5, 0xA5, 0xA5], "a refused copy writes nothing")
+        #expect(copyOut([UInt8]([1, 2, 3]), to: &out, count: 3))
+        #expect(out == [1, 2, 3, 0xA5])
     }
 }

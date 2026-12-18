@@ -192,6 +192,14 @@ struct HkdfGuardCommandLineToolTests {
     /// can ever block waiting on this test host's inherited stdin.
     @discardableResult
     private static func run(_ executableURL: URL, _ arguments: [String], currentDirectory: URL? = nil, stdin: Data? = nil) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let result = try runData(executableURL, arguments, currentDirectory: currentDirectory, stdin: stdin)
+        let stdout = String(data: result.stdout, encoding: .utf8) ?? ""
+        let stderr = String(data: result.stderr, encoding: .utf8) ?? ""
+        return (result.exitCode, stdout, stderr)
+    }
+
+    /// `run`, with stdout and stderr as the exact bytes the child wrote.
+    private static func runData(_ executableURL: URL, _ arguments: [String], currentDirectory: URL? = nil, stdin: Data? = nil) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
@@ -240,10 +248,7 @@ struct HkdfGuardCommandLineToolTests {
             try? stdinPipe.fileHandleForWriting.close()
         }
         process.waitUntilExit()
-
-        let stdout = String(data: stdoutBytes(), encoding: .utf8) ?? ""
-        let stderr = String(data: stderrBytes(), encoding: .utf8) ?? ""
-        return (process.terminationStatus, stdout, stderr)
+        return (process.terminationStatus, stdoutBytes(), stderrBytes())
     }
 
     /// Builds the Release dylib and the CLI once per test run. Always
@@ -448,7 +453,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(permissions == 0o600)
 
         let wrapped = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(wrapped.count == 125) // 32-byte KEK fingerprint + 1-byte suite id + 32-byte salt + 12-byte nonce + 32-byte ciphertext + 16-byte tag
+        #expect(wrapped.count == 133) // 32-byte KEK fingerprint + 1-byte suite id + 32-byte salt + 12-byte nonce + 8-byte dek_created_at + 32-byte ciphertext + 16-byte tag
     }
 
     // MARK: - hkdfguard_open_file against the CLI's own files
@@ -468,7 +473,7 @@ struct HkdfGuardCommandLineToolTests {
     @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
     func cliWrappedFileIsReadByOpenFile() throws {
         // The file format contract between the CLI (writer) and the library
-        // (reader): whatever `wrap` writes -- 0600, fsynced, 125 bytes --
+        // (reader): whatever `wrap` writes -- 0600, fsynced, 133 bytes --
         // hkdfguard_open_file accepts byte for byte.
         let service = "com.hkdfguard.tests.cli.openfile"
         defer { Self.deleteKEK(service: service) }
@@ -836,7 +841,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(result.exitCode == 0, "CLI failed: \(result.stderr)")
         #expect(!result.stderr.contains("could not lock"), "the DEK buffer's mlock must succeed; stderr: \(result.stderr)")
         let wrapped = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(wrapped.count == 125)
+        #expect(wrapped.count == 133)
     }
 
     @Test(.enabled(if: legacyCrossProcessRoundTripEnabled && SecureEnclave.isAvailable, interactiveKeychainAndSecureEnclaveComment))
@@ -874,7 +879,7 @@ struct HkdfGuardCommandLineToolTests {
         let result = try Self.runCLI(["wrap", "--key-file-path", keyFilePath, "--service-name", service, "--dek-file", dekFilePath])
         #expect(result.exitCode == 0, "CLI failed: \(result.stderr)")
         let wrapped = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(wrapped.count == 125)
+        #expect(wrapped.count == 133)
     }
 
     @Test func cliRejectsDekAsCommandLineArgument() throws {
@@ -899,6 +904,426 @@ struct HkdfGuardCommandLineToolTests {
             #expect(!FileManager.default.fileExists(atPath: keyFilePath))
             #expect(!Self.kekItemExists(service: service))
         }
+    }
+
+    // MARK: - Envelope delivery (docs/specs/dek-delivery-v1.md section 12.3)
+
+    /// Deletes what `delivery-key` stored for `service`, for the reason and
+    /// in the way `deleteKEK` does.
+    /// The delivery lock of the user running the tests: the folder exists
+    /// once any delivery command has run (wrap with an envelope, delivery-key).
+    private static func deliveryLockPath() -> String? {
+        guard let home = getpwuid(geteuid())?.pointee.pw_dir else { return nil }
+        let path = String(cString: home) + "/Library/Application Support/HkdfGuard/delivery/.lock"
+        return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
+    private static func deleteDeliveryKeys(service: String) {
+        for account in ["delivery-key-v1", "delivery-key-prev-v1"] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+            process.arguments = ["delete-generic-password", "-s", service.lowercased(), "-a", account]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
+        }
+    }
+
+    @Test func cliDekSourcesAreMutuallyExclusive() throws {
+        let service = "com.hkdfguard.tests.cli.delivery.sources"
+        let keyFilePath = Self.makeTempFilePath()
+        let base = ["wrap", "--key-file-path", keyFilePath, "--service-name", service]
+        // The two plaintext sources keep the message they had.
+        let plaintext = try Self.runCLI(base + ["--dek-stdin", "--dek-file", "/nonexistent"])
+        #expect(plaintext.exitCode == 2)
+        #expect(plaintext.stderr.contains("give exactly one of --dek-stdin or --dek-file\n"), "\(plaintext.stderr)")
+        let twice = try Self.runCLI(base + ["--dek-stdin", "--dek-stdin"])
+        #expect(twice.exitCode == 2)
+        #expect(twice.stderr.contains("give exactly one of --dek-stdin or --dek-file\n"), "\(twice.stderr)")
+        // Any pair with an envelope source names all four.
+        let pairs: [[String]] = [
+            ["--dek-stdin", "--dek-envelope-stdin"],
+            ["--dek-envelope-stdin", "--dek-stdin"],
+            ["--dek-file", "/nonexistent", "--dek-envelope-file", "/nonexistent"],
+            ["--dek-envelope-file", "/nonexistent", "--dek-file", "/nonexistent"],
+            ["--dek-envelope-stdin", "--dek-envelope-file", "/nonexistent"],
+            ["--dek-envelope-stdin", "--dek-envelope-stdin"],
+        ]
+        for pair in pairs {
+            let result = try Self.runCLI(base + pair)
+            #expect(result.exitCode == 2, "\(pair)")
+            #expect(result.stderr.contains("give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file"), "\(pair): \(result.stderr)")
+        }
+        // None at all: the existing message, which now also names the envelope sources.
+        let none = try Self.runCLI(base)
+        #expect(none.exitCode == 2)
+        #expect(none.stderr.contains("wrap: missing required --dek-stdin or --dek-file <path>"), "\(none.stderr)")
+        #expect(none.stderr.contains("--dek-envelope-stdin"), "\(none.stderr)")
+        let noPath = try Self.runCLI(base + ["--dek-envelope-file"])
+        #expect(noPath.exitCode == 2)
+        #expect(noPath.stderr.contains("--dek-envelope-file requires a value"), "\(noPath.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: keyFilePath))
+    }
+
+    @Test func cliDeliverySignerFingerprintReadsBothFormsOfAPublicKey() throws {
+        let vectors = try #require(DeliveryVectorFile.shared)
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let raw = folder + "/signer.pub"
+        let der = folder + "/signer.der"
+        try Data(vectors.signerPublicKey).write(to: URL(fileURLWithPath: raw))
+        try Data(vectors.signerPublicKeyDER).write(to: URL(fileURLWithPath: der))
+        let fingerprint = vectors.signerFingerprint.map { String(format: "%02x", $0) }.joined()
+
+        for path in [raw, der] {
+            let bare = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", path])
+            #expect(bare.exitCode == 0, "\(bare.stderr)")
+            #expect(bare.stdout == fingerprint + "\n")
+            // With a service: the entry for the policy's DeliveryPinnedSigners, the name normalized.
+            let entry = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", path, "-sn", "Com.Company.Orders"])
+            #expect(entry.exitCode == 0, "\(entry.stderr)")
+            #expect(entry.stdout == "<key>com.company.orders</key>\n<array><string>\(fingerprint)</string></array>\n")
+        }
+
+        // Not a public key: by a byte, with another algorithm's prefix, a link, a folder, nothing.
+        let short = folder + "/short.pub"
+        try Data(vectors.signerPublicKey.dropLast()).write(to: URL(fileURLWithPath: short))
+        var otherAlgorithm = vectors.signerPublicKeyDER
+        otherAlgorithm[16] ^= 0x01
+        let wrong = folder + "/wrong.der"
+        try Data(otherAlgorithm).write(to: URL(fileURLWithPath: wrong))
+        let long = folder + "/long.der"
+        try Data(vectors.signerPublicKeyDER + [0, 0, 0]).write(to: URL(fileURLWithPath: long))
+        for path in [short, wrong, long] {
+            let result = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", path])
+            #expect(result.exitCode == 1, "\(path)")
+            #expect(result.stderr.contains("is not an ML-DSA-87 public key"), "\(path): \(result.stderr)")
+            #expect(result.stdout.isEmpty)
+        }
+        let link = folder + "/link.pub"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: raw)
+        let linked = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", link])
+        #expect(linked.exitCode == 1)
+        #expect(linked.stderr.contains("is a symbolic link"), "\(linked.stderr)")
+        let directory = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", folder])
+        #expect(directory.exitCode == 1)
+        #expect(directory.stderr.contains("is not a regular file"), "\(directory.stderr)")
+
+        for arguments in [["delivery-signer"], ["delivery-signer", "fingerprint"], ["delivery-signer", "sign", "--public-key", raw],
+                          ["delivery-signer", "fingerprint", "--public-key", raw, "-sn", "bad name"]] {
+            let result = try Self.runCLI(arguments)
+            #expect(result.exitCode != 0, "\(arguments)")
+            #expect(result.stdout.isEmpty, "\(arguments)")
+        }
+    }
+
+    @Test func cliRefusesTheSealingCommandsOfTheOtherPlatforms() throws {
+        for command in ["seal-dek", "signer-key", "attach-signature"] {
+            let result = try Self.runCLI([command, "--service-name", "com.hkdfguard.tests.cli.delivery.seal"])
+            #expect(result.exitCode == 2, "\(command)")
+            #expect(result.stderr.contains("`\(command)` is not available on macOS"), "\(command): \(result.stderr)")
+            #expect(result.stderr.contains("Linux or Windows"), "\(command): \(result.stderr)")
+        }
+    }
+
+    @Test func cliDeliveryKeyParsing() throws {
+        let svc = "com.hkdfguard.tests.cli.delivery.parsing"
+        let fp = String(repeating: "ab", count: 32)
+        let cases: [(arguments: [String], says: String)] = [
+            (["delivery-key"], "missing action"),
+            (["delivery-key", "destroy", "-sn", svc], "unknown action \"destroy\""),
+            (["delivery-key", "create", "--public-key-out", "/tmp/x"], "missing required --service-name"),
+            (["delivery-key", "create", "-sn", svc], "missing required --public-key-out"),
+            (["delivery-key", "rotate", "-sn", svc], "missing required --public-key-out"),
+            (["delivery-key", "create", "-sn", svc, "--stdout"], "--stdout is not valid for `delivery-key create`"),
+            (["delivery-key", "create", "-sn", svc, "--public-key-out", "a", "--public-key-out", "b"], "give --public-key-out at most once"),
+            (["delivery-key", "retire", "-sn", svc], "missing required --fingerprint"),
+            (["delivery-key", "retire", "-sn", svc, "-fp", "abcd"], "--fingerprint must be exactly 64 hex characters"),
+            (["delivery-key", "retire", "-sn", svc, "-fp", fp, "--public-key-out", "a"], "--public-key-out is not valid for `delivery-key retire`"),
+            (["delivery-key", "show", "-sn", svc], "give exactly one of --public-key-out <path> or --stdout"),
+            (["delivery-key", "show", "-sn", svc, "--stdout", "--public-key-out", "a"], "give exactly one of --public-key-out <path> or --stdout"),
+            (["delivery-key", "show", "-sn", svc, "--fingerprint", fp], "--fingerprint is not valid for `delivery-key show`"),
+            (["delivery-key", "rotate", "-sn", svc, "--previous", "--public-key-out", "a"], "--previous is not valid for `delivery-key rotate`"),
+            (["delivery-key", "show", "-sn", svc, "--stdout", "--bogus"], "unrecognized argument for `delivery-key show`: --bogus"),
+        ]
+        for (arguments, says) in cases {
+            let result = try Self.runCLI(arguments)
+            #expect(result.exitCode == 2, "\(arguments): exit \(result.exitCode)")
+            #expect(result.stderr.contains(says), "\(arguments): \(result.stderr)")
+        }
+    }
+
+    @Test func cliRefusesAnEnvelopeThatIsNotOneAndWritesNoKeyFile() throws {
+        let service = "com.hkdfguard.tests.cli.delivery.malformed"
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        // Before macOS 26 no envelope is even looked at.
+        let expected: String
+        if #available(macOS 26.0, *) {
+            expected = "(ERR_ENVELOPE_MALFORMED, -130)"
+        } else {
+            expected = "(ERR_DELIVERY_UNSUPPORTED, -128)"
+        }
+        let junk = Data("this is not an envelope\n".utf8)
+        let envelopeFile = folder + "/envelope.bin"
+        try junk.write(to: URL(fileURLWithPath: envelopeFile))
+        let oversized = folder + "/oversized.bin"
+        try Data(repeating: 0x48, count: 20_000).write(to: URL(fileURLWithPath: oversized))
+
+        let runs: [(arguments: [String], stdin: Data?)] = [
+            (["--dek-envelope-stdin"], junk),
+            (["--dek-envelope-stdin"], Data()),
+            (["--dek-envelope-file", envelopeFile], nil),
+            (["--dek-envelope-file", oversized], nil),
+        ]
+        for (arguments, stdin) in runs {
+            let result = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service] + arguments, stdin: stdin)
+            #expect(result.exitCode == 1, "\(arguments): exit \(result.exitCode), \(result.stderr)")
+            #expect(result.stderr.contains(expected), "\(arguments): \(result.stderr)")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder).sorted() == ["envelope.bin", "oversized.bin"], "\(arguments)")
+        }
+        // An envelope file that is a link, or is not there, is refused before the library is asked.
+        let link = folder + "/link.bin"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: envelopeFile)
+        let linked = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-envelope-file", link])
+        #expect(linked.exitCode == 1)
+        #expect(linked.stderr.contains("is a symbolic link"), "\(linked.stderr)")
+        let missing = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-envelope-file", folder + "/none.bin"])
+        #expect(missing.exitCode == 1)
+        #expect(missing.stderr.contains("--dek-envelope-file: failed to open"), "\(missing.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: keyFilePath))
+        #expect(!Self.kekItemExists(service: service))
+    }
+
+    @Test func cliDeliveryKeyCommandsNeedAKekAndAFreeOutputPath() throws {
+        let service = "com.hkdfguard.tests.cli.delivery.nokek"
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        // The output path is checked first: an existing file is never replaced, whatever it is.
+        let taken = folder + "/taken.pub"
+        try Data("mine".utf8).write(to: URL(fileURLWithPath: taken))
+        for action in ["create", "rotate", "show"] {
+            let result = try Self.runCLI(["delivery-key", action, "-sn", service, "--public-key-out", taken])
+            #expect(result.exitCode == 1, "\(action)")
+            #expect(result.stderr.contains("already exists; a public key file is never replaced"), "\(action): \(result.stderr)")
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: taken)) == Data("mine".utf8))
+        let nowhere = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/missing/key.pub"])
+        #expect(nowhere.exitCode == 1)
+        #expect(nowhere.stderr.contains("does not exist"), "\(nowhere.stderr)")
+
+        guard #available(macOS 26.0, *) else {
+            let result = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/key.pub"])
+            #expect(result.exitCode == 1)
+            #expect(result.stderr.contains("(ERR_DELIVERY_UNSUPPORTED, -128)"), "\(result.stderr)")
+            return
+        }
+        // No KEK, no delivery key.
+        let create = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/key.pub"])
+        #expect(create.exitCode == 1)
+        #expect(create.stderr.contains("(ERR_KEK_NOT_FOUND, -17)"), "\(create.stderr)")
+        #expect(create.stdout.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: folder + "/key.pub"))
+        let show = try Self.runCLI(["delivery-key", "show", "-sn", service, "--stdout"])
+        #expect(show.exitCode == 1)
+        #expect(show.stderr.contains("(ERR_DELIVERY_KEY_NOT_FOUND, -129)"), "\(show.stderr)")
+        #expect(show.stdout.isEmpty)
+    }
+
+    @Test func cliDeliveryCommandsPrintUsageOnHelpAndRefuseWhatTheyDoNotKnow() throws {
+        for argv in [
+            ["delivery-key", "--help"], ["delivery-key", "create", "-h"],
+            ["delivery-signer", "-h"], ["delivery-signer", "fingerprint", "--help"],
+        ] {
+            let result = try Self.runCLI(argv)
+            #expect(result.exitCode == 0, "\(argv): \(result.stderr)")
+            // Usage goes to stderr, as for every other command.
+            #expect(result.stderr.contains("delivery-key create") && result.stderr.contains("delivery-signer fingerprint"), "\(argv)")
+        }
+        let unknown = try Self.runCLI(["delivery-signer", "fingerprint", "--public-key", "k.pub", "--to-fingerprint", "x"])
+        #expect(unknown.exitCode == 2)
+        #expect(unknown.stderr.contains("unrecognized argument for `delivery-signer fingerprint`: --to-fingerprint"), "\(unknown.stderr)")
+    }
+
+    /// Runs the CLI with `stdin` as its standard input.
+    private static func runCLI(_ arguments: [String], stdinHandle: FileHandle) throws -> (exitCode: Int32, stderr: String) {
+        try toolsBuilt.get()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cliExecutablePath)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        process.standardInput = stdinHandle
+        process.standardOutput = FileHandle.nullDevice
+        let stderrPipe = Pipe()
+        process.standardError = stderrPipe
+        try process.run()
+        let stderr = drainInBackground(stderrPipe.fileHandleForReading)
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: stderr(), as: UTF8.self))
+    }
+
+    @Test func cliReadsNoEnvelopeFromATerminalOrFromStandardInputItCannotRead() throws {
+        let service = "com.hkdfguard.tests.cli.delivery.stdin"
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let argv = ["wrap", "-kf", folder + "/wrapped.key", "-sn", service, "--dek-envelope-stdin"]
+
+        // A terminal: an envelope is binary, and is never typed.
+        let primary = posix_openpt(O_RDWR | O_NOCTTY)
+        #expect(primary >= 0)
+        defer { close(primary) }
+        #expect(grantpt(primary) == 0 && unlockpt(primary) == 0)
+        let terminal = open(String(cString: ptsname(primary)), O_RDWR | O_NOCTTY)
+        #expect(terminal >= 0)
+        let typed = try Self.runCLI(argv, stdinHandle: FileHandle(fileDescriptor: terminal, closeOnDealloc: true))
+        #expect(typed.exitCode == 1)
+        #expect(typed.stderr.contains("refusing to read an envelope from an interactive terminal"), "\(typed.stderr)")
+
+        // A folder: opened, but not readable as a stream.
+        let folderFd = open(folder, O_RDONLY | O_CLOEXEC)
+        #expect(folderFd >= 0)
+        let unreadable = try Self.runCLI(argv, stdinHandle: FileHandle(fileDescriptor: folderFd, closeOnDealloc: true))
+        #expect(unreadable.exitCode == 1)
+        #expect(unreadable.stderr.contains("--dek-envelope-stdin: failed to read standard input"), "\(unreadable.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: folder + "/wrapped.key"))
+    }
+
+    @Test func cliDeliveryKeyRefusesAnOutputPathItCannotExamine() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let file = folder + "/file"
+        try Data([1]).write(to: URL(fileURLWithPath: file))
+        let result = try Self.runCLI(["delivery-key", "create", "-sn", "com.hkdfguard.tests.cli.delivery.notdir", "--public-key-out", file + "/key.pub"])
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("--public-key-out: cannot examine \(file)/key.pub: Not a directory"), "\(result.stderr)")
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliDeliveryKeyLifeOnARealKey() throws {
+        let service = "com.hkdfguard.tests.cli.delivery.lifecycle"
+        let folder = try Self.makeTempFolder()
+        Self.deleteDeliveryKeys(service: service)
+        Self.deleteKEK(service: service)
+        defer {
+            Self.deleteDeliveryKeys(service: service)
+            Self.deleteKEK(service: service)
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        let provision = try Self.runCLI(["provision", "--service-name", service])
+        #expect(provision.exitCode == 0, "\(provision.stderr)")
+        let kekFingerprint = try #require(Self.fingerprint(fromProvisionOutput: provision.stdout))
+        func fingerprint(ofKeyAt path: String) throws -> String {
+            let key = try Data(contentsOf: URL(fileURLWithPath: path))
+            #expect(key.count == 1568)
+            var info = stat()
+            #expect(stat(path, &info) == 0 && info.st_mode & 0o777 == 0o644, "a public key file is world-readable and owner-writable")
+            return SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
+        }
+
+        // create: the key, its public half in a file, its fingerprint on stdout.
+        let first = folder + "/first.pub"
+        let create = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", first])
+        #expect(create.exitCode == 0, "\(create.stderr)")
+        let firstFingerprint = try fingerprint(ofKeyAt: first)
+        #expect(create.stdout == firstFingerprint + "\n")
+        #expect(create.stderr.contains("delivery key created"), "\(create.stderr)")
+        // create again: the same key, said to be already there.
+        let again = try Self.runCLI(["delivery-key", "create", "-sn", service.uppercased(), "--public-key-out", folder + "/again.pub"])
+        #expect(again.exitCode == 0, "\(again.stderr)")
+        #expect(again.stdout == firstFingerprint + "\n")
+        #expect(again.stderr.contains("already has a delivery key"), "\(again.stderr)")
+        #expect(try fingerprint(ofKeyAt: folder + "/again.pub") == firstFingerprint)
+
+        // The key exists, and its public half cannot be written: the answer says how to get it.
+        let readOnly = folder + "/read-only"
+        try FileManager.default.createDirectory(atPath: readOnly, withIntermediateDirectories: false)
+        chmod(readOnly, 0o500)
+        defer { chmod(readOnly, 0o700) }
+        let unwritable = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", readOnly + "/key.pub"])
+        #expect(unwritable.exitCode == 1)
+        #expect(unwritable.stderr.contains("failed to create \(readOnly)/key.pub: Permission denied"), "\(unwritable.stderr)")
+        #expect(unwritable.stderr.contains("the delivery key exists (fingerprint \(firstFingerprint))"), "\(unwritable.stderr)")
+        // A write cut short (RLIMIT_FSIZE) leaves no partial file behind.
+        let cut = folder + "/cut.pub"
+        let limited = try Self.run(
+            URL(fileURLWithPath: "/bin/sh"),
+            ["-c", "ulimit -f 0 && exec \"$0\" delivery-key create -sn \"$1\" --public-key-out \"$2\"", Self.cliExecutablePath, service, cut])
+        #expect(limited.exitCode == 1, "\(limited.stderr)")
+        #expect(limited.stderr.contains("File too large") && limited.stderr.contains("the delivery key exists"), "\(limited.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: cut))
+
+        // show: to a file, and as base64 on stdout with the fingerprint on stderr.
+        let shown = try Self.runCLI(["delivery-key", "show", "-sn", service, "--public-key-out", folder + "/shown.pub"])
+        #expect(shown.exitCode == 0 && shown.stdout == firstFingerprint + "\n", "\(shown.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: folder + "/shown.pub")) == Data(contentsOf: URL(fileURLWithPath: first)))
+        let piped = try Self.runCLI(["delivery-key", "show", "-sn", service, "--stdout"])
+        #expect(piped.exitCode == 0, "\(piped.stderr)")
+        #expect(Data(base64Encoded: piped.stdout.trimmingCharacters(in: .newlines)) == (try Data(contentsOf: URL(fileURLWithPath: first))))
+        // Its last line: under xctest a child's os_log lines are mirrored to its stderr too.
+        #expect(piped.stderr.hasSuffix(firstFingerprint + "\n"), "\(piped.stderr)")
+        let noPrevious = try Self.runCLI(["delivery-key", "show", "-sn", service, "--stdout", "--previous"])
+        #expect(noPrevious.exitCode == 1)
+        #expect(noPrevious.stderr.contains("(ERR_DELIVERY_KEY_NOT_FOUND, -129)"), "\(noPrevious.stderr)")
+
+        // retire never removes the current key.
+        let retireCurrent = try Self.runCLI(["delivery-key", "retire", "-sn", service, "-fp", firstFingerprint])
+        #expect(retireCurrent.exitCode == 1)
+        #expect(retireCurrent.stderr.contains("current delivery key"), "\(retireCurrent.stderr)")
+
+        // rotate: a new key, the old one kept and named.
+        let second = folder + "/second.pub"
+        let rotate = try Self.runCLI(["delivery-key", "rotate", "-sn", service, "--public-key-out", second])
+        #expect(rotate.exitCode == 0, "\(rotate.stderr)")
+        let secondFingerprint = try fingerprint(ofKeyAt: second)
+        #expect(secondFingerprint != firstFingerprint)
+        #expect(rotate.stdout == secondFingerprint + "\n")
+        #expect(rotate.stderr.contains("previous key: \(firstFingerprint)"), "\(rotate.stderr)")
+        let previous = try Self.runCLI(["delivery-key", "show", "-sn", service, "--stdout", "--previous"])
+        #expect(previous.exitCode == 0 && previous.stderr.hasSuffix(firstFingerprint + "\n"), "\(previous.stderr)")
+        // A second rotation waits for the first to be finished.
+        let third = try Self.runCLI(["delivery-key", "rotate", "-sn", service, "--public-key-out", folder + "/third.pub"])
+        #expect(third.exitCode == 1)
+        #expect(third.stderr.contains("delivery-key retire --service-name \(service) --fingerprint \(firstFingerprint)"), "\(third.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: folder + "/third.pub"))
+
+        // retire: only the previous key, by its fingerprint.
+        let wrong = try Self.runCLI(["delivery-key", "retire", "-sn", service, "-fp", String(repeating: "00", count: 32)])
+        #expect(wrong.exitCode == 1)
+        #expect(wrong.stderr.contains("(ERR_DELIVERY_KEY_NOT_FOUND, -129)"), "\(wrong.stderr)")
+        let retire = try Self.runCLI(["delivery-key", "retire", "-sn", service, "-fp", firstFingerprint])
+        #expect(retire.exitCode == 0, "\(retire.stderr)")
+        #expect(retire.stdout.contains("retired previous delivery key \(firstFingerprint)"), "\(retire.stdout)")
+
+        // An envelope that is not one is still refused, now past the service's own checks.
+        let junk = try Self.runCLI(["wrap", "-kf", folder + "/wrapped.key", "-sn", service, "--dek-envelope-stdin"], stdin: Data(repeating: 1, count: 9000))
+        #expect(junk.exitCode == 1)
+        #expect(junk.stderr.contains("(ERR_ENVELOPE_MALFORMED, -130)"), "\(junk.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: folder + "/wrapped.key"))
+
+        // A rotation whose public key cannot be written: the new key is in place, and the answer says so.
+        let rotatedUnwritten = try Self.runCLI(["delivery-key", "rotate", "-sn", service, "--public-key-out", readOnly + "/rotated.pub"])
+        #expect(rotatedUnwritten.exitCode == 1)
+        #expect(rotatedUnwritten.stderr.contains("the new delivery key exists (fingerprint "), "\(rotatedUnwritten.stderr)")
+
+        // Retiring the KEK takes the delivery keys with it. With the delivery
+        // lock held elsewhere for longer than its 30-second wait, the replay
+        // state cannot be removed: the KEK is still retired, and the answer
+        // says what was left.
+        let lockPath = try #require(Self.deliveryLockPath())
+        let lock = open(lockPath, O_RDONLY | O_CLOEXEC)
+        #expect(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0, "the delivery lock could not be taken")
+        let retireKek = try Self.runCLI(["retire", "-sn", service, "-fp", kekFingerprint])
+        flock(lock, LOCK_UN)
+        close(lock)
+        #expect(retireKek.exitCode == 1, "\(retireKek.stderr)")
+        #expect(retireKek.stdout.contains("retired KEK for service"), "\(retireKek.stdout)")
+        #expect(retireKek.stderr.contains("the KEK was retired, but the service's delivery keys or replay state could not all be removed"), "\(retireKek.stderr)")
+        #expect(retireKek.stderr.contains("(ERR_FILE_IO,"), "\(retireKek.stderr)")
+        let gone = try Self.runCLI(["delivery-key", "show", "-sn", service, "--stdout"])
+        #expect(gone.exitCode == 1)
+        #expect(gone.stderr.contains("(ERR_DELIVERY_KEY_NOT_FOUND, -129)"), "\(gone.stderr)")
     }
 
     @Test func cliRejectsEmptyStdin() throws {
@@ -940,7 +1365,7 @@ struct HkdfGuardCommandLineToolTests {
     }
 
     @Test func cliForceRefusesAFileOverTheSizeCapAndLeavesItIntact() throws {
-        // A wrapped key is 125 bytes; anything over 64 KiB at the key path
+        // A wrapped key is 133 bytes; anything over 64 KiB at the key path
         // isn't one, and --force refuses it in the Linux tool's words --
         // before any Secure Enclave or keychain work, so no KEK is needed.
         let keyFilePath = Self.makeTempFilePath()
@@ -963,9 +1388,9 @@ struct HkdfGuardCommandLineToolTests {
         // some other small file (a machine KEK, the policy, /etc/sudoers).
         // Refused before any Secure Enclave or keychain work, so no KEK is
         // needed.
-        var looksLikeOne = Data(repeating: 0xAB, count: 125)
+        var looksLikeOne = Data(repeating: 0xAB, count: 133)
         looksLikeOne[32] = 0x7F // a wrapped key's length, but no suite this library implements
-        var zeroFingerprint = Data(repeating: 0, count: 125)
+        var zeroFingerprint = Data(repeating: 0, count: 133)
         zeroFingerprint[32] = 0x01 // a known suite, but a fingerprint of all zeros
         let cases: [(contents: Data, message: String)] = [
             (Data("do not destroy me".utf8), "is not a wrapped key (it is 17 bytes"),
@@ -1013,7 +1438,7 @@ struct HkdfGuardCommandLineToolTests {
         )
         #expect(first.exitCode == 0, "CLI failed: \(first.stderr)")
         let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(original.count == 125)
+        #expect(original.count == 133)
 
         let held = open(keyFilePath, O_RDONLY)
         try #require(held >= 0)
@@ -1026,10 +1451,10 @@ struct HkdfGuardCommandLineToolTests {
         )
         #expect(result.exitCode == 0, "CLI --force failed: \(result.stderr)")
 
-        // The replacement: a fresh 125-byte, 0600 file holding the new DEK,
+        // The replacement: a fresh 133-byte, 0600 file holding the new DEK,
         // and no temporary file left beside it.
         let replacement = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
-        #expect(replacement.count == 125)
+        #expect(replacement.count == 133)
         #expect(replacement != original, "the key file still holds the old payload")
         #expect(replacement.prefix(32) == original.prefix(32), "the new payload is not wrapped under the same KEK")
         // Unwrapping it here reads, in this process, a KEK the CLI created:
@@ -1207,7 +1632,7 @@ struct HkdfGuardCommandLineToolTests {
         let padded = Data((Data(Self.randomDEK()).base64EncodedString() + "\r\n").utf8)
         let result = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: padded)
         #expect(result.exitCode == 0, "CLI failed: \(result.stderr)")
-        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)).count == 125)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)).count == 133)
     }
 
     @Test func cliRejectsDekInputWithAnyPaddingButOneTrailingNewline() throws {
@@ -1686,7 +2111,7 @@ struct HkdfGuardCommandLineToolTests {
     @Test func cliRejectsMissingCommand() throws {
         let result = try Self.runCLI([])
         #expect(result.exitCode == 2)
-        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `retire` or `status`"), "\(result.stderr)")
+        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"), "\(result.stderr)")
     }
 
     @Test func cliRejectsUnknownCommand() throws {
@@ -1802,7 +2227,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(wrap.stdout.contains("keychain: data-protection"), "stdout: \(wrap.stdout)")
 
         let wrapped = try Array(Data(contentsOf: URL(fileURLWithPath: keyFilePath)))
-        #expect(wrapped.count == 125)
+        #expect(wrapped.count == 133)
         let recovered = Self.unwrapInApplicationCode(wrapped, service: service)
         #expect(recovered.status == 0, "unwrap in the entitled host failed with \(recovered.status)")
         #expect(recovered.dek == dek)
@@ -2192,6 +2617,535 @@ struct HkdfGuardCommandLineToolTests {
             let result = try Self.runCLI(["retire", "--service-name", service] + testCase.args)
             #expect(result.exitCode == 2, "\(testCase.args): exit \(result.exitCode)")
             #expect(result.stderr.contains(testCase.message), "\(testCase.args): stderr: \(result.stderr)")
+        }
+    }
+
+    // MARK: - decrypt (docs/specs/aead-sessions-v1.md section 15.8)
+
+    /// The shared vectors' `cli` section, and the DEK their values are
+    /// sealed under.
+    private struct DecryptVectors {
+        struct Valid {
+            let id: String, algorithm: String, purpose: String, secretName: String
+            let value: String, plaintext: [UInt8], plaintextIsText: Bool
+        }
+        let dek: [UInt8]
+        let valid: [Valid]
+        let equivalentNames: [[String: Any]]
+        let invalid: [[String: Any]]
+
+        func valid(_ id: String) -> Valid? { valid.first { $0.id == id } }
+    }
+
+    private static func hexBytes(_ hex: String) -> [UInt8] {
+        let digits = Array(hex.utf8)
+        return stride(from: 0, to: digits.count, by: 2).compactMap {
+            UInt8(String(decoding: digits[$0 ..< $0 + 2], as: UTF8.self), radix: 16)
+        }
+    }
+
+    private static func decryptVectors() throws -> DecryptVectors {
+        let url = repoRoot.appendingPathComponent("docs/specs/aead-sessions-v1-vectors.json")
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cli = try #require(root["cli"] as? [String: Any])
+        let dekHex = try #require(root["dek"] as? String)
+        let valid = try #require(cli["valid"] as? [[String: Any]]).map { entry in
+            DecryptVectors.Valid(
+                id: entry["id"] as? String ?? "",
+                algorithm: entry["algorithm"] as? String ?? "",
+                purpose: entry["purpose"] as? String ?? "",
+                secretName: entry["secret_name"] as? String ?? "",
+                value: entry["value"] as? String ?? "",
+                plaintext: hexBytes(entry["plaintext"] as? String ?? ""),
+                plaintextIsText: entry["plaintext_is_text"] as? Bool ?? false
+            )
+        }
+        return DecryptVectors(
+            dek: hexBytes(dekHex),
+            valid: valid,
+            equivalentNames: try #require(cli["equivalent_names"] as? [[String: Any]]),
+            invalid: try #require(cli["invalid"] as? [[String: Any]])
+        )
+    }
+
+    /// Provisions `service`, wraps the vectors' DEK into a fresh key file
+    /// with the CLI's own `wrap`, and returns the file's path.
+    private static func wrapVectorDek(service: String, dek: [UInt8]) throws -> String {
+        try provision(service: service)
+        let path = makeTempFilePath()
+        let wrapped = try runCLI(["wrap", "-kf", path, "-sn", service, "--dek-stdin"], stdin: base64Stdin(dek))
+        try #require(wrapped.exitCode == 0, "wrap failed: \(wrapped.stderr)")
+        return path
+    }
+
+    private enum ValueVia: CaseIterable { case argument, stdin, file }
+
+    /// Runs the CLI with exactly these argv bytes, through posix_spawn.
+    /// Foundation's Process rewrites arguments into decomposed Unicode
+    /// (NFD): "Caf\u{e9}" would arrive as "Cafe\u{301}", another AAD. stdin
+    /// comes from a file, stdout and stderr go to files, so nothing blocks.
+    private static func spawnCLI(_ arguments: [String], stdin: Data? = nil) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+        try toolsBuilt.get()
+        let folder = try makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let inPath = folder + "/stdin", outPath = folder + "/stdout", errPath = folder + "/stderr"
+        try (stdin ?? Data()).write(to: URL(fileURLWithPath: inPath))
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, stdin == nil ? "/dev/null" : inPath, O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 1, outPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addopen(&actions, 2, errPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        let argv = ([cliExecutablePath] + arguments).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        let environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+            .map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { environment.forEach { free($0) } }
+        var pid: pid_t = 0
+        let spawned = posix_spawn(&pid, cliExecutablePath, &actions, nil, argv, environment)
+        try #require(spawned == 0, "posix_spawn: \(spawned)")
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+        let exitCode = status & 0x7F == 0 ? (status >> 8) & 0xFF : 128 + (status & 0x7F)
+        return (exitCode, try Data(contentsOf: URL(fileURLWithPath: outPath)), try Data(contentsOf: URL(fileURLWithPath: errPath)))
+    }
+
+    /// Runs `decrypt` with `value` passed `via` one of the three sources.
+    private static func decrypt(_ arguments: [String], value: String, via: ValueVia) throws -> (exitCode: Int32, stdout: Data, stderr: String) {
+        try toolsBuilt.get()
+        var full = ["decrypt"] + arguments
+        var stdin: Data?
+        switch via {
+        case .argument:
+            full += ["--value", value]
+        case .stdin:
+            full += ["--value-stdin"]
+            stdin = Data((value + "\n").utf8)
+        case .file:
+            let path = makeTempFilePath()
+            try Data((value + "\r\n").utf8).write(to: URL(fileURLWithPath: path))
+            full += ["--value-file", path]
+        }
+        let result = try spawnCLI(full, stdin: stdin)
+        return (result.exitCode, result.stdout, String(decoding: result.stderr, as: UTF8.self))
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliDecryptRevealsEveryVectorFromEverySource() throws {
+        let vectors = try Self.decryptVectors()
+        let service = "com.hkdfguard.tests.cli.decrypt.vectors"
+        defer { Self.deleteKEK(service: service) }
+        let keyFile = try Self.wrapVectorDek(service: service, dek: vectors.dek)
+        defer { unlink(keyFile) }
+
+        for vector in vectors.valid {
+            let common = ["-kf", keyFile, "-sn", service, "-alg", vector.algorithm,
+                          "--purpose", vector.purpose, "-sid", vector.secretName]
+            for via in ValueVia.allCases {
+                let text = try Self.decrypt(common, value: vector.value, via: via)
+                if vector.plaintextIsText {
+                    #expect(text.exitCode == 0, "\(vector.id) \(via): \(text.stderr)")
+                    #expect(text.stdout == Data(vector.plaintext + [0x0A]), "\(vector.id) \(via)")
+                } else {
+                    #expect(text.exitCode == 1, "\(vector.id) \(via)")
+                    #expect(text.stdout.isEmpty, "\(vector.id) \(via)")
+                    #expect(text.stderr.contains("plaintext is not printable text; use --raw or --base64"), "\(vector.id) \(via): \(text.stderr)")
+                }
+                let raw = try Self.decrypt(common + ["--raw"], value: vector.value, via: via)
+                #expect(raw.exitCode == 0, "\(vector.id) \(via) --raw: \(raw.stderr)")
+                #expect(raw.stdout == Data(vector.plaintext), "\(vector.id) \(via) --raw")
+                let base64 = try Self.decrypt(common + ["--base64"], value: vector.value, via: via)
+                #expect(base64.exitCode == 0, "\(vector.id) \(via) --base64: \(base64.stderr)")
+                #expect(base64.stdout == Data((Data(vector.plaintext).base64EncodedString() + "\n").utf8), "\(vector.id) \(via) --base64")
+                // Hygiene: no message carries the plaintext.
+                for stderr in [text.stderr, raw.stderr, base64.stderr] where vector.plaintextIsText {
+                    #expect(!stderr.contains(String(decoding: vector.plaintext, as: UTF8.self)), "\(vector.id): plaintext on stderr")
+                }
+            }
+        }
+
+        for equivalent in vectors.equivalentNames {
+            let ofID = try #require(equivalent["of"] as? String)
+            let of = try #require(vectors.valid(ofID))
+            let name = try #require(equivalent["secret_name"] as? String)
+            let result = try Self.decrypt(["-kf", keyFile, "-sn", service, "-alg", of.algorithm, "--purpose", of.purpose, "-sid", name, "--raw"],
+                                          value: of.value, via: .argument)
+            #expect(result.exitCode == 0, "\(equivalent["id"] ?? ""): \(result.stderr)")
+            #expect(result.stdout == Data(of.plaintext), "\(equivalent["id"] ?? "")")
+        }
+
+        for invalid in vectors.invalid {
+            let id = invalid["id"] as? String ?? "?"
+            let expect = try #require(invalid["expect"] as? String)
+            let of = (invalid["of"] as? String).flatMap { vectors.valid($0) }
+            var value = invalid["value"] as? String ?? of?.value ?? ""
+            if let prefix = invalid["value_prefix"] as? String { value = prefix + value }
+            var arguments = ["-kf", keyFile, "-sn", service,
+                             "-alg", invalid["algorithm"] as? String ?? of?.algorithm ?? "aesgcm256",
+                             "--purpose", invalid["purpose"] as? String ?? of?.purpose ?? "configuration",
+                             "-sid", invalid["secret_name"] as? String ?? of?.secretName ?? "Name"]
+            if let output = invalid["output"] as? String, output != "text" { arguments.append("--\(output)") }
+            let result = try Self.decrypt(arguments, value: value, via: .argument)
+            let stem = switch expect {
+            case "VALUE_MALFORMED": "value is not a valid encrypted value"
+            case "PLAINTEXT_NOT_TEXT": "plaintext is not printable text; use --raw or --base64"
+            default: "HKDFGUARD_ERR_" + expect
+            }
+            #expect(result.exitCode == 1, "\(id): exit \(result.exitCode)")
+            #expect(result.stdout.isEmpty, "\(id): stdout must be empty")
+            #expect(result.stderr.contains(stem), "\(id): \(result.stderr)")
+            #expect(!result.stderr.contains(value), "\(id): the value is echoed")
+            if expect == "CIPHERTEXT_AUTH_FAILED" {
+                #expect(result.stderr.contains("wrong key file, service, secret name, purpose or algorithm, or the value was altered"), "\(id)")
+            }
+        }
+    }
+
+    /// A value sealed here, with the vectors' DEK, for a plaintext no vector
+    /// has: AES-256-GCM, the ports' configuration AAD.
+    private static func sealForDecrypt(_ plaintext: [UInt8], dek: [UInt8], secretName: String) throws -> String {
+        let aad = Data(("HkdfGuard.EncryptedConfiguration:" + secretName.uppercased()).utf8)
+        let box = try AES.GCM.seal(plaintext, using: SymmetricKey(data: dek), authenticating: aad)
+        return try #require(box.combined).base64EncodedString()
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliDecryptRefusesTerminalControlsOnATerminalButNotThroughAPipe() throws {
+        let vectors = try Self.decryptVectors()
+        let service = "com.hkdfguard.tests.cli.decrypt.tty"
+        defer { Self.deleteKEK(service: service) }
+        let keyFile = try Self.wrapVectorDek(service: service, dek: vectors.dek)
+        defer { unlink(keyFile) }
+        let plaintext = Array("clear\u{1B}[2Jscreen".utf8)
+        let value = try Self.sealForDecrypt(plaintext, dek: vectors.dek, secretName: "TTY")
+        let arguments = ["decrypt", "-kf", keyFile, "-sn", service, "-alg", "aesgcm256", "-sid", "TTY", "-v", value]
+
+        // Through a pipe: text mode lets it through.
+        let piped = try Self.runData(URL(fileURLWithPath: Self.cliExecutablePath), arguments)
+        #expect(piped.exitCode == 0, "\(String(decoding: piped.stderr, as: UTF8.self))")
+        #expect(piped.stdout == Data(plaintext + [0x0A]))
+
+        // stdout a pseudo-terminal: refused, and nothing reaches it.
+        let master = posix_openpt(O_RDWR | O_NOCTTY)
+        try #require(master >= 0)
+        defer { close(master) }
+        try #require(grantpt(master) == 0 && unlockpt(master) == 0)
+        let slaveName = try #require(ptsname(master).map { String(cString: $0) })
+        let terminal = try #require(FileHandle(forUpdatingAtPath: slaveName))
+        defer { try? terminal.close() }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.cliExecutablePath)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        let stderr = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = terminal
+        process.standardError = stderr
+        try process.run()
+        process.waitUntilExit()
+        let message = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(process.terminationStatus == 1)
+        #expect(message.contains("plaintext is not printable text; use --raw or --base64"), "\(message)")
+        // Whatever reached the terminal: nothing of the plaintext.
+        _ = fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK)
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let n = read(master, &buffer, buffer.count)
+        #expect(n <= 0, "the terminal received \(n) bytes")
+    }
+
+    @Test func cliDecryptUsageErrorsExitTwo() throws {
+        let base = ["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-sid", "Db", "-v", "AAAA"]
+        func without(_ flag: String) -> [String] {
+            var copy = base
+            if let i = copy.firstIndex(of: flag) { copy.removeSubrange(i ... i + 1) }
+            return copy
+        }
+        let cases: [(args: [String], message: String)] = [
+            (without("-kf"), "missing required --key-file-path"),
+            (without("-sn"), "missing required --service-name"),
+            (without("-alg"), "missing required --algorithm"),
+            (without("-v"), "missing required --value"),
+            (without("-sid"), "missing required --secret-name"),
+            (base + ["--value-stdin"], "give exactly one of --value, --value-stdin or --value-file"),
+            (without("-v") + ["--value-stdin", "--value-file", "f"], "give exactly one of --value, --value-stdin or --value-file"),
+            (base + ["--raw", "--base64"], "give at most one of --raw or --base64"),
+            (base + ["--raw", "--raw"], "give at most one of --raw or --base64"),
+            (without("-sid") + ["--aad-hex", "00", "-sid", "Db"], "can't be combined"),
+            (without("-sid") + ["--aad-hex", "00", "--purpose", "cache"], "can't be combined"),
+            (base + ["--purpose", "none"], "--purpose none takes no --secret-name"),
+            (without("-alg") + ["-alg", "aes-256-gcm"], "--algorithm must be aesgcm256 or chachapoly"),
+            (without("-alg") + ["-alg", "aes-256-gcm-legacy"], "--algorithm must be aesgcm256 or chachapoly"),
+            (without("-alg") + ["-alg", "AESGCM256"], "--algorithm must be aesgcm256 or chachapoly"),
+            (base + ["--purpose", "secrets"], "--purpose must be configuration, cache or none"),
+            (base + ["-sn", "svc"], "give --service-name at most once"),
+            (base + ["-kf", "other.key"], "give --key-file-path at most once"),
+            (base + ["-alg", "aesgcm256"], "give --algorithm at most once"),
+            (base + ["-sid", "Db"], "give --secret-name at most once"),
+            (without("-sid") + ["--aad-hex", "0", ], "even number of hex digits"),
+            (without("-sid") + ["--aad-hex", "zz"], "even number of hex digits"),
+            (base + ["--dek-stdin"], "--dek-stdin is not valid for `decrypt`"),
+            (base + ["--force"], "--force is not valid for `decrypt`"),
+            (base + ["--group", "g"], "--group is not valid for `decrypt`"),
+            (base + ["--fingerprint", String(repeating: "ab", count: 32)], "--fingerprint is not valid for `decrypt`"),
+            (base + ["--frobnicate"], "unrecognized argument for `decrypt`"),
+            (without("-sn") + ["-sn", "-v"], "a value can't start with \"-\""),
+        ]
+        for testCase in cases {
+            let result = try Self.runCLI(testCase.args)
+            #expect(result.exitCode == 2, "\(testCase.args): exit \(result.exitCode)")
+            #expect(result.stderr.contains(testCase.message), "\(testCase.args): stderr: \(result.stderr)")
+            #expect(result.stdout.isEmpty, "\(testCase.args): stdout: \(result.stdout)")
+        }
+    }
+
+    @Test func cliDecryptRefusesMalformedValuesBeforeTheKeyFileIsRead() throws {
+        // The key file doesn't exist: a malformed value is refused first.
+        let missing = Self.makeTempFilePath()
+        let base = ["decrypt", "-kf", missing, "-sn", "com.hkdfguard.tests.cli.decrypt.malformed", "-alg", "chachapoly", "--purpose", "none"]
+        let values = ["not*base64", "enc::v3::AAAA", "AAAA", "AAA=", " AAAA", "AAAA\n\n"]
+        for value in values {
+            let result = try Self.runCLI(base + ["--value-stdin"], stdin: Data(value.utf8))
+            #expect(result.exitCode == 1, "\(value.debugDescription): exit \(result.exitCode)")
+            #expect(result.stderr.contains("value is not a valid encrypted value"), "\(value.debugDescription): \(result.stderr)")
+            #expect(result.stdout.isEmpty)
+        }
+        let empty = try Self.runCLI(base + ["--value-stdin"], stdin: Data())
+        #expect(empty.exitCode == 1)
+        #expect(empty.stderr.contains("value is not a valid encrypted value"), "\(empty.stderr)")
+        let oversized = try Self.runCLI(base + ["--value-stdin"], stdin: Data(repeating: 0x41, count: (1 << 20) + 4))
+        #expect(oversized.exitCode == 1)
+        #expect(oversized.stderr.contains("value is not a valid encrypted value"), "\(oversized.stderr)")
+        // Well-formed but no key file: the library's code, named.
+        let wellFormed = try Self.runCLI(base + ["-v", "gIGCg4SFhoeIiYqLC4hfKXKjWwpwe8oRAVIoMnuYtQUo"])
+        #expect(wellFormed.exitCode == 1)
+        #expect(wellFormed.stderr.contains("HKDFGUARD_ERR_FILE_NOT_FOUND"), "\(wellFormed.stderr)")
+        #expect(wellFormed.stdout.isEmpty)
+    }
+
+    @Test func cliDecryptValueFileRefusesASymlinkAndANonRegularFile() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let target = folder + "/value.txt"
+        try Data("AAAA".utf8).write(to: URL(fileURLWithPath: target))
+        let link = folder + "/link.txt"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: target)
+        let fifo = folder + "/fifo"
+        try #require(mkfifo(fifo, 0o600) == 0)
+        let base = ["decrypt", "-kf", folder + "/k.key", "-sn", "svc", "-alg", "aesgcm256", "--purpose", "none"]
+        let viaLink = try Self.runCLI(base + ["--value-file", link])
+        #expect(viaLink.exitCode == 1)
+        #expect(viaLink.stderr.contains("--value-file"), "\(viaLink.stderr)")
+        for path in [fifo, folder] {
+            let result = try Self.runCLI(base + ["--value-file", path])
+            #expect(result.exitCode == 1, "\(path)")
+            #expect(result.stderr.contains("not a regular file") || result.stderr.contains("--value-file"), "\(path): \(result.stderr)")
+        }
+    }
+
+    @Test func cliHardensBeforeParsingAnyCommand() throws {
+        // Spec 15.4 step 1, and the hygiene test "hardening failure refuses
+        // to run": a hardening failure can't be produced from outside
+        // without attaching a debugger, so check that the one hardening
+        // gate, which exits 1 on failure, comes before argument parsing --
+        // decrypt's included.
+        let source = try String(contentsOf: Self.cliPackageDir.appendingPathComponent("Sources/hkdfguard/main.swift"), encoding: .utf8)
+        let gate = try #require(source.range(of: "guard hardenStatus == HKDFGuardStatus.success.rawValue else {"))
+        let parse = try #require(source.range(of: "switch try parseArgs(CommandLine.arguments) {"))
+        #expect(gate.upperBound < parse.lowerBound)
+        #expect(source.contains("case .decrypt(let args):\n        runOrExit { try runDecrypt(args) }"))
+    }
+
+    // MARK: - rewrap (docs/specs/aead-sessions-v1.md section 17.6)
+
+    @Test func cliRewrapNeedsAWrappedKeyAtThePath() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let service = "com.hkdfguard.tests.cli.rewrap.missing"
+        let missing = try Self.runCLI(["rewrap", "-kf", folder + "/missing.key", "-sn", service])
+        #expect(missing.exitCode == 1, "\(missing.stderr)")
+        #expect(missing.stderr.contains("ERR_FILE_NOT_FOUND"), "\(missing.stderr)")
+        let notAKey = folder + "/notes.txt"
+        try Data(repeating: 0x41, count: 40).write(to: URL(fileURLWithPath: notAKey))
+        let refused = try Self.runCLI(["rewrap", "-kf", notAKey, "-sn", service])
+        #expect(refused.exitCode == 1, "\(refused.stderr)")
+        #expect(refused.stderr.contains("is not a wrapped key"), "\(refused.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: notAKey)) == Data(repeating: 0x41, count: 40))
+        let invalidService = try Self.runCLI(["rewrap", "-kf", notAKey, "-sn", "bad name"])
+        #expect(invalidService.exitCode == 1, "\(invalidService.stderr)")
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapReplacesTheKeyFileKeepingItsDekAgeOwnerGroupAndMode() throws {
+        let service = "com.hkdfguard.tests.cli.rewrap"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+
+        // Another group this account is in, and the group-readable mode:
+        // both kept.
+        var folderInfo = stat()
+        #expect(stat(folder, &folderInfo) == 0)
+        var gids = [gid_t](repeating: 0, count: 64)
+        let count = getgroups(Int32(gids.count), &gids)
+        let otherGroup = gids.prefix(max(0, Int(count))).first { $0 != folderInfo.st_gid }
+        if let otherGroup {
+            #expect(chown(keyFilePath, uid_t.max, otherGroup) == 0)
+        }
+        #expect(chmod(keyFilePath, 0o640) == 0)
+        var before = stat()
+        #expect(stat(keyFilePath, &before) == 0)
+
+        let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(result.exitCode == 0, "\(result.stderr)")
+        let fingerprint = original.prefix(32).map { String(format: "%02x", $0) }.joined()
+        #expect(result.stdout.contains("re-wrapped \(keyFilePath) (service \"\(service)\"): old KEK \(fingerprint), new KEK \(fingerprint), dek_created_at 20"), "\(result.stdout)")
+        let replacement = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        #expect(replacement.count == 133 && replacement != original)
+        #expect(replacement.prefix(33) == original.prefix(33), "the same KEK and suite")
+        #expect(replacement[77..<85] == original[77..<85], "the same dek_created_at")
+        var after = stat()
+        #expect(stat(keyFilePath, &after) == 0)
+        #expect(after.st_mode & 0o7777 == 0o640 && after.st_uid == before.st_uid && after.st_gid == before.st_gid)
+        #expect(after.st_ino != before.st_ino, "replaced, not rewritten in place")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+        if Self.legacyCrossProcessRoundTripEnabled {
+            #expect(Self.unwrapInApplicationCode(Array(replacement), service: service).dek
+                    == Self.unwrapInApplicationCode(Array(original), service: service).dek)
+        }
+
+        // Owner-only stays owner-only.
+        #expect(chmod(keyFilePath, 0o600) == 0)
+        let again = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service.uppercased()])
+        #expect(again.exitCode == 0, "\(again.stderr)")
+        #expect(stat(keyFilePath, &after) == 0 && after.st_mode & 0o7777 == 0o600)
+
+        // The library's refusals name their code, and leave the file as it was.
+        let current = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        let noKEK = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", "com.hkdfguard.tests.cli.rewrap.nokek"])
+        #expect(noKEK.exitCode == 1 && noKEK.stderr.contains("ERR_KEK_NOT_FOUND"), "\(noKEK.stderr)")
+        #expect(chmod(keyFilePath, 0o660) == 0)
+        let untrusted = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(untrusted.exitCode == 1 && untrusted.stderr.contains("ERR_FILE_UNTRUSTED"), "\(untrusted.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == current)
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapLeavesTheFileWhenItCannotGiveItsGroupBack() throws {
+        // A key file whose group this account is not in (wheel, from
+        // /private/tmp), in a folder that now gives new files another group:
+        // the new file can't be given the old one's group, so nothing is
+        // replaced.
+        var gids = [gid_t](repeating: 0, count: 64)
+        let count = getgroups(Int32(gids.count), &gids)
+        guard geteuid() != 0, !gids.prefix(max(0, Int(count))).contains(0) else { return }
+        let service = "com.hkdfguard.tests.cli.rewrap.group"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = "/private/tmp/hkdfguard.rewrap.\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        var info = stat()
+        #expect(stat(keyFilePath, &info) == 0 && info.st_gid == 0, "the folder did not give its file wheel")
+        #expect(chown(folder, uid_t.max, getegid()) == 0)
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(result.stderr.contains("its owner (uid \(geteuid())) and group (gid 0) back"), "\(result.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+    }
+
+    // MARK: - Argument paths the tests above don't take
+
+    @Test func cliEveryCommandPrintsUsageOnHelp() throws {
+        for command in ["provision", "wrap", "rewrap", "retire", "status", "decrypt"] {
+            for flag in ["--help", "-h"] {
+                let result = try Self.runCLI([command, flag])
+                #expect(result.exitCode == 0, "\(command) \(flag): exit \(result.exitCode)")
+                #expect(result.stderr.localizedCaseInsensitiveContains("usage"), "\(command) \(flag): \(result.stderr)")
+                #expect(result.stdout.isEmpty)
+            }
+        }
+        // Help wins wherever it appears, before anything is looked up.
+        let late = try Self.runCLI(["status", "-sn", "com.hkdfguard.tests.cli.help.late", "--help"])
+        #expect(late.exitCode == 0 && late.stdout.isEmpty, "\(late.stderr)")
+    }
+
+    @Test func cliEveryCommandRefusesAnArgumentItDoesNotKnow() throws {
+        let service = "com.hkdfguard.tests.cli.unknown.argument"
+        let cases: [(args: [String], message: String)] = [
+            (["status", "-sn", service, "--frobnicate"], "unrecognized argument for `status`: --frobnicate"),
+            (["retire", "-sn", service, "--frobnicate"], "unrecognized argument for `retire`: --frobnicate"),
+            (["provision", "-sn", service, "--frobnicate"], "unrecognized argument for `provision`: --frobnicate"),
+            (["rewrap", "-sn", service, "--frobnicate"], "unrecognized argument for `rewrap`: --frobnicate"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "--force"], "--force is not valid for `rewrap`: it re-wraps the key file's own DEK, in place"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-g", "staff"], "-g is not valid for `rewrap`"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "--dek-stdin"], "--dek-stdin is not valid for `rewrap`"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-kf", "b.key"], "give --key-file-path at most once"),
+            (["rewrap", "-sn", service, "-sn", service, "-kf", "a.key"], "give --service-name at most once"),
+            (["rewrap", "-sn", service], "rewrap: missing required --key-file-path|-kf"),
+            (["rewrap", "-kf", "a.key"], "rewrap: missing required --service-name|-sn"),
+            (["rewrap", "-kf"], "-kf requires a value"),
+            (["status", service], "unrecognized argument for `status`: \(service)"),
+            (["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-v", "AAAA", "--aad-hex"], "--aad-hex requires a value (\"\" for none)"),
+            (["decrypt", "-kf", "k.key", "-sn", "svc", "-alg", "aesgcm256", "-v", "AAAA", "--aad-hex", "--raw"], "--aad-hex requires a value, but the next argument is \"--raw\""),
+            // Internal, and never in the usage: exactly one argument.
+            (["__system-job"], "__system-job is internal to"),
+            (["__system-job", "a", "b"], "__system-job is internal to"),
+        ]
+        for testCase in cases {
+            let result = try Self.runCLI(testCase.args)
+            #expect(result.exitCode == 2, "\(testCase.args): exit \(result.exitCode)")
+            #expect(result.stderr.contains(testCase.message), "\(testCase.args): stderr: \(result.stderr)")
+            #expect(result.stdout.isEmpty, "\(testCase.args): stdout: \(result.stdout)")
+        }
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root is the one account the internal command runs as"))
+    func cliSystemJobRunsOnlyAsRoot() throws {
+        let result = try Self.runCLI(["__system-job", "/nonexistent/hkdfguard/job"])
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(result.stderr.contains("__system-job is internal to hkdfguard and runs only as root"), "\(result.stderr)")
+        #expect(result.stdout.isEmpty)
+    }
+
+    @Test func cliRefusesAServiceNameLongerThanTheLibraryAllows() throws {
+        let longest = String(repeating: "a", count: 128)
+        let tooLong = longest + "a"
+        let refused = try Self.runCLI(["status", "-sn", tooLong])
+        #expect(refused.exitCode == 1)
+        #expect(refused.stderr.contains("must be at most 128 characters, got 129"), "\(refused.stderr)")
+        // 128 is a name like any other: no KEK, and nothing created.
+        let accepted = try Self.runCLI(["status", "-sn", longest])
+        #expect(accepted.exitCode == 0, "\(accepted.stderr)")
+        #expect(accepted.stdout.contains("kek: absent"), "\(accepted.stdout)")
+    }
+
+    @Test func cliRefusesAGroupNumberThatIsNotAGid() throws {
+        let keyFilePath = Self.makeTempFilePath()
+        let result = try Self.runCLI(
+            ["wrap", "-kf", keyFilePath, "-sn", "com.hkdfguard.tests.cli.group.gid", "--dek-stdin", "-g", "99999999999999999999"],
+            stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(result.stderr.contains("--group 99999999999999999999 is not a valid gid"), "\(result.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: keyFilePath))
+    }
+
+    @Test func cliRefusesAKeyFilePathThatNamesNoFile() throws {
+        for path in ["/", "/.", "/tmp/.."] {
+            let result = try Self.runCLI(
+                ["wrap", "-kf", path, "-sn", "com.hkdfguard.tests.cli.no.file.name", "--dek-stdin"],
+                stdin: Self.base64Stdin(Self.randomDEK()))
+            #expect(result.exitCode == 1, "\(path): \(result.stderr)")
+            #expect(result.stderr.contains("has no file name"), "\(path): \(result.stderr)")
         }
     }
 }

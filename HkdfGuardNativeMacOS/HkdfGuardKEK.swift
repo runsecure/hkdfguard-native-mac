@@ -37,7 +37,7 @@ extension SecureEnclave.P256.KeyAgreement.PrivateKey: KeyAgreementKey {}
 ///   salt.
 ///
 /// Every payload's key is derived from both (see `KEK.wrappingKey`). `K` is
-/// one secret per KEK -- that is what keeps the payload at 125 bytes -- so
+/// one secret per KEK -- that is what keeps the payload at 133 bytes -- so
 /// on its own, capturing it from memory once would open every payload
 /// under the KEK and let its holder mint new ones, offline, for good. The
 /// P-256 half is what prevents that: its secret is per payload and takes

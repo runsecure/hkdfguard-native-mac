@@ -161,6 +161,10 @@ jobs:
           xcrun notarytool store-credentials "$NOTARY_PROFILE" \
             --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
             --keychain "$SIGNING_KEYCHAIN"
+          # The keychain holds the credentials now: the key file must not sit
+          # on disk through the build. (If the step fails before this, the
+          # last step removes it.)
+          rm -f "$key"
           # build-dist.sh and build-pkg.sh pass only --keychain-profile; make
           # sure that lookup finds the profile now, not after the builds.
           xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null \

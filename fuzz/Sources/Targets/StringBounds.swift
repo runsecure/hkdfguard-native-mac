@@ -1,8 +1,9 @@
 //
 //  StringBounds.swift -- fuzz target `string_bounds`
 //
-//  Every C string the ABI takes -- the service, through each of the seven
-//  functions that take one, and a key file path -- with no terminator at
+//  Every C string the ABI takes -- the service, through each of the nine
+//  functions that take one, and a key file path, through each of the three
+//  that take one -- with no terminator at
 //  all, at the longest length the rule allows, one byte over, and with a
 //  NUL earlier than the bytes that follow it. Each string ends against an
 //  inaccessible page.
@@ -15,13 +16,53 @@
 //  genuine string still works from the edge of a mapping.
 //
 
+import CryptoKit
 import Foundation
 
 private let serviceScan = 129 // strnlen's bound: the longest name and its terminator
 private let pathScan = Int(PATH_MAX)
 
 private enum Function: Int, CaseIterable {
-    case exists, fingerprint, suite, create, wrap, generate, unwrap
+    case exists, fingerprint, suite, create, wrap, generate, unwrap, encrypt, decrypt
+}
+
+private let ALG_AES: Int32 = 1
+private let boundsPlaintext = Array("string bounds".utf8)
+
+/// A key file for encrypt and decrypt: `knownDek` under `SERVICE`.
+private let boundsKeyFile: String = {
+    let path = fuzzDirectory + "/bounds-key.bin"
+    writeFile(path, genuinePayload, mode: 0o600)
+    return path
+}()
+
+/// `boundsPlaintext` under `knownDek`, sealed here with CryptoKit.
+private let boundsValue: [UInt8] = {
+    guard let combined = try? AES.GCM.seal(Data(boundsPlaintext), using: SymmetricKey(data: knownDek)).combined else {
+        finding("harness: CryptoKit could not seal")
+    }
+    return Array(combined.base64EncodedString().utf8)
+}()
+
+private func encryptCall(_ service: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?, _ call: Call) -> Ret {
+    boundsPlaintext.withUnsafeBufferPointer { plaintext in
+        withBuffer(call) { out, outLen in
+            hkdfguard_encrypt(servicePtr: service, keyFilePathPtr: path, algorithm: ALG_AES, aadPtr: nil, aadLen: 0,
+                              plaintextPtr: plaintext.baseAddress, plaintextLen: Int32(plaintext.count),
+                              outPtr: out.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: CChar.self) }, outLen: outLen)
+        }
+    }
+}
+
+private func decryptCall(_ service: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?, _ call: Call) -> Ret {
+    boundsValue.withUnsafeBufferPointer { value in
+        value.withMemoryRebound(to: CChar.self) { text in
+            withBuffer(call) { out, outLen in
+                hkdfguard_decrypt(servicePtr: service, keyFilePathPtr: path, algorithm: ALG_AES, aadPtr: nil, aadLen: 0,
+                                  valuePtr: text.baseAddress, valueLen: Int32(text.count), outPtr: out, outLen: outLen)
+            }
+        }
+    }
 }
 
 /// One call with `service`, and everything it wrote.
@@ -66,6 +107,15 @@ private func call(_ function: Function, _ service: UnsafePointer<CChar>?) -> Ans
         }
         checkContract(ret, .dek, .zeroed, "unwrap_dek")
         return Answer(rc: ret.rc, out: ret.buffer, outLen: ret.outLen)
+    case .encrypt:
+        let ret = boundsKeyFile.withCString { encryptCall(service, $0, .full) }
+        check(ret.canaryIntact, "encrypt wrote past its buffer")
+        // A value is random: only that there is one can be compared.
+        return Answer(rc: ret.rc, outLen: ret.outLen)
+    case .decrypt:
+        let ret = boundsKeyFile.withCString { decryptCall(service, $0, .full) }
+        check(ret.canaryIntact, "decrypt wrote past its buffer")
+        return Answer(rc: ret.rc, out: ret.buffer, outLen: ret.outLen)
     }
 }
 
@@ -85,8 +135,12 @@ private func serviceByte(_ value: UInt8) -> UInt8 {
 
 let stringBoundsTarget = FuzzTarget(name: "string_bounds", run: { data in
     setup()
-    _ = (genuinePayload, genuineFingerprint)
-    defer { FuzzKEKStore.removeAll(except: SERVICE) } // create_kek under a valid name makes a KEK
+    _ = (genuinePayload, genuineFingerprint, boundsKeyFile, boundsValue)
+    SessionTestSeams.manual = true // no refresher thread: nothing here waits for one
+    defer {
+        FuzzKEKStore.removeAll(except: SERVICE) // create_kek under a valid name makes a KEK
+        sessionCache().resetForTests() // and encrypt and decrypt under the genuine one open a session
+    }
     var input = FuzzInput(data)
     let shape = input.choice(6)
 
@@ -110,6 +164,20 @@ let stringBoundsTarget = FuzzTarget(name: "string_bounds", run: { data in
         // The same answer from the size probe, which never opens the file.
         let probe = guarded.use { path in withBuffer(Call(cap: 0, outNull: true)) { out, outLen in hkdfguard_open_file(pathPtr: path, outPtr: out, outLen: outLen) } }
         check(probe.rc == (terminated ? BUFFER_TOO_SMALL : INVALID_ARGUMENT), "open_file size probe of a long path: \(statusName(probe.rc))")
+        // And as encrypt's and decrypt's key file. (Read last, so an input
+        // from before these were here still means what it did.)
+        for (name, function) in [("encrypt", encryptCall), ("decrypt", decryptCall)] {
+            let ret = SERVICE.withCString { service in guarded.use { function(service, $0, .full) } }
+            check(ret.canaryIntact, "\(name) wrote past its buffer")
+            if terminated {
+                check(ret.rc != OK && ret.rc != INVALID_ARGUMENT && ret.rc != INTERNAL_ERROR, "\(name) with a \(length)-byte key file path with a terminator: \(statusName(ret.rc))")
+            } else {
+                check(ret.rc == INVALID_ARGUMENT, "\(name) with a key file path with no terminator in PATH_MAX bytes: \(statusName(ret.rc))")
+            }
+            // The size probe reaches no file.
+            let probe = SERVICE.withCString { service in guarded.use { function(service, $0, Call(cap: 0, outNull: true)) } }
+            check(probe.rc == (terminated ? BUFFER_TOO_SMALL : INVALID_ARGUMENT), "\(name) size probe with a long key file path: \(statusName(probe.rc))")
+        }
         return
     }
 
@@ -156,6 +224,8 @@ let stringBoundsTarget = FuzzTarget(name: "string_bounds", run: { data in
         case .fingerprint: check(answer.out == genuineFingerprint, "kek_fingerprint returned another fingerprint")
         case .unwrap: check(answer.out == knownDek, "unwrap_dek returned another DEK")
         case .wrap, .generate: check(answer.outLen == Int32(WRAPPED_LEN), "no payload")
+        case .encrypt: check(answer.outLen == Int32(boundsValue.count), "no value")
+        case .decrypt: check(answer.outLen == Int32(boundsPlaintext.count) && Array(answer.out.prefix(boundsPlaintext.count)) == boundsPlaintext, "decrypt returned another plaintext")
         case .create: break
         }
 
