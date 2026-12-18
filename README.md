@@ -1231,6 +1231,12 @@ the roles:
 | Deployment admin | `wrap` | `sudo` | `DeploymentAdminGroup` |
 | Application runtime | `hkdfguard_open_file` + `hkdfguard_unwrap_dek` | a LaunchDaemon running as a member of the service's `RunnerGroup` | `MachineServices` |
 
+The deployment role also covers root's `wrap --force` for a user-scoped
+service when the file it would replace is sealed to a KEK other than that
+service's (or the service's KEK can't be read): replacing another service's
+key file, a machine service's for instance, is a deployment, whatever name is
+on the command line, and `--fingerprint` doesn't change that.
+
 A machine KEK suits a service that runs as a LaunchDaemon: it works logged
 out, at the login window, and after an unattended restart
 (`sudo fdesetup authrestart`), and survives password resets and account

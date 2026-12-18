@@ -11,7 +11,8 @@
 #     second run verifies it
 #   - wrap: refused for an admin outside DeploymentAdminGroup, then done in
 #     the system job, --fingerprint confirmed, the payload naming the suite,
-#     the key file given to the runner group by default
+#     the key file given to the runner group by default; a user-scoped
+#     `wrap --force` over that key file refused for the same admin
 #   - unwrap: works for a LaunchDaemon running as a RunnerGroup member
 #     (nobody); refused from this Terminal (root, via sudo) and for an
 #     account outside the group
@@ -305,6 +306,20 @@ verify_suite() { # verify_suite <tag> <suite name> <suite byte> <KEK file format
     [[ "$(byte_at 32 "$KEYFILE")" = "$suite_byte" ]] && pass "the payload names suite $suite_byte" \
         || fail "the payload names suite $(byte_at 32 "$KEYFILE"), not $suite_byte"
     expect "the key file goes to the runner group by default" "root:$GROUP 640" "$(stat -f '%Su:%Sg %Lp' "$KEYFILE" 2>&1)"
+
+    # Security review 2026-12-18, M1: a user-scoped name on the command line
+    # doesn't make replacing the machine service's key file a user-scoped
+    # wrap. Root replacing a file sealed to another KEK takes the deployment
+    # role, --fingerprint or not.
+    write_policy admin "$GROUP"      # a security admin, not a deployment admin
+    local BEFORE
+    BEFORE=$(shasum -a 256 "$KEYFILE")
+    OUT=$("$CLI" wrap -kf "$KEYFILE" -sn "$SERVICE.user" --dek-file "$STAGE/dek.b64" --force -fp "$(printf '%064d' 1)" 2>&1)
+    expect "a user-scoped wrap --force over a machine key file is refused" "replacing it as root takes the deployment role" "$OUT"
+    expect "for an admin outside DeploymentAdminGroup" "not a member of $GROUP, the policy's DeploymentAdminGroup" "$OUT"
+    [[ "$(shasum -a 256 "$KEYFILE")" = "$BEFORE" ]] && pass "and the machine key file is unchanged" \
+        || fail "the machine key file was replaced"
+    write_policy admin admin
 
     echo "== $suite: 3. unwrap (runtime)"
     OUT=$(consumer_daemon nobody "$tag-nobody-1")

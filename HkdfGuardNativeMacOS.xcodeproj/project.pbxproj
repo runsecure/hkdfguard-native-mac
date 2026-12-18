@@ -906,7 +906,7 @@
 				DEVELOPMENT_TEAM = MFW3T8R8J3;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				HKDFGUARD_APP_ENTITLEMENTS = hkdfguard.entitlements;
+				HKDFGUARD_APP_ENTITLEMENTS = hkdfguard.tests.entitlements;
 				INFOPLIST_KEY_LSUIElement = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

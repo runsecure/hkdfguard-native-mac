@@ -560,7 +560,10 @@ build_app() {
     # with the production group, every production KEK on this Mac would be
     # usable through it. HKDFGUARD_APP_ENTITLEMENTS is the app target's own
     # build setting (the file its Release configuration signs with); no other
-    # target reads it.
+    # target reads it. Its project default is the test-only file, so that a
+    # Release build made any other way (Xcode's Profile action, a bare
+    # xcodebuild) is never debuggable with the production group; only this
+    # script names the production file.
     local expected_group="$TEAM_ID.$ACCESS_GROUP_SUFFIX"
     local entitlements_file="hkdfguard.entitlements"
     if [ "$APP_EXPORT" != "developer-id" ]; then

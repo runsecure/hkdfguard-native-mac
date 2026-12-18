@@ -2955,6 +2955,25 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         replacedFingerprint = existing.fingerprint
         close(existing.fd)
     }
+    // Root replacing a key file sealed to a KEK other than the one this wrap
+    // uses (or one that can't be read) is replacing some other service's
+    // key: a machine service's, say, with a user-scoped name on the command
+    // line. That takes the deployment role, as a machine-scoped wrap does,
+    // with --fingerprint or without, and before the DEK is read (security
+    // review 2026-12-18, M1). A machine-scoped wrap was checked above.
+    if geteuid() == 0, !machine, let replaced = replacedFingerprint {
+        let current = readKekFingerprint(service: args.serviceName.lowercased())
+        if current.status != HKDFGuardStatus.success.rawValue || current.fingerprint != replaced {
+            let ours = current.status == HKDFGuardStatus.success.rawValue
+                ? "service \"\(args.serviceName.lowercased())\"'s KEK \(hexString(current.fingerprint))"
+                : "a KEK of service \"\(args.serviceName.lowercased())\" (its KEK can't be read)"
+            do {
+                try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
+            } catch let refused as CLIError {
+                throw CLIError("\(args.keyFilePath) was wrapped under KEK \(hexString(replaced)), not \(ours): replacing it as root takes the deployment role -- \(refused.description); nothing was changed")
+            }
+        }
+    }
 
     // For a machine-scoped service the key file goes, by default, to the
     // runner group whose daemons unwrap it (below).

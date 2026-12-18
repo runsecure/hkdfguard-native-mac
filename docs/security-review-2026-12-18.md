@@ -87,6 +87,15 @@ Record the outcome next to the finding before starting on it.
   `scripts/verify-machine-scope.sh`) that runs the command above as a
   non-deployer and expects exit 1, the original file byte-identical, and
   the role-refusal audit record.
+- **Status (uncommitted on this branch):** done. Under euid 0, a
+  user-scoped `wrap --force` whose replaced file is sealed to a KEK other
+  than the service's (or whose KEK can't be read) calls
+  `requireAdminRole(.deployment, …)` before the DEK is read, with or without
+  `--fingerprint`. `scripts/verify-machine-scope.sh` section 2 runs the
+  review's command as a security admin who is not a deployer and expects
+  the refusal and the machine key file byte-identical; it needs root, so it
+  is still to be run. The role-refusal audit record is `requireAdminRole`'s
+  own, unchanged.
 
 ### M2. A plain Release build of `hkdfguard-app` carries the production keychain group
 
@@ -105,6 +114,13 @@ Record the outcome next to the finding before starting on it.
   `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO` to that Release configuration.
 - **Verify:** repeat V2 and expect the test group; run `./build-dist.sh`
   and expect the production group in the exported app, unchanged.
+- **Status (uncommitted on this branch):** done. `HKDFGUARD_APP_ENTITLEMENTS`
+  now defaults to `hkdfguard.tests.entitlements` in the app's Release
+  configuration; `-showBuildSettings` confirms Release takes the test file
+  by default and the production file when `build-dist.sh` passes it.
+  `CODE_SIGN_INJECT_BASE_ENTITLEMENTS` is unchanged. Still to run: V2 again
+  (`phase0-user-checks.sh v2`, expecting the test group) and a
+  `./build-dist.sh` export, expecting the production group.
 
 ---
 
