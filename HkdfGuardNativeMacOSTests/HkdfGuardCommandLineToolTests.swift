@@ -3058,9 +3058,78 @@ struct HkdfGuardCommandLineToolTests {
         let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
         let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
         #expect(result.exitCode == 1, "\(result.stderr)")
-        #expect(result.stderr.contains("its owner (uid \(geteuid())) and group (gid 0) back"), "\(result.stderr)")
+        // Refused before the KEK is used (spec §17.6 step 2).
+        #expect(result.stderr.contains("its group is gid 0, which this account is not in"), "\(result.stderr)")
         #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+    }
+
+    // Spec §17.6 steps 4 and 6, with the Mac's rule for step 4: a key file is
+    // always under the service's one KEK, so a re-wrap always happens and
+    // --fingerprint only says which KEK that must be.
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapChecksTheFingerprintAndKeepsTheModeWithinOwnerAndGroupRead() throws {
+        let service = "com.hkdfguard.tests.cli.rewrap.fingerprint"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        let fingerprint = original.prefix(32).map { String(format: "%02x", $0) }.joined()
+
+        // Another KEK named: refused before the KEK is used, file untouched.
+        var before = stat()
+        #expect(stat(keyFilePath, &before) == 0)
+        let other = String(repeating: "0", count: 63) + "1"
+        let named = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service, "-fp", other])
+        #expect(named.exitCode == 1 && named.stderr.contains("not the --fingerprint given"), "\(named.stderr)")
+        var after = stat()
+        #expect(stat(keyFilePath, &after) == 0 && after.st_ino == before.st_ino)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
+
+        // Its own KEK named: re-wrapped, under the same KEK.
+        let matching = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service, "--fingerprint", fingerprint.uppercased()])
+        #expect(matching.exitCode == 0, "\(matching.stderr)")
+        #expect(matching.stdout.contains("old KEK \(fingerprint), new KEK \(fingerprint)"), "\(matching.stdout)")
+        let replaced = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        #expect(replaced != original && replaced.prefix(33) == original.prefix(33))
+
+        // The mode: owner read and write and group read kept, nothing added.
+        for (start, expected) in [(mode_t(0o400), mode_t(0o400)), (0o440, 0o440), (0o600, 0o600), (0o640, 0o640), (0o644, 0o640)] {
+            #expect(chmod(keyFilePath, start) == 0)
+            let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+            #expect(result.exitCode == 0, "\(String(start, radix: 8)): \(result.stderr)")
+            #expect(stat(keyFilePath, &after) == 0 && after.st_mode & 0o7777 == expected,
+                    "\(String(start, radix: 8)) became \(String(after.st_mode & 0o7777, radix: 8))")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+    }
+
+    // Spec §17.6 step 7: a failure after the re-wrap leaves the file as it
+    // was. (Its event 2005 is the library's; HkdfGuardSessionTests checks it.)
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapThatCannotPublishLeavesTheFile() throws {
+        guard geteuid() != 0 else { return } // root writes a read-only folder
+        let service = "com.hkdfguard.tests.cli.rewrap.publish"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer {
+            chmod(folder, 0o700)
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        #expect(chmod(folder, 0o500) == 0) // still trusted; the temporary file can't be made
+        let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"])
     }
 
     // MARK: - Argument paths the tests above don't take
@@ -3091,6 +3160,9 @@ struct HkdfGuardCommandLineToolTests {
             (["rewrap", "-sn", service, "-kf", "a.key", "--dek-stdin"], "--dek-stdin is not valid for `rewrap`"),
             (["rewrap", "-sn", service, "-kf", "a.key", "-kf", "b.key"], "give --key-file-path at most once"),
             (["rewrap", "-sn", service, "-sn", service, "-kf", "a.key"], "give --service-name at most once"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-fp", String(repeating: "ab", count: 32), "--fingerprint", String(repeating: "ab", count: 32)], "give --fingerprint at most once"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-fp", "abcd"], "--fingerprint must be exactly 64 hex characters, got 4"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-fp", String(repeating: "zz", count: 32)], "--fingerprint"),
             (["rewrap", "-sn", service], "rewrap: missing required --key-file-path|-kf"),
             (["rewrap", "-kf", "a.key"], "rewrap: missing required --service-name|-sn"),
             (["rewrap", "-kf"], "-kf requires a value"),

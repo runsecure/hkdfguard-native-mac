@@ -374,6 +374,9 @@ let deliveryStateFileTarget = FuzzTarget(name: "delivery_state_file", run: { dat
             if createdAt < state.floor {
                 check(verdict != .fresh, "an envelope older than the floor was accepted")
             }
+            if let newest = state.entries.map(\.createdAt).max(), createdAt < newest {
+                check(verdict != .fresh, "an envelope older than the newest accepted was accepted (spec §5.3)")
+            }
             guard verdict == .fresh else { continue }
             let next = state.recording(createdAt: createdAt, envelopeID: id, now: now)
             check(next.floor >= state.floor, "the floor went down")

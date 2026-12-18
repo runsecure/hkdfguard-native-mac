@@ -621,6 +621,49 @@ extension HkdfGuardSessionTests {
         #expect(Self.encryptWrapped(fresh, young, Self.aes, [1]).status == HKDFGuardStatus.keyRotationRequired.rawValue)
     }
 
+    // Spec §17.4 and §17.8: an attempt that read the policy applies its age
+    // limits whatever its outcome, so a tightened limit reaches a fail-open
+    // session whose refreshes are failing.
+    @available(macOS 26.0, *)
+    @Test func aTightenedAgeLimitReachesAFailOpenSessionWhoseRefreshesFail() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let failOpen: (inout SessionPolicy) -> Void = { $0.maxRefreshFailures = 0; $0.allowFailOpen = true; $0.refreshSeconds = 60 }
+        SessionTestSeams.policy = Self.policy(failOpen)
+        defer { SessionTestSeams.failWith = 0 }
+
+        // PayloadMaxAgeSeconds lowered below the DEK's age: the session ends
+        // at the next refresh, though the provider did not answer.
+        let (service, kek) = try Self.plantedService("age.failopen.max")
+        let old = try Self.sealed(Self.randomDek(), kek, service: service, createdAt: wallClockNow() - 1_000)
+        let path = try write(old, "failopen.key")
+        let value = Self.encrypt(service, path, Self.aes, Array("v".utf8))
+        #expect(value.status == 0)
+        let file = try #require(sessionCache().peekForTests(service: service, path: path))
+        SessionTestSeams.failWith = HKDFGuardStatus.kekNotFound.rawValue
+        Self.refreshRound(60)
+        #expect(file.status == .active, "fail-open: a failing refresh alone changes nothing")
+        SessionTestSeams.policy = Self.policy { failOpen(&$0); $0.ages = DekAgeLimits(encryptMaxAge: nil, maxAge: 60) }
+        Self.refreshRound(60)
+        #expect(file.status == .ended)
+        #expect(sessionCache().countForTests == 0)
+        #expect(Self.events(2014, service).contains { $0.contains("limit=max") && $0.contains("session was ended") }, "\(Self.events(2014, service))")
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == HKDFGuardStatus.payloadExpired.rawValue)
+        #expect(Self.decrypt(service, path, Self.aes, value.bytes).status == HKDFGuardStatus.payloadExpired.rawValue)
+
+        // PayloadEncryptMaxAgeSeconds lowered: encrypt stops, decrypt works.
+        SessionTestSeams.failWith = 0
+        SessionTestSeams.policy = Self.policy(failOpen)
+        let (other, otherKek) = try Self.plantedService("age.failopen.encrypt")
+        let young = try Self.sealed(Self.randomDek(), otherKek, service: other, createdAt: wallClockNow() - 1_000)
+        let sealed = Self.encryptWrapped(other, young, Self.aes, Array("w".utf8))
+        #expect(sealed.status == 0)
+        SessionTestSeams.failWith = HKDFGuardStatus.kekNotFound.rawValue
+        SessionTestSeams.policy = Self.policy { failOpen(&$0); $0.ages = DekAgeLimits(encryptMaxAge: 60, maxAge: nil) }
+        Self.refreshRound(60)
+        #expect(Self.encryptWrapped(other, young, Self.aes, [1]).status == HKDFGuardStatus.keyRotationRequired.rawValue)
+        #expect(Self.decryptWrapped(other, young, Self.aes, sealed.bytes).bytes == Array("w".utf8))
+    }
+
     // MARK: Section 17: unwrap and re-wrap
 
     @available(macOS 26.0, *)
@@ -673,6 +716,28 @@ extension HkdfGuardSessionTests {
         // Only the wrapped output changes: the same DEK, under the same KEK.
         let fingerprint = kek.fingerprint.map { String(format: "%02x", $0) }.joined()
         #expect(event.contains(" old_kek_fingerprint=\(fingerprint) ") && event.contains(" kek_fingerprint=\(fingerprint) "), "\(event)")
+        // Spec §17.7: old_provider before provider. A Mac re-wrap never
+        // changes provider, so the record stays at info.
+        #expect(event.hasPrefix("[info] event=1016 "), "\(event)")
+        #expect(event.contains(" kek_fingerprint=\(fingerprint) old_provider=SECURE_ENCLAVE provider=SECURE_ENCLAVE dek_created_at="), "\(event)")
+    }
+
+    // Spec §17.6 step 7: the command-line tool's event 2005 for a key file
+    // it re-wrapped but did not replace names the file, and is no 1016.
+    @Test func aRewrapThatWasNotPublishedIsRecordedAsAFailureNamingTheKeyFile() {
+        let service = "com.hkdfguard.tests.rewrap.notreplaced"
+        let status = service.withCString { s in
+            "/etc/example/ingest.key".withCString { hkdfguardRewrapNotReplaced(s, HKDFGuardStatus.fileIO.rawValue, $0) }
+        }
+        #expect(status == 0)
+        let failed = Self.events(2005, service)
+        #expect(failed.count == 1, "\(failed)")
+        #expect(failed.first?.hasPrefix("[error] event=2005 op=hkdfguard_rewrap_dek result=FILE_IO(-34) service=\"\(service)\" ") == true, "\(failed)")
+        #expect(failed.first?.contains(" key_file=\"/etc/example/ingest.key\" ") == true, "\(failed)")
+        #expect(Self.events(1016, service).isEmpty)
+        // Its arguments are checked as the other entry points' are.
+        #expect(service.withCString { hkdfguardRewrapNotReplaced($0, 0, nil) } == HKDFGuardStatus.invalidInputLength.rawValue)
+        #expect("/k".withCString { hkdfguardRewrapNotReplaced(nil, 0, $0) } == HKDFGuardStatus.invalidServiceIdentifier.rawValue)
     }
 
     @available(macOS 26.0, *)

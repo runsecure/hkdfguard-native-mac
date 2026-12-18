@@ -314,6 +314,14 @@ struct ReplayState: Equatable {
         guard createdAt >= floor else {
             return .replayed("it was created before an envelope this service has already accepted")
         }
+        // Spec §5.3: never older than the newest accepted (equal passes), or
+        // an older envelope that was never delivered, dated between the
+        // floor and a fast-clock envelope accepted earlier, would replace
+        // that envelope's DEK. The newest accepted is always in `entries`
+        // until the floor passes it.
+        if let newest = entries.map(\.createdAt).max(), createdAt < newest {
+            return .replayed("it was created before an envelope this service has already accepted; deliveries resume with envelopes created at or after \(newest) (Unix seconds)")
+        }
         guard !entries.contains(where: { $0.envelopeID == envelopeID }) else {
             return .replayed("it has already been accepted")
         }
@@ -326,8 +334,11 @@ struct ReplayState: Equatable {
     /// The state once an envelope accepted at `now` is recorded: the floor
     /// rises to the later of itself and `min(createdAt, now)`, entries older
     /// than it are dropped, and the envelope is added. Raising the floor
-    /// only to `min(createdAt, now)` keeps a sender whose clock runs ahead
-    /// from shutting out every envelope a correct clock seals after it.
+    /// only to `min(createdAt, now)` keeps a sender whose clock runs ahead,
+    /// within S, from shutting out envelopes a correct clock seals after it
+    /// for longer than that lead: its own envelope stays in `entries`, so it
+    /// is never accepted twice and `verdict` refuses anything older than it,
+    /// until the floor passes it (spec §5.3).
     func recording(createdAt: UInt64, envelopeID: [UInt8], now: UInt64) -> ReplayState {
         let newFloor = max(floor, min(createdAt, now))
         var kept = entries.filter { $0.createdAt >= newFloor }

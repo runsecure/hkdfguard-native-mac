@@ -46,6 +46,7 @@ enum SessionTestSeams {
     // `lock`, through the accessors below.
     nonisolated(unsafe) private static var clockValue: UInt64?
     nonisolated(unsafe) private static var budgetLimitValues: (warnAt: UInt64, limit: UInt64)?
+    nonisolated(unsafe) private static var budgetKeepThresholdValue: UInt64?
     nonisolated(unsafe) private static var manualValue = false
     nonisolated(unsafe) private static var failWithValue: Int32 = 0
     nonisolated(unsafe) private static var hangValue = false
@@ -109,6 +110,12 @@ enum SessionTestSeams {
     static var budgetLimits: (warnAt: UInt64, limit: UInt64)? {
         get { lock.withLock { budgetLimitValues } }
         set { lock.withLock { budgetLimitValues = newValue } }
+    }
+
+    /// Lowered keep threshold for registry entries (spec §8); nil: 2^16.
+    static var budgetKeepThreshold: UInt64? {
+        get { lock.withLock { budgetKeepThresholdValue } }
+        set { lock.withLock { budgetKeepThresholdValue = newValue } }
     }
 
     // MARK: Refresher

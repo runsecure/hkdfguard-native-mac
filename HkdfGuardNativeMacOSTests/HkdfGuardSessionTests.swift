@@ -245,6 +245,7 @@ final class HkdfGuardSessionTests {
         _ = SessionTestSeams.settle()
         SessionTestSeams.clock = nil
         SessionTestSeams.budgetLimits = nil
+        SessionTestSeams.budgetKeepThreshold = nil
         SessionTestSeams.failWith = 0
         SessionTestSeams.substituteDek = false
         SessionTestSeams.lockFails = false
@@ -856,6 +857,7 @@ final class HkdfGuardSessionTests {
     @available(macOS 26.0, *)
     @Test func theEncryptionBudgetWarnsRefusesAndIsSharedByTheKey() throws {
         SessionTestSeams.budgetLimits = (warnAt: 4, limit: 8)
+        SessionTestSeams.budgetKeepThreshold = 8 // a count at the limit is at the keep threshold (spec §8)
         SessionTestSeams.policy = Self.policy { $0.idleSeconds = 10 }
         SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
         let (service, path, _) = try keyFile("budget")
@@ -881,6 +883,78 @@ final class HkdfGuardSessionTests {
         SessionTestSeams.advance(seconds: 11)
         #expect(Self.encrypt(service, path, Self.aes, [1]).status == HKDFGuardStatus.encryptionLimitReached.rawValue, "a reopen doesn't reset it")
         #expect(Self.events(1008, service).count == 3)
+    }
+
+    // Spec §8: an entry is dropped when its last session ends below the keep
+    // threshold, and kept once it reaches it.
+    @available(macOS 26.0, *)
+    @Test func aCountBelowTheKeepThresholdIsResetByAReopenAndOneAtItIsNot() throws {
+        SessionTestSeams.budgetLimits = (warnAt: 100, limit: 5)
+        SessionTestSeams.budgetKeepThreshold = 4
+        SessionTestSeams.policy = Self.policy { $0.idleSeconds = 10 }
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let budgets = sessionCache().budgets
+        let (service, path, _) = try keyFile("budget.keep")
+        for i in 1...3 {
+            #expect(Self.encrypt(service, path, Self.aes, [UInt8(i)]).status == 0)
+        }
+        #expect(budgets.countForTests == 1, "taken at the first encryption")
+        SessionTestSeams.advance(seconds: 11) // idle: the next call ends the session and opens another
+        for i in 1...5 {
+            #expect(Self.encrypt(service, path, Self.aes, [UInt8(i)]).status == 0, "3 < 4: reset, encryption \(i)")
+        }
+        #expect(Self.encrypt(service, path, Self.aes, [6]).status == HKDFGuardStatus.encryptionLimitReached.rawValue)
+        SessionTestSeams.advance(seconds: 11)
+        #expect(Self.encrypt(service, path, Self.aes, [7]).status == HKDFGuardStatus.encryptionLimitReached.rawValue, "5 >= 4: kept")
+        #expect(budgets.countForTests == 1)
+    }
+
+    // Spec §8, §11.2: sessions that end leave the registry as they found it,
+    // and an entry another live session holds stays.
+    @available(macOS 26.0, *)
+    @Test func endedSessionsLeaveNoBudgetEntriesAndASharedOneStays() throws {
+        SessionTestSeams.budgetLimits = (warnAt: 100, limit: 5)
+        let budgets = sessionCache().budgets
+        let (service, kek) = try Self.plantedService("budget.registry")
+        let now = wallClockNow()
+        // Encrypting once with each of many wrapped keys, then releasing.
+        for _ in 0..<1_000 {
+            let payload = try Self.sealed(Self.randomDek(), kek, service: service, createdAt: now)
+            let value = Self.encryptWrapped(service, payload, Self.aes, [1])
+            #expect(value.status == 0)
+            #expect(Self.decryptWrapped(service, payload, Self.aes, value.bytes).bytes == [1])
+            #expect(Self.release(service, payload) == 0)
+        }
+        #expect(budgets.countForTests == 0, "encrypted once with each, then released")
+        #expect(sessionCache().wrappedCountForTests == 0)
+
+        // Two payloads of one DEK: two sessions, one count.
+        let dek = Self.randomDek()
+        let first = try Self.sealed(dek, kek, service: service, createdAt: now)
+        let second = try Self.sealed(dek, kek, service: service, createdAt: now + 1)
+        let value = Self.encryptWrapped(service, first, Self.aes, [2])
+        #expect(value.status == 0)
+        #expect(Self.release(service, first) == 0)
+        #expect(budgets.countForTests == 0)
+        // Decrypting only creates no entry.
+        for _ in 0..<1_000 {
+            let payload = try Self.sealed(dek, kek, service: service, createdAt: now)
+            #expect(Self.decryptWrapped(service, payload, Self.aes, value.bytes).bytes == [2])
+            #expect(Self.release(service, payload) == 0)
+        }
+        #expect(Self.decryptWrapped(service, second, Self.aes, value.bytes).bytes == [2])
+        #expect(budgets.countForTests == 0, "a session that only decrypts creates none")
+        for _ in 0..<2 {
+            #expect(Self.encryptWrapped(service, first, Self.aes, [3]).status == 0)
+            #expect(Self.encryptWrapped(service, second, Self.aes, [3]).status == 0)
+        }
+        #expect(budgets.countForTests == 1)
+        #expect(Self.release(service, first) == 0)
+        #expect(budgets.countForTests == 1, "the other session still holds it")
+        #expect(Self.encryptWrapped(service, second, Self.aes, [4]).status == 0, "the count carries on: 5 of 5")
+        #expect(Self.encryptWrapped(service, second, Self.aes, [5]).status == HKDFGuardStatus.encryptionLimitReached.rawValue)
+        #expect(Self.release(service, second) == 0)
+        #expect(budgets.countForTests == 0, "its last session ended below the keep threshold")
     }
 
     // MARK: Refresh, suspension and expiry

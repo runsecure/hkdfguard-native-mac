@@ -323,3 +323,24 @@ public func hkdfguardRewrapReplaced(
                       keyFile: Array(UnsafeRawBufferPointer(start: keyFilePtr, count: strlen(keyFilePtr))))
     return HKDFGuardStatus.success.rawValue
 }
+
+/// Event 2005 for a key file the command-line tool's `rewrap` re-wrapped but
+/// did not replace (spec §17.6 step 7): `code` is the status naming why
+/// (FILE_IO for a failed write, FINGERPRINT_MISMATCH for a KEK that changed),
+/// and `keyFile` the path as given. Swift-only, as `hkdfguard.rewrap.replaced`.
+@_silgen_name("hkdfguard.rewrap.not_replaced")
+public func hkdfguardRewrapNotReplaced(
+    _ servicePtr: UnsafePointer<CChar>?,
+    _ code: Int32,
+    _ keyFilePtr: UnsafePointer<CChar>?
+) -> Int32 {
+    guard let keyFilePtr else {
+        return HKDFGuardStatus.invalidInputLength.rawValue
+    }
+    guard let servicePtr, let service = normalizedService(from: servicePtr) else {
+        return HKDFGuardStatus.invalidServiceIdentifier.rawValue
+    }
+    auditRewrapNotReplaced(service: service, code: code,
+                           keyFile: Array(UnsafeRawBufferPointer(start: keyFilePtr, count: strnlen(keyFilePtr, Int(PATH_MAX)))))
+    return HKDFGuardStatus.success.rawValue
+}

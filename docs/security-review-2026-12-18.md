@@ -52,6 +52,18 @@ Record the outcome next to the finding before starting on it.
 | V6 | Does `security export` succeed unprompted for a key imported without `-x` under the workflow's partition list? | On a scratch keychain, repeat the workflow's import, then `security export -t identities` | B4 severity |
 | V7 | Does `case .found(var bytes)` give a uniquely referenced array in Debug and Release? | A unit test that records the array's base address before `secureZero`, then reads it after | Whether L7c needs a change |
 
+### Outcomes (2026-12-18, macOS 27.3, Xcode 27.3)
+
+| ID | Outcome | Effect |
+| --- | --- | --- |
+| V1 | **Open.** Needs root and a production policy. | M1 |
+| V2 | **Confirmed.** A plain `xcodebuild -scheme hkdfguard-app -configuration Release build`, signed `Apple Development` with the team provisioning profile, carries `com.apple.security.get-task-allow = true` and `keychain-access-groups = [<team>.com.hkdfguard.keys]`, the production group. | M2 stands at medium as described |
+| V3 | **No change needed.** A probe signed `--options runtime` reads `CS_HARD` and `CS_KILL` set in its live `kSecCodeInfoStatus` (`0x22011311`), the same as one signed `runtime,kill,hard`; unsigned, `CS_HARD` is clear. The Hardened Runtime implies both. | L6: close with a comment saying so |
+| V4 | **Confirmed.** `xcodebuild -configuration release` (and `RELEASE`) resolves to `Release`. `setup-hosted-test-kek.sh --configuration release` passes its check and builds `hkdfguard-app` with the production entitlements. | B1 is real |
+| V5 | **Confirmed, by another variable.** `SWIFT_ACTIVE_COMPILATION_CONDITIONS` from the environment is ignored (Xcode defines it), but `OTHER_SWIFT_FLAGS` from the environment reaches the Release dylib build's settings, so `OTHER_SWIFT_FLAGS=-DDEBUG ./build-dist.sh` would compile the test seams in. A Release dylib built as `build-dist.sh` builds it, with `OTHER_SWIFT_FLAGS=-DDEBUG` in the environment, holds 13 `SessionTestSeams` symbols, among them `plantedKEK`. | B5 is real; also unset or allow-list `OTHER_SWIFT_FLAGS` |
+| V6 | **Open.** Creating a scratch keychain could not run in the review's sandbox. | B4: add `-x` regardless; severity pending |
+| V7 | **Holds.** A probe of the same pattern (an existential store returning `.found([UInt8](data))`, `case .found(var bytes)`, `defer { secureZero(&bytes) }`) zeroes the store's own buffer at `-Onone` and `-O`. | L7c: no change; a library unit test can pin it |
+
 ---
 
 ## Step 1: medium fixes
@@ -120,13 +132,22 @@ at `05955ce`:
   been amended to match Linux, along with its §12 replay tests. Its status
   line marks the rule as not yet implemented on macOS (L1e).
 
-| Item | Linux ID | Spec |
-| --- | --- | --- |
-| L1a | F6 | `aead-sessions-v1.md` §17.4 |
-| L1b | F5 | `aead-sessions-v1.md` §8, §16.9 |
-| L1c | F1, F9, N5 | `aead-sessions-v1.md` §17.6 |
-| L1d | F7 | `aead-sessions-v1.md` §17.7 |
-| L1e | F8 | `dek-delivery-v1.md` §5.3 |
+| Item | Linux ID | Spec | Status (uncommitted on this branch) |
+| --- | --- | --- | --- |
+| L1a | F6 | `aead-sessions-v1.md` §17.4 | Done: `finishAttempt` stores the limits whenever the attempt read the policy and ends a session past `maxAge`; test `aTightenedAgeLimitReachesAFailOpenSessionWhoseRefreshesFail` |
+| L1b | F5 | `aead-sessions-v1.md` §8, §16.9 | Done: entries taken at first encryption, released at `endRemoved`, removed below 2^16 with no other holder; seam `budgetKeepThreshold`; tests `aCountBelowTheKeepThresholdIsResetByAReopenAndOneAtItIsNot`, `endedSessionsLeaveNoBudgetEntriesAndASharedOneStays` |
+| L1c | F1, F9, N5 | `aead-sessions-v1.md` §17.6 | Done, with the Mac rule decided below: `--fingerprint`; the owner and group check before the KEK is used; the fingerprint comparison and the check after the re-wrap; mode `old & 0o640` with owner read; event 2005 naming the key file through the new Swift-only `hkdfguard.rewrap.not_replaced`. CLI tests for the fingerprint, each starting mode and a failed publish need a provisioned KEK, so they run only on a Mac with a Secure Enclave |
+| L1d | F7 | `aead-sessions-v1.md` §17.7 | Done: `old_provider` before `provider`; README audit table notes it always equals `provider` on the Mac |
+| L1e | F8 | `dek-delivery-v1.md` §5.3 | Done: `verdict` refuses anything older than the newest remembered; test `afterAFastClockEnvelopeAnOlderOneIsRefusedUntilTheClockPassesIt`; the delivery fuzz target checks the rule |
+
+**L1c, decided 2026-12-18: the Mac always re-wraps under the same KEK.**
+On the Mac a key file is always under the service's one KEK, and a re-wrap
+keeps it, so §17.6 step 4 read literally would make `rewrap` never change a
+file. Instead the Mac checks that the file is under that KEK, and
+`--fingerprint` only names which KEK that must be. The README's "Differences
+from the Linux tool" records it. The shared spec is unchanged here, since it
+must stay identical to the Linux canonical copy; a platform note in §17.6
+belongs in the Linux repository first.
 
 ### L1a. Age limits do not reach a session whose refresh is failing (§17.4)
 

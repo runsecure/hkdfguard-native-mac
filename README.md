@@ -396,7 +396,7 @@ Console.app shows the same records live.
 | 2012 | error or fault | An envelope was refused: `reason` is one of the [reason codes](#status-codes) `-128` to `-137`, with the envelope's fields when it parsed. `fault` for an unpinned signer, a signature that does not verify, a replay, or a DEK that fails authentication; `error` for the rest. |
 | 2013 | error | The CLI refused a plaintext DEK for a service the policy's `DeliveryRequireSigned` covers. The DEK was not read. |
 | 2011 | error | `hkdfguard_decrypt` authentication failures: the first in a session, then at most once a minute per session, `failures` counting those since the last record. |
-| 1016 | default | A DEK was re-wrapped (`op=hkdfguard_rewrap_dek`; see [DEK age and re-wrapping](#dek-age-and-re-wrapping)): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at`, and `key_file` when the CLI's `rewrap` did it, written once the file is replaced. |
+| 1016 | default | A DEK was re-wrapped (`op=hkdfguard_rewrap_dek`; see [DEK age and re-wrapping](#dek-age-and-re-wrapping)): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and `key_file` when the CLI's `rewrap` did it, written once the file is replaced. On the Mac `old_provider` always equals `provider` (`SECURE_ENCLAVE`), since a re-wrap never changes provider, so the record is never at the warning level the shared spec gives a re-wrap across providers. |
 | 2014 | error | A payload was refused, or an open session ended, by a DEK age limit: `dek_created_at`, `limit` (`encrypt` or `max`), `future=true` for a payload dated ahead, and `key_file` or `payload_sha256`. Once per payload and limit per process. |
 
 The unified log has no "warning" level, so Linux's info / warning / error
@@ -900,12 +900,21 @@ ABI. The CLI does it to a key file in place, keeping its owner, group and
 mode:
 
 ```sh
-hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <hex>]
 ```
 
-It reads the file with every check `hkdfguard_open_file` makes, refuses
-to replace it if it changed meanwhile, and writes event 1016 once the new
-file is in place. Open sessions see the new bytes at their next refresh and
+It runs in the order of spec §17.6. Before the KEK is used it checks that
+the new file can keep the old one's owner and group (the caller is root, or
+owns the file and is in its group), reads the file with every check
+`hkdfguard_open_file` makes, and compares fingerprints: the file must
+already be under the service's KEK, and with `--fingerprint` that KEK must
+be the one named. It then re-wraps, checks the new payload is under the same
+KEK, and replaces the file, refusing if it changed meanwhile. The new file's
+mode is the old one's limited to owner read and write and group read, with
+owner read always set: `0400` and `0440` are kept, `0644` becomes `0640`,
+and nothing is ever added. Event 1016 is written once the new file is in
+place; a failure after the re-wrap writes event 2005 naming the key file
+instead, and leaves the file as it was. Open sessions see the new bytes at their next refresh and
 reopen to the same DEK.
 
 **A re-wrap changes only the wrapped output.** The DEK stays the same,
@@ -1634,7 +1643,7 @@ hkdfguard wrap --key-file-path|-kf <path> \
                                --dek-envelope-stdin | --dek-envelope-file <path> ) \
                              [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
 
-hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]
 
 hkdfguard retire --service-name|-sn <name> \
                                ( --fingerprint|-fp <64 hex chars> | --corrupt )
@@ -1672,7 +1681,8 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
   replaces the file atomically, keeping its owner, group and mode; it
   refuses if the file changed while it worked. Prints the old and new KEK
   fingerprints (the same on macOS, where a service has one KEK) and the
-  DEK's creation time; event 1016. Refuses machine-scoped services, and
+  DEK's creation time; event 1016. `--fingerprint` makes it refuse unless
+  the service's KEK is that one. Refuses machine-scoped services, and
   `wrap`'s DEK and ownership flags.
 - **`retire`** deletes the KEK for `<name>`, but only if its current
   fingerprint equals `<hex>` exactly; a mismatch, a KEK that can't be read
@@ -3217,6 +3227,13 @@ differences:
 - **One KEK per service,** so `hkdfguard_rewrap_dek` and `rewrap` change
   only the wrapped output: the same DEK under the same KEK, never a move
   to another KEK (see [DEK age and re-wrapping](#dek-age-and-re-wrapping)).
+  So `rewrap` always re-wraps: the amended spec §17.6 step 4 has Linux
+  change nothing and exit 1 when a file is already under the current KEK
+  (exit 0 with a matching `--fingerprint`), because there a re-wrap that
+  moves no DEK usually means a KEK that was never created. On the Mac every
+  file is under its service's one KEK, so the check is that it is, and
+  `--fingerprint` only names which KEK that must be. Event 1016's
+  `old_provider` always equals `provider`, at info.
 - **`rewrap` is user scope only,** as delivery is: a machine KEK is the
   LaunchDaemons'.
 - **The payload is 133 bytes** (Linux 140–284), `dek_created_at` after the

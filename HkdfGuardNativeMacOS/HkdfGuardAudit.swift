@@ -293,6 +293,18 @@ func auditOperationFailed(_ op: AuditOp, service: String, code: Int32) {
     )
 }
 
+/// Event 2005 for a key file the command-line tool's `rewrap` re-wrapped
+/// but did not replace (spec §17.6 step 7): the file still holds its old
+/// payload, and no event 1016 names the new one, which exists nowhere.
+func auditRewrapNotReplaced(service: String, code: Int32, keyFile: [UInt8]) {
+    let result = HKDFGuardStatus(rawValue: code).map { "\($0.auditName)(\(code))" } ?? "\(code)"
+    auditEmit(
+        .error, .operationFailed,
+        fields: "op=\(AuditOp.rewrap.rawValue) result=\(result) service=\(auditQuote(Array(service.utf8)))",
+        message: "\(AuditOp.rewrap.rawValue) failed: the DEK was re-wrapped but the key file was not replaced; it still holds its old payload",
+        labelled: ("key_file", keyFile))
+}
+
 /// hkdfguard_open_file refused `path` as FILE_PLAINTEXT_KEY: it looks like
 /// an unwrapped DEK. Names the file; none of its contents are logged.
 func auditPlaintextKeyFile(path: [UInt8]) {
@@ -541,7 +553,7 @@ func auditDekAgeRefused(_ refused: DekAgeRefused, _ refusal: DekAgeRefusal, mean
 func auditDekRewrapped(service: String, old: Data, new: Data, keyFile: [UInt8]?) {
     auditEmit(
         .info, .dekRewrapped,
-        fields: "op=\(AuditOp.rewrap.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) old_payload_sha256=\(auditHex(SHA256.hash(data: old))) payload_sha256=\(auditHex(SHA256.hash(data: new))) old_kek_fingerprint=\(auditHex(old.prefix(hkdfguardFingerprintLength))) kek_fingerprint=\(auditHex(new.prefix(hkdfguardFingerprintLength))) provider=\(auditProvider)\(auditCreatedAt(new))",
+        fields: "op=\(AuditOp.rewrap.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) old_payload_sha256=\(auditHex(SHA256.hash(data: old))) payload_sha256=\(auditHex(SHA256.hash(data: new))) old_kek_fingerprint=\(auditHex(old.prefix(hkdfguardFingerprintLength))) kek_fingerprint=\(auditHex(new.prefix(hkdfguardFingerprintLength))) old_provider=\(auditProvider) provider=\(auditProvider)\(auditCreatedAt(new))",
         message: "DEK re-wrapped under the service's KEK: the same DEK under the same KEK, with the same creation time, in a new payload",
         labelled: keyFile.map { ("key_file", $0) })
 }
