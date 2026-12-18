@@ -58,12 +58,15 @@ private func detectKeychainMode() -> KeychainMode {
 }
 
 /// The attributes every keychain query/add for a service's KEK item shares,
-/// including the ones that select the keychain `mode` puts it in.
-private func keychainItemAttributes(service: String, mode: KeychainMode) -> [String: Any] {
+/// including the ones that select the keychain `mode` puts it in. `account`
+/// is the KEK's, or a delivery key's (HkdfGuardDeliveryStore.swift), which
+/// lives beside it.
+func keychainItemAttributes(service: String, mode: KeychainMode,
+                            account: String = hkdfguardKeychainAccount) -> [String: Any] {
     var attributes: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
-        kSecAttrAccount as String: hkdfguardKeychainAccount,
+        kSecAttrAccount as String: account,
         // Explicit in both modes so a query can never match an iCloud-synced
         // item, and so the intent is visible rather than a default.
         kSecAttrSynchronizable as String: false,
@@ -104,7 +107,7 @@ private func keychainItemAttributes(service: String, mode: KeychainMode) -> [Str
 ///   deliberate: this library serves unattended services. It means the
 ///   protection boundary is "which processes may read the keychain item"
 ///   (the keychain mode's job), not "a human approved this use".
-private func makeAccessControl() -> SecAccessControl? {
+func makeAccessControl() -> SecAccessControl? { // internal: a delivery key is made under it too
     var error: Unmanaged<CFError>?
     return SecAccessControlCreateWithFlags(
         nil,
@@ -143,7 +146,12 @@ private func isValidServiceByte(_ byte: UInt8) -> Bool {
 /// has an empty label between dots -- the same names are valid on every
 /// platform.
 func validServiceName(service: String) -> Bool {
-    let bytes = service.utf8
+    validServiceNameBytes(service.utf8)
+}
+
+/// `validServiceName` over the name's bytes, as `normalizedService` reads
+/// them from the caller: no `String` is built from a name that fails.
+private func validServiceNameBytes<Bytes: Collection<UInt8>>(_ bytes: Bytes) -> Bool {
     guard !bytes.isEmpty, bytes.count <= hkdfguardMaxServiceLength else {
         return false
     }
@@ -177,12 +185,16 @@ func validServiceName(service: String) -> Bool {
 func normalizedService(from servicePtr: UnsafePointer<CChar>) -> String? {
     let length = strnlen(servicePtr, hkdfguardMaxServiceLength + 1)
     guard length <= hkdfguardMaxServiceLength else { return nil }
-    let raw = String(decoding: UnsafeRawBufferPointer(start: servicePtr, count: length), as: UTF8.self)
-    guard validServiceName(service: raw) else { return nil }
-    let lowered = raw.utf8.map { byte in
-        (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+    // Validated as the caller's bytes, then lowered into the one `String`
+    // built: every encrypt and decrypt comes through here (spec §11.6).
+    let raw = UnsafeRawBufferPointer(start: servicePtr, count: length)
+    guard validServiceNameBytes(raw) else { return nil }
+    return String(unsafeUninitializedCapacity: length) { lowered in
+        for (index, byte) in raw.enumerated() {
+            lowered[index] = (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+        }
+        return length
     }
-    return String(decoding: lowered, as: UTF8.self)
 }
 
 /// Outcome of looking up a service's keychain item. `notFound` is the only
@@ -246,22 +258,39 @@ private func loadKEKDataRepresentation(service: String, mode: KeychainMode) -> K
 /// Casting the result to `Data` instead only wraps the keychain's object: a
 /// later `secureZero` then wipes a private copy (copy-on-write) and the
 /// object keeps the blob until it is freed, unzeroed. So the bytes are
-/// copied out, the keychain's object is zeroed in place, and the copy is
+/// copied out, the keychain's object is zeroed in place (`zeroInPlace`), and the copy is
 /// zeroed when its last reference goes -- however many `Data` values came
 /// to share it on the way. Copies made inside the Security framework before
 /// it returned are out of reach.
 func takeKeychainSecret(_ item: CFTypeRef?) -> Data? {
     guard let item, CFGetTypeID(item) == CFDataGetTypeID() else { return nil }
-    let keychainData = unsafeBitCast(item, to: CFData.self)
+    let keychainData = unsafeDowncast(item, to: CFData.self)
     let count = CFDataGetLength(keychainData)
     guard count > 0, let source = CFDataGetBytePtr(keychainData) else { return Data() }
     let copy = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: MemoryLayout<UInt>.alignment)
     copy.copyMemory(from: source, byteCount: count)
-    _ = memset_s(UnsafeMutableRawPointer(mutating: source), count, 0, count)
+    zeroInPlace(source, count: count)
     return Data(bytesNoCopy: copy, count: count, deallocator: .custom { pointer, length in
         _ = memset_s(pointer, length, 0, length)
         pointer.deallocate()
     })
+}
+
+/// Overwrites `count` bytes at `address` with zeros, in memory this library
+/// does not own and was handed as read-only: an immutable `CFData`'s bytes.
+/// Asked of the kernel (`vm_write`) rather than written through the pointer,
+/// so memory that turns out not to be writable -- a result the Security
+/// framework mapped read-only, say -- is an error returned here, and ignored
+/// (the wipe is best effort), instead of a fault that ends the host process:
+/// nothing on an export path may trap (see `copyOut`).
+private func zeroInPlace(_ address: UnsafePointer<UInt8>, count: Int) {
+    guard count > 0, count <= Int(UInt32.max) else { return }
+    let zeros = [UInt8](repeating: 0, count: count)
+    zeros.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        _ = vm_write(mach_task_self_, vm_address_t(UInt(bitPattern: address)),
+                     vm_offset_t(UInt(bitPattern: base)), mach_msg_type_number_t(count))
+    }
 }
 
 /// A KEK as stored: its Secure Enclave blob, plus, for suite 0x02, the
@@ -489,13 +518,16 @@ private func storeKEKDataRepresentation(_ data: Data, service: String, mode: Key
 /// Whether this Mac has a Secure Enclave to hold user-scoped KEKs.
 ///
 /// `HKDFGUARD_FUZZING` is defined only by the fuzz build (fuzz/build.sh),
-/// never by a build that ships. There, user-scoped KEKs are software keys
-/// held in memory (`FuzzKEKStore`, fuzz/Sources/Support): the three
-/// `#if HKDFGUARD_FUZZING` branches below are the whole of it, and with
-/// them the fuzz build never reads or writes a keychain and never asks the
-/// Secure Enclave for anything, so it runs on a VM with neither.
+/// and `HKDFGUARD_BENCH` only by the benchmark (bench/build.sh); never by a
+/// build that ships. There, user-scoped KEKs are software keys held in
+/// memory (`FuzzKEKStore`, fuzz/Sources/Support): the four
+/// `#if HKDFGUARD_FUZZING || HKDFGUARD_BENCH` branches in this file are the
+/// whole of it, and with them those builds never read or write a keychain
+/// and never ask the Secure Enclave for anything, so they run on a VM with
+/// neither. `HKDFGUARD_BENCH` brings in nothing else: unlike the fuzz build,
+/// the benchmark has no test seams, so it times the code that ships.
 private var secureEnclaveAvailable: Bool {
-    #if HKDFGUARD_FUZZING
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return true
     #else
     return SecureEnclave.isAvailable
@@ -525,7 +557,7 @@ func kekExists(service: String, mode: KeychainMode = hkdfguardKeychainMode) -> (
         break
     }
 
-    #if HKDFGUARD_FUZZING
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return FuzzKEKStore.exists(service: service)
     #else
     switch loadKEKDataRepresentation(service: service, mode: mode) {
@@ -628,7 +660,7 @@ private func createKEKUnderPolicy(service: String, mode: KeychainMode) -> Int32 
         break
     }
 
-    #if HKDFGUARD_FUZZING
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return FuzzKEKStore.create(service: service, suites: suites)
     #else
     // Existing key? Only a definite "not found" may proceed to create one:
@@ -749,7 +781,15 @@ func getKEK(service: String, mode: KeychainMode = hkdfguardKeychainMode) -> (sta
         return (HKDFGuardStatus.invalidServiceIdentifier.rawValue, nil)
     }
 
-    guard secureEnclaveAvailable else {
+    #if DEBUG && !HKDFGUARD_FUZZING
+    // A test's planted software KEK (SessionTestSeams.plantKEK), for a
+    // user-scoped service only: Debug builds only, never in a Release build.
+    let planted = SessionTestSeams.plantedKEK(service: service)
+    #else
+    let planted: KEK? = nil
+    #endif
+
+    guard planted != nil || secureEnclaveAvailable else {
         return (HKDFGuardStatus.enclaveUnavailable.rawValue, nil)
     }
 
@@ -762,7 +802,11 @@ func getKEK(service: String, mode: KeychainMode = hkdfguardKeychainMode) -> (sta
         break
     }
 
-    #if HKDFGUARD_FUZZING
+    if let planted {
+        return (HKDFGuardStatus.success.rawValue, planted)
+    }
+
+    #if HKDFGUARD_FUZZING || HKDFGUARD_BENCH
     return FuzzKEKStore.get(service: service)
     #else
     switch loadKEKDataRepresentation(service: service, mode: mode) {

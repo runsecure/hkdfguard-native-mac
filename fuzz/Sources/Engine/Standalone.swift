@@ -66,7 +66,7 @@ private struct Random {
     }
 }
 
-private let interesting: [UInt8] = [0, 1, 2, 3, 4, 31, 32, 33, 124, 125, 126, 127, 128, 129, 0x7F, 0x80, 0xFE, 0xFF]
+private let interesting: [UInt8] = [0, 1, 2, 3, 4, 31, 32, 33, 124, 125, 126, 127, 128, 129, 132, 133, 134, 0x7F, 0x80, 0xFE, 0xFF]
 
 private func mutate(_ input: [UInt8], _ others: [[UInt8]], _ random: inout Random) -> [UInt8] {
     var bytes = input

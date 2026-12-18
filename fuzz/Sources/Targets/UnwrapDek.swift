@@ -143,11 +143,11 @@ let unwrapDekTarget = FuzzTarget(name: "unwrap_dek", run: { data in
         add("suite-\(suite)", .fuzz, .patched(ops: [(UInt16(SUITE_OFFSET), FUZZ_KEK_SUITE ^ suite)], truncate: nil, extend: []), .dek)
         add("suite-\(suite)-other-service", .other, .patched(ops: [(UInt16(SUITE_OFFSET), FUZZ_KEK_SUITE ^ suite)], truncate: nil, extend: []), .dek)
     }
-    for extra in [1, 2, 125, 300] {
+    for extra in [1, 2, 133, 300] {
         add("trailing-\(extra)", .fuzz, .patched(ops: [], truncate: nil, extend: [UInt8](repeating: 0x5A, count: extra)), .dek)
     }
     for (name, byte) in [("zeros", UInt8(0)), ("ones", 0xFF), ("suite-2s", 2)] {
-        for length in [0, 1, 32, 124, 125, 126, 600] {
+        for length in [0, 1, 32, 124, 125, 126, 132, 133, 134, 600] {
             add("raw-\(name)-\(length)", .fuzz, .raw([UInt8](repeating: byte, count: length)), .dek)
         }
     }

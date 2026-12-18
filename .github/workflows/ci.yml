@@ -79,7 +79,7 @@ jobs:
       - name: Check shell script syntax
         working-directory: hkdfguard-native-mac
         run: |
-          for f in build-dist.sh build-pkg.sh build-release.sh setup-hosted-test-kek.sh scripts/verify-machine-scope.sh; do
+          for f in build-dist.sh build-pkg.sh build-release.sh setup-hosted-test-kek.sh scripts/verify-machine-scope.sh scripts/verify-unload.sh; do
             bash -n "$f"
           done
           for f in pkg/scripts/postinstall pkg/uninstall.sh; do
@@ -123,6 +123,14 @@ jobs:
             --package-path hkdfguard-cli \
             --scratch-path "$RUNNER_TEMP/cli-build" \
             -Xswiftc -DHKDFGUARD_STRICT_HARDENING
+
+      # Once a session is open the refresher thread runs library code, so
+      # the dylib must never be unmapped (docs/specs/aead-sessions-v1.md
+      # §5.10). dyld does not unload a Swift image; this confirms it of the
+      # dylib just built.
+      - name: Check that dlclose leaves the Release dylib loaded
+        working-directory: hkdfguard-native-mac
+        run: scripts/verify-unload.sh "$PWD/build-ci/Release/libhkdfguard.dylib"
 
       # For the macOS 15 job. A tarball keeps the modes; the CLI finds the
       # dylib by an absolute rpath (build-ci/Release in this checkout), so
@@ -240,6 +248,8 @@ jobs:
           tar -C "$PWD" -xzf "$RUNNER_TEMP/release-binaries.tgz"
           python3 -I -c 'import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); print("dlopen ok:", lib.hkdfguard_kek_suite)' \
             "$PWD/build-ci/Release/libhkdfguard.dylib"
+          # And dlclose leaves it loaded on this macOS too (spec §5.10).
+          scripts/verify-unload.sh "$PWD/build-ci/Release/libhkdfguard.dylib"
           for args in "--help" "status --service-name com.hkdfguard.ci.macos15"; do
             set +e
             ./hkdfguard $args

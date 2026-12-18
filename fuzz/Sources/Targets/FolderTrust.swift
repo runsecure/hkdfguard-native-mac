@@ -119,6 +119,6 @@ let folderTrustTarget = FuzzTarget(name: "folder_trust", run: { data in
     add("all-sticky", [9, 9, 9, 9])
     add("all-world-writable", [6, 6, 6, 6])
     add("probe", [0], Call(cap: 0, outNull: true))
-    add("short-buffer", [0], Call(cap: 124))
+    add("short-buffer", [0], Call(cap: 132))
     return seeds
 })

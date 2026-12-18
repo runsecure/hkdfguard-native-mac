@@ -11,7 +11,8 @@
 # what is missing, root:wheel 0755, and never changes an existing folder.
 #
 # The symlink is created only when /usr/local/bin is a real folder owned by
-# root and writable by root alone. Anyone else who could write that folder
+# root and writable by root alone, by mode and by access control list.
+# Anyone else who could write that folder
 # could repoint the symlink at their own program -- which an operator would
 # then run while provisioning keys -- and could swap the folder for a
 # symlink between this script's checks and its `ln`, steering root into
@@ -34,6 +35,16 @@ bin_dir="$volume/usr/local/bin"
 link="$bin_dir/hkdfguard"
 
 log() { echo "hkdfguard postinstall: $*"; }
+
+# Whether "$1" carries an access control list entry that allows anything.
+# `ls -lde` prints one line per entry ("  0: group:staff allow add_file,...");
+# deny entries only take rights away. An ACL can let an account add, delete
+# or rename entries in a folder whatever its owner and mode say. A listing
+# that can't be read counts as one (fail closed).
+has_allow_acl() {
+    acl_listing="$(ls -lde "$1" 2>/dev/null)" || return 0
+    printf '%s\n' "$acl_listing" | grep -qE '^ *[0-9]+: .* allow '
+}
 
 if [ ! -x "$volume$cli" ]; then
     log "$volume$cli is missing; no PATH symlink"
@@ -60,6 +71,12 @@ for dir in "$volume/usr/local" "$bin_dir"; do
     if [ "$owner" != 0 ] || [ $(( 0$mode & 022 )) -ne 0 ]; then
         log "warning: $dir is not owned by root and writable by root alone (uid $owner, mode $mode);"
         log "         anyone who can write it could replace a symlink there with their own program."
+        log "         No PATH symlink created. Call $cli by its full path when provisioning keys."
+        exit 0
+    fi
+    if has_allow_acl "$dir"; then
+        log "warning: $dir has an access control list that allows other accounts something (ls -lde \"$dir\");"
+        log "         anyone it lets add or remove entries could replace a symlink there with their own program."
         log "         No PATH symlink created. Call $cli by its full path when provisioning keys."
         exit 0
     fi

@@ -56,6 +56,171 @@ struct MachinePolicy: Equatable {
     /// Normalized (lowercase) service name -> its settings.
     var machineServices: [String: MachineServiceSettings]
     var suites = SuitePolicy()
+    var sessions = SessionPolicy()
+    var delivery = DeliveryPolicy()
+}
+
+/// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6): who may sign
+/// a DEK envelope for a service, how old one may be, and for which services
+/// the command-line tool refuses a plaintext DEK. The same settings,
+/// defaults and ranges as Linux's `[delivery]` table. Only user-scoped
+/// services appear here: a machine-scoped one named in either setting makes
+/// the policy invalid.
+struct DeliveryPolicy: Equatable {
+    /// T, `DeliveryMaxEnvelopeLifetimeSeconds`: the longest
+    /// `expires_at - created_at` accepted, 60-86400.
+    var maxEnvelopeLifetimeSeconds: UInt32 = 3_600
+    /// S, `DeliveryClockSkewSeconds`: how far in the future `created_at`
+    /// may be, 0-3600.
+    var clockSkewSeconds: UInt32 = 300
+    /// `DeliveryRequireSigned`.
+    var requireSigned: RequireSigned = .nobody
+    /// `DeliveryPinnedSigners`: normalized service name -> the SHA-256
+    /// fingerprints (32 bytes each) of the ML-DSA-87 keys that may sign its
+    /// envelopes.
+    var pinnedSigners: [String: [Data]] = [:]
+
+    enum RequireSigned: Equatable {
+        case nobody
+        case everyService
+        case services(Set<String>)
+    }
+
+    static let lifetimeRange: ClosedRange<UInt32> = 60...86_400
+    static let skewRange: ClosedRange<UInt32> = 0...3_600
+    static let maxSignersPerService = 16
+
+    /// Whether the command-line tool must refuse a plaintext DEK for
+    /// `service` (normalized).
+    func requiresSigned(_ service: String) -> Bool {
+        switch requireSigned {
+        case .nobody: return false
+        case .everyService: return true
+        case .services(let names): return names.contains(service)
+        }
+    }
+}
+
+/// The delivery policy in effect; nil when the policy is invalid. With no
+/// policy at all nothing is pinned, so plaintext delivery works and every
+/// envelope is refused.
+func currentDeliveryPolicy() -> DeliveryPolicy? {
+    switch currentMachinePolicy() {
+    case .none:
+        return DeliveryPolicy()
+    case .invalid:
+        return nil
+    case .loaded(let policy):
+        return policy.delivery
+    }
+}
+
+/// Whether this Mac can open DEK envelopes: macOS 26 or later, where
+/// CryptoKit has ML-KEM-1024, ML-DSA-87 and Secure Enclave ML-KEM keys.
+/// `MachineScopeTestOverrides.withoutMLKEM` makes a newer Mac answer as an
+/// older one does.
+func deliverySupportedHere() -> Bool {
+    guard !MachineScopeTestOverrides.withoutMLKEM, #available(macOS 26.0, *) else {
+        return false
+    }
+    return true
+}
+
+/// How `hkdfguard_encrypt` and `hkdfguard_decrypt` keep a key file's DEK
+/// (spec §9): the same settings, defaults and ranges as Linux's
+/// `[session]` table and the Windows registry values. Read when a session
+/// opens and by every refresh attempt, so a change applies to an open
+/// session at its next refresh. Linux and Windows have one more, isolated
+/// memory (`use_secretmem`, `SessionUseVbsEnclave`); macOS has no way to
+/// provide it, so there is no such key here, and setting one is an unknown
+/// setting like any other.
+struct SessionPolicy: Equatable {
+    /// R, `SessionRefreshSeconds`: seconds between refreshes, 1-300.
+    var refreshSeconds: UInt32 = 60
+    /// F, `SessionMaxRefreshFailures`: consecutive refresh failures before
+    /// the keys are wiped, 0-100; 0 is fail-open and needs `allowFailOpen`.
+    var maxRefreshFailures: UInt32 = 3
+    /// `SessionAllowFailOpen`.
+    var allowFailOpen = false
+    /// I, `SessionIdleSeconds`: seconds unused before a session is wiped,
+    /// 1-86400.
+    var idleSeconds: UInt32 = 900
+    /// `SessionMaxSessions`: most key files with a session per process,
+    /// 1-64 (the protected slab is sized for 64).
+    var maxSessions: UInt32 = 8
+    /// `SessionRequireLockedMemory`: refuse to open a session whose keys
+    /// can't be locked into RAM.
+    var requireLockedMemory = true
+    /// `SessionMaxWrappedSessions`: most wrapped-key sessions per process
+    /// (spec §16.7), counted apart from `maxSessions`, 1-256.
+    var maxWrappedSessions: UInt32 = 16
+    /// The `Payload*` age limits (spec §17.3). Not session settings, but
+    /// read wherever they are -- every session open and refresh -- and by
+    /// unwrap and re-wrap.
+    var ages = DekAgeLimits()
+
+    static let refreshRange: ClosedRange<UInt32> = 1...300
+    static let failuresRange: ClosedRange<UInt32> = 0...100
+    static let idleRange: ClosedRange<UInt32> = 1...86_400
+    static let sessionsRange: ClosedRange<UInt32> = 1...64
+    static let wrappedSessionsRange: ClosedRange<UInt32> = 1...256
+}
+
+/// How old a DEK may be (docs/specs/aead-sessions-v1.md §17.3, ADR-0005
+/// decision 11): Linux's `[payloads]` table. Both absent by default (no
+/// limit). They apply to DEK payloads only -- key files, wrapped-key
+/// sessions, unwrap and re-wrap.
+struct DekAgeLimits: Equatable, Sendable {
+    /// `PayloadEncryptMaxAgeSeconds`: a DEK older than this can't encrypt
+    /// (KEY_ROTATION_REQUIRED); it still decrypts.
+    var encryptMaxAge: UInt64?
+    /// `PayloadMaxAgeSeconds`: a DEK older than this can't be used at all
+    /// (PAYLOAD_EXPIRED).
+    var maxAge: UInt64?
+
+    /// 60 seconds to ten years.
+    static let range: ClosedRange<UInt32> = 60...315_360_000
+
+    /// Whether either limit is set. With neither, `dek_created_at` is
+    /// recorded and reported, never checked.
+    var any: Bool { encryptMaxAge != nil || maxAge != nil }
+}
+
+/// The session policy in effect; nil when the policy is invalid, in which
+/// case no session opens and every refresh fails (POLICY_INVALID).
+func currentSessionPolicy() -> SessionPolicy? {
+    #if DEBUG || HKDFGUARD_FUZZING
+    // Process-wide, unlike MachineScopeTestOverrides: refresh attempts run on
+    // threads of their own, which see no task-local value.
+    let load = SessionTestSeams.policy ?? currentMachinePolicy()
+    #else
+    let load = currentMachinePolicy()
+    #endif
+    switch load {
+    case .none:
+        return SessionPolicy()
+    case .invalid:
+        return nil
+    case .loaded(let policy):
+        return policy.sessions
+    }
+}
+
+/// The session settings a call outside any session reads --
+/// `hkdfguard_unwrap_dek`'s and `hkdfguard_rewrap_dek`'s age limits, and
+/// re-wrapping's memory rule -- from the machine policy (within the call's
+/// snapshot), or nil when it is invalid. Unlike `currentSessionPolicy`, not
+/// the sessions' own process-wide test seam: tests override it per task,
+/// through `MachineScopeTestOverrides.policy`.
+func currentPayloadPolicy() -> SessionPolicy? {
+    switch currentMachinePolicy() {
+    case .none:
+        return SessionPolicy()
+    case .invalid:
+        return nil
+    case .loaded(let policy):
+        return policy.sessions
+    }
 }
 
 /// What the policy says about KEK suites, for every service, user-scoped
@@ -157,7 +322,14 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
         return name
     }
     do {
-        let known: Set<String> = ["MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum"]
+        let known: Set<String> = [
+            "MachineServices", "SecurityAdminGroup", "DeploymentAdminGroup", "KekSuite", "RequirePostQuantum",
+            "SessionRefreshSeconds", "SessionMaxRefreshFailures", "SessionAllowFailOpen", "SessionIdleSeconds",
+            "SessionMaxSessions", "SessionRequireLockedMemory", "SessionMaxWrappedSessions",
+            "PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds",
+            "DeliveryMaxEnvelopeLifetimeSeconds", "DeliveryClockSkewSeconds", "DeliveryRequireSigned",
+            "DeliveryPinnedSigners",
+        ]
         if let unknown = Set(values.keys).subtracting(known).sorted().first {
             throw PolicyError(reason: "unknown setting \"\(unknown)\"")
         }
@@ -207,12 +379,205 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             securityAdminGroup: try group(values["SecurityAdminGroup"], "SecurityAdminGroup"),
             deploymentAdminGroup: try group(values["DeploymentAdminGroup"], "DeploymentAdminGroup"),
             machineServices: services,
-            suites: suites))
+            suites: suites,
+            sessions: try parseSessionPolicy(values),
+            delivery: try parseDeliveryPolicy(values, machineServices: Set(services.keys))))
     } catch let error as PolicyError {
         return .invalid("\(source): \(error.reason)")
     } catch {
         return .invalid("\(source): \(error)")
     }
+}
+
+/// The `Session*` settings of a policy, defaulted where absent. Strict, as
+/// the rest of the policy is: a wrong type (a string, a real, a boolean for
+/// an integer or an integer for a boolean), a value out of range, or
+/// fail-open (`SessionMaxRefreshFailures` 0) without `SessionAllowFailOpen`
+/// makes the whole policy invalid -- fail closed, on every platform (spec
+/// §9).
+private func parseSessionPolicy(_ values: [String: Any]) throws -> SessionPolicy {
+    func integer(_ key: String, _ range: ClosedRange<UInt32>) throws -> UInt32? {
+        guard let raw = values[key] else {
+            return nil
+        }
+        // A plist <integer> only: NSNumber would also pass a <real> or a
+        // <true/> as an integer.
+        let object = raw as CFTypeRef
+        guard CFGetTypeID(object) == CFNumberGetTypeID(), let number = raw as? NSNumber,
+              !CFNumberIsFloatType(number as CFNumber) else {
+            throw PolicyError(reason: "\(key) must be an integer")
+        }
+        let value = number.int64Value
+        guard value >= Int64(range.lowerBound), value <= Int64(range.upperBound) else {
+            throw PolicyError(reason: "\(key) must be between \(range.lowerBound) and \(range.upperBound)")
+        }
+        return UInt32(value)
+    }
+    func boolean(_ key: String) throws -> Bool? {
+        guard let raw = values[key] else {
+            return nil
+        }
+        guard CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let flag = raw as? Bool else {
+            throw PolicyError(reason: "\(key) must be a boolean")
+        }
+        return flag
+    }
+    var sessions = SessionPolicy()
+    if let r = try integer("SessionRefreshSeconds", SessionPolicy.refreshRange) { sessions.refreshSeconds = r }
+    if let f = try integer("SessionMaxRefreshFailures", SessionPolicy.failuresRange) { sessions.maxRefreshFailures = f }
+    if let allow = try boolean("SessionAllowFailOpen") { sessions.allowFailOpen = allow }
+    if let i = try integer("SessionIdleSeconds", SessionPolicy.idleRange) { sessions.idleSeconds = i }
+    if let m = try integer("SessionMaxSessions", SessionPolicy.sessionsRange) { sessions.maxSessions = m }
+    if let lock = try boolean("SessionRequireLockedMemory") { sessions.requireLockedMemory = lock }
+    if let w = try integer("SessionMaxWrappedSessions", SessionPolicy.wrappedSessionsRange) { sessions.maxWrappedSessions = w }
+    guard sessions.maxRefreshFailures > 0 || sessions.allowFailOpen else {
+        throw PolicyError(reason: "SessionMaxRefreshFailures 0 (fail-open: keys are kept however many refreshes fail) needs SessionAllowFailOpen true")
+    }
+    sessions.ages.encryptMaxAge = try integer("PayloadEncryptMaxAgeSeconds", DekAgeLimits.range).map(UInt64.init)
+    sessions.ages.maxAge = try integer("PayloadMaxAgeSeconds", DekAgeLimits.range).map(UInt64.init)
+    if let encrypt = sessions.ages.encryptMaxAge, let max = sessions.ages.maxAge, encrypt > max {
+        throw PolicyError(reason: "PayloadEncryptMaxAgeSeconds (\(encrypt)) can't be greater than PayloadMaxAgeSeconds (\(max)): a DEK would expire before it had to be rotated")
+    }
+    return sessions
+}
+
+/// A plist `<integer>` in `range`, or nil when `key` is absent. A plist
+/// <integer> only: NSNumber would also pass a <real> or a <true/>.
+private func policyInteger(_ values: [String: Any], _ key: String, _ range: ClosedRange<UInt32>) throws -> UInt32? {
+    guard let raw = values[key] else {
+        return nil
+    }
+    let object = raw as CFTypeRef
+    guard CFGetTypeID(object) == CFNumberGetTypeID(), let number = raw as? NSNumber,
+          !CFNumberIsFloatType(number as CFNumber) else {
+        throw PolicyError(reason: "\(key) must be an integer")
+    }
+    let value = number.int64Value
+    guard value >= Int64(range.lowerBound), value <= Int64(range.upperBound) else {
+        throw PolicyError(reason: "\(key) must be between \(range.lowerBound) and \(range.upperBound)")
+    }
+    return UInt32(value)
+}
+
+/// A service name as the policy spells it, normalized as `MachineServices`
+/// names are; nil when it is not a valid service name.
+private func normalizedPolicyService(_ name: String) -> String? {
+    guard validServiceName(service: name) else {
+        return nil
+    }
+    return String(decoding: name.utf8.map { (0x41...0x5A).contains($0) ? $0 + 0x20 : $0 }, as: UTF8.self)
+}
+
+/// 64 hex characters, either case, as 32 bytes; nil for anything else.
+func parseFingerprintHex(_ text: String) -> Data? {
+    let digits = Array(text.utf8)
+    guard digits.count == hkdfguardFingerprintLength * 2 else {
+        return nil
+    }
+    func nibble(_ c: UInt8) -> UInt8? {
+        switch c {
+        case 0x30...0x39: return c - 0x30
+        case 0x41...0x46: return c - 0x41 + 10
+        case 0x61...0x66: return c - 0x61 + 10
+        default: return nil
+        }
+    }
+    var bytes = Data(capacity: hkdfguardFingerprintLength)
+    for index in stride(from: 0, to: digits.count, by: 2) {
+        guard let high = nibble(digits[index]), let low = nibble(digits[index + 1]) else {
+            return nil
+        }
+        bytes.append(high << 4 | low)
+    }
+    return bytes
+}
+
+/// The `Delivery*` settings of a policy, defaulted where absent
+/// (docs/specs/dek-delivery-v1.md §6). Strict, as the rest of the policy is:
+/// each rule broken makes the whole policy invalid, with a reason naming the
+/// setting and the service. `machineServices` are the normalized names of
+/// the policy's machine-scoped services, which can't receive an envelope.
+private func parseDeliveryPolicy(_ values: [String: Any], machineServices: Set<String>) throws -> DeliveryPolicy {
+    var delivery = DeliveryPolicy()
+    if let t = try policyInteger(values, "DeliveryMaxEnvelopeLifetimeSeconds", DeliveryPolicy.lifetimeRange) {
+        delivery.maxEnvelopeLifetimeSeconds = t
+    }
+    if let s = try policyInteger(values, "DeliveryClockSkewSeconds", DeliveryPolicy.skewRange) {
+        delivery.clockSkewSeconds = s
+    }
+
+    if let raw = values["DeliveryPinnedSigners"] {
+        guard let table = raw as? [String: Any] else {
+            throw PolicyError(reason: "DeliveryPinnedSigners must be a dictionary keyed by service name")
+        }
+        for name in table.keys.sorted() {
+            guard let service = normalizedPolicyService(name) else {
+                throw PolicyError(reason: "DeliveryPinnedSigners: \"\(name)\" is not a valid service name")
+            }
+            guard delivery.pinnedSigners[service] == nil else {
+                throw PolicyError(reason: "DeliveryPinnedSigners names \"\(service)\" twice (service names are case-insensitive)")
+            }
+            guard !machineServices.contains(service) else {
+                throw PolicyError(reason: "DeliveryPinnedSigners names \"\(service)\", a machine-scoped service (MachineServices): envelope delivery is for user-scoped services only")
+            }
+            guard let list = table[name] as? [Any], let texts = list as? [String] else {
+                throw PolicyError(reason: "DeliveryPinnedSigners.\(name) must be an array of signer fingerprints")
+            }
+            guard !texts.isEmpty, texts.count <= DeliveryPolicy.maxSignersPerService else {
+                throw PolicyError(reason: "DeliveryPinnedSigners.\(name) must hold 1 to \(DeliveryPolicy.maxSignersPerService) signer fingerprints, not \(texts.count)")
+            }
+            var signers: [Data] = []
+            for text in texts {
+                guard let fingerprint = parseFingerprintHex(text) else {
+                    throw PolicyError(reason: "DeliveryPinnedSigners.\(name): a signer fingerprint must be 64 hex characters")
+                }
+                guard !signers.contains(fingerprint) else {
+                    throw PolicyError(reason: "DeliveryPinnedSigners.\(name) lists the same signer fingerprint twice")
+                }
+                signers.append(fingerprint)
+            }
+            delivery.pinnedSigners[service] = signers
+        }
+    }
+
+    if let raw = values["DeliveryRequireSigned"] {
+        if CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let flag = raw as? Bool {
+            if flag {
+                guard !delivery.pinnedSigners.isEmpty else {
+                    throw PolicyError(reason: "DeliveryRequireSigned true needs DeliveryPinnedSigners: with no signer pinned, no service could receive a DEK at all")
+                }
+                guard machineServices.isEmpty else {
+                    throw PolicyError(reason: "DeliveryRequireSigned true would cover the machine-scoped services (MachineServices), which can't receive an envelope: list the user-scoped services by name instead")
+                }
+                delivery.requireSigned = .everyService
+            }
+        } else if let list = raw as? [Any], let names = list as? [String] {
+            var services = Set<String>()
+            for name in names {
+                guard let service = normalizedPolicyService(name) else {
+                    throw PolicyError(reason: "DeliveryRequireSigned: \"\(name)\" is not a valid service name")
+                }
+                guard services.insert(service).inserted else {
+                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\" twice (service names are case-insensitive)")
+                }
+                guard !machineServices.contains(service) else {
+                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\", a machine-scoped service (MachineServices): envelope delivery is for user-scoped services only")
+                }
+                guard delivery.pinnedSigners[service] != nil else {
+                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\", which has no entry in DeliveryPinnedSigners: it could receive no DEK at all")
+                }
+            }
+            if !services.isEmpty {
+                delivery.requireSigned = .services(services)
+            }
+        } else {
+            throw PolicyError(reason: "DeliveryRequireSigned must be a boolean or an array of service names")
+        }
+    }
+    if delivery.requireSigned != .nobody, !deliverySupportedHere() {
+        throw PolicyError(reason: "DeliveryRequireSigned is set, but this macOS cannot open DEK envelopes: that needs macOS 26 or later")
+    }
+    return delivery
 }
 
 /// Reads all of `fd`, refusing more than `limit` bytes. nil on a read
@@ -315,6 +680,8 @@ func applyProductionMarker(_ load: PolicyLoad, markerPath: String, asRoot: Bool,
     case .loaded:
         if asRoot {
             recordProductionMode(markerPath: markerPath, requireTrustedFolder: requireTrustedFolder)
+        } else {
+            noteProductionModeUnrecorded(markerPath: markerPath)
         }
         return load
     case .none:
@@ -339,6 +706,25 @@ private func productionMarkerExists(_ path: String) -> Bool {
 }
 
 private let productionMarkerFailureLogged = OSAllocatedUnfairLock(initialState: false)
+private let productionMarkerMissingLogged = OSAllocatedUnfairLock(initialState: false)
+
+/// A policy is in effect, this process isn't root, and no root process has
+/// recorded production mode yet: nothing this process can fix (only root
+/// can write the marker), so it is logged, once per process. A Mac whose
+/// policy holds only suite settings is never read by root in normal use,
+/// and would otherwise stay unarmed without anyone being told.
+private func noteProductionModeUnrecorded(markerPath: String) {
+    guard !productionMarkerExists(markerPath) else {
+        return
+    }
+    let first = productionMarkerMissingLogged.withLock { logged -> Bool in
+        defer { logged = true }
+        return !logged
+    }
+    if first {
+        machineLog.error("a hkdfguard policy is in effect but production mode is not recorded yet (\(markerPath, privacy: .public) is missing, and only root can write it): if the policy were removed now, this Mac would return to development mode. Run `sudo hkdfguard status --service-name <any service>` once to record it")
+    }
+}
 
 /// Creates the marker if it is missing. Best effort: a failure is logged
 /// (once per process) and changes nothing else -- the policy just read is

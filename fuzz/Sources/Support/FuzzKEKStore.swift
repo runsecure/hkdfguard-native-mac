@@ -3,7 +3,7 @@
 //  hkdfguard fuzz build only
 //
 //  Where the fuzz build keeps user-scoped KEKs: in memory, as software keys.
-//  The library reaches it through its three `#if HKDFGUARD_FUZZING` branches
+//  The library reaches it through its `#if HKDFGUARD_FUZZING` branches
 //  (HkdfGuardKeychain.swift), in place of the keychain lookup and the Secure
 //  Enclave; everything above those branches -- argument checks, the policy,
 //  the scope of a service, the payload format, the key derivation, AES-GCM --
@@ -11,7 +11,8 @@
 //  in the developer's, and run on a VM without a Secure Enclave.
 //
 //  Never compiled into the library that ships: this file is outside
-//  HkdfGuardNativeMacOS/, and only fuzz/build.sh defines HKDFGUARD_FUZZING.
+//  HkdfGuardNativeMacOS/, and only fuzz/build.sh defines HKDFGUARD_FUZZING
+//  (bench/build.sh compiles it in too, with HKDFGUARD_BENCH).
 //
 
 import Foundation

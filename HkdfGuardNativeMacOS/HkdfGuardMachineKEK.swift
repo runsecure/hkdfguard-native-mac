@@ -728,6 +728,7 @@ func machinePolicyJSON() -> Data? {
         object["mode"] = "development"
         object["kekSuite"] = SuitePolicy().provisionSuite.policyName
         object["requirePostQuantum"] = false
+        object["session"] = sessionPolicyJSON(SessionPolicy())
     case .invalid(let reason):
         object["mode"] = "invalid"
         object["reason"] = reason
@@ -747,6 +748,26 @@ func machinePolicyJSON() -> Data? {
         object["machineServices"] = services
         object["kekSuite"] = policy.suites.provisionSuite.policyName
         object["requirePostQuantum"] = policy.suites.requirePostQuantum
+        object["session"] = sessionPolicyJSON(policy.sessions)
     }
     return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+}
+
+/// The `session` object of `hkdfguard_machine_policy`'s JSON: the settings
+/// the AEAD calls and the wrapped-key calls run under, by their plist names.
+/// The DEK age limits appear only when the policy sets them: absent, there
+/// is no limit.
+private func sessionPolicyJSON(_ sessions: SessionPolicy) -> [String: Any] {
+    var object: [String: Any] = [
+        "SessionRefreshSeconds": Int(sessions.refreshSeconds),
+        "SessionMaxRefreshFailures": Int(sessions.maxRefreshFailures),
+        "SessionAllowFailOpen": sessions.allowFailOpen,
+        "SessionIdleSeconds": Int(sessions.idleSeconds),
+        "SessionMaxSessions": Int(sessions.maxSessions),
+        "SessionMaxWrappedSessions": Int(sessions.maxWrappedSessions),
+        "SessionRequireLockedMemory": sessions.requireLockedMemory,
+    ]
+    object["PayloadEncryptMaxAgeSeconds"] = sessions.ages.encryptMaxAge.map { Int($0) }
+    object["PayloadMaxAgeSeconds"] = sessions.ages.maxAge.map { Int($0) }
+    return object
 }

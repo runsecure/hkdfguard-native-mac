@@ -201,6 +201,94 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
     /// codes above — e.g. no keychain available at all, or an unexpected
     /// item shape.
     case keychainReadFailed = -100
+
+    // MARK: Encrypt and decrypt (-112..-127) — common to all platforms;
+    // returned only by `hkdfguard_encrypt` and `hkdfguard_decrypt`.
+
+    /// HKDFGUARD_ERR_SESSION_SUSPENDED: the key file's cached keys are
+    /// wiped because `SessionMaxRefreshFailures` refreshes in a row failed,
+    /// or no refresh has succeeded for R × (F + 1) (hard expiry). Calls fail
+    /// until the refresher reveals the same DEK again.
+    case sessionSuspended = -112
+
+    /// HKDFGUARD_ERR_SESSION_LIMIT_REACHED: this process already holds
+    /// `SessionMaxSessions` sessions that aren't idle.
+    case sessionLimitReached = -113
+
+    /// HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED: this key has been used for
+    /// 2^31 encryptions in this process (random nonces); rotate the DEK.
+    /// Decryption still works.
+    case encryptionLimitReached = -114
+
+    /// HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED: `algorithm` is neither
+    /// HKDFGUARD_AEAD_AES_256_GCM nor HKDFGUARD_AEAD_CHACHA20_POLY1305.
+    case algorithmUnsupported = -115
+
+    /// HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: the value is not strict, padded,
+    /// standard base64, or decodes to fewer than 28 bytes. Reported before
+    /// any key file is read.
+    case ciphertextMalformed = -116
+
+    /// HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: the tag didn't verify: the
+    /// value was altered or truncated, or the AAD, algorithm or DEK differs
+    /// from the ones it was sealed with.
+    case ciphertextAuthFailed = -117
+
+    /// HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: the session's key memory
+    /// could not be mapped, or locked into RAM while
+    /// `SessionRequireLockedMemory` is true (the default).
+    case memoryProtectionFailed = -118
+
+    /// HKDFGUARD_ERR_KEY_ROTATION_REQUIRED: the DEK is older than the
+    /// policy's `PayloadEncryptMaxAgeSeconds`; encrypt with a new DEK.
+    /// Decryption still works. Returned by `hkdfguard_encrypt` and
+    /// `hkdfguard_encrypt_wrapped` only (spec §17.4).
+    case keyRotationRequired = -119
+
+    /// HKDFGUARD_ERR_PAYLOAD_EXPIRED: the DEK is older than the policy's
+    /// `PayloadMaxAgeSeconds`, or dated more than 300 seconds in the future
+    /// while an age limit is set, and can't be used at all. Returned by
+    /// `hkdfguard_unwrap_dek`, `hkdfguard_rewrap_dek` and every encrypt and
+    /// decrypt (spec §17.4).
+    case payloadExpired = -120
+
+    // MARK: Envelope delivery (-128..-143) — common to all platforms. No C
+    // function returns any of these: they are the reason codes of the
+    // command-line tool's `wrap --dek-envelope-*` and `delivery-key`
+    // (docs/specs/dek-delivery-v1.md §10), in its messages and in audit
+    // event 2012.
+
+    /// HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: this macOS has no ML-KEM or
+    /// ML-DSA (before 26), or the service is machine-scoped.
+    case deliveryUnsupported = -128
+    /// HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND: the service has no delivery key.
+    case deliveryKeyNotFound = -129
+    /// HKDFGUARD_ERR_ENVELOPE_MALFORMED: not an envelope this version
+    /// understands.
+    case envelopeMalformed = -130
+    /// HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE: sealed for another service.
+    case envelopeWrongService = -131
+    /// HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY: sealed to a key that is
+    /// not this service's current or previous one.
+    case envelopeWrongDeliveryKey = -132
+    /// HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED: the signer is not pinned for
+    /// this service.
+    case envelopeSignerUntrusted = -133
+    /// HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID: the signature does not
+    /// verify.
+    case envelopeSignatureInvalid = -134
+    /// HKDFGUARD_ERR_ENVELOPE_EXPIRED: expired, not yet valid, or a lifetime
+    /// longer than the policy allows.
+    case envelopeExpired = -135
+    /// HKDFGUARD_ERR_ENVELOPE_REPLAYED: already accepted, or older than one
+    /// already accepted.
+    case envelopeReplayed = -136
+    /// HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: the DEK failed AES-GCM
+    /// authentication after decapsulation.
+    case envelopeAuthFailed = -137
+    /// HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: a plaintext DEK was refused
+    /// by the policy's `DeliveryRequireSigned`.
+    case signedDeliveryRequired = -138
 }
 
 extension HKDFGuardStatus {
@@ -238,6 +326,26 @@ extension HKDFGuardStatus {
         case .keychainWriteFailed: return "ERR_MAC_KEYCHAIN_WRITE_FAILED"
         case .kekVerificationFailed: return "ERR_MAC_KEK_VERIFICATION_FAILED"
         case .keychainReadFailed: return "ERR_MAC_KEYCHAIN_READ_FAILED"
+        case .sessionSuspended: return "ERR_SESSION_SUSPENDED"
+        case .sessionLimitReached: return "ERR_SESSION_LIMIT_REACHED"
+        case .encryptionLimitReached: return "ERR_ENCRYPTION_LIMIT_REACHED"
+        case .algorithmUnsupported: return "ERR_ALGORITHM_UNSUPPORTED"
+        case .ciphertextMalformed: return "ERR_CIPHERTEXT_MALFORMED"
+        case .ciphertextAuthFailed: return "ERR_CIPHERTEXT_AUTH_FAILED"
+        case .memoryProtectionFailed: return "ERR_MEMORY_PROTECTION_FAILED"
+        case .keyRotationRequired: return "ERR_KEY_ROTATION_REQUIRED"
+        case .payloadExpired: return "ERR_PAYLOAD_EXPIRED"
+        case .deliveryUnsupported: return "ERR_DELIVERY_UNSUPPORTED"
+        case .deliveryKeyNotFound: return "ERR_DELIVERY_KEY_NOT_FOUND"
+        case .envelopeMalformed: return "ERR_ENVELOPE_MALFORMED"
+        case .envelopeWrongService: return "ERR_ENVELOPE_WRONG_SERVICE"
+        case .envelopeWrongDeliveryKey: return "ERR_ENVELOPE_WRONG_DELIVERY_KEY"
+        case .envelopeSignerUntrusted: return "ERR_ENVELOPE_SIGNER_UNTRUSTED"
+        case .envelopeSignatureInvalid: return "ERR_ENVELOPE_SIGNATURE_INVALID"
+        case .envelopeExpired: return "ERR_ENVELOPE_EXPIRED"
+        case .envelopeReplayed: return "ERR_ENVELOPE_REPLAYED"
+        case .envelopeAuthFailed: return "ERR_ENVELOPE_AUTH_FAILED"
+        case .signedDeliveryRequired: return "ERR_SIGNED_DELIVERY_REQUIRED"
         }
     }
 

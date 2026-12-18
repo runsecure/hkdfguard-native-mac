@@ -49,6 +49,7 @@ options=("-max_total_time=$seconds" -timeout=30 -max_len=4096 -print_final_stats
 case $target in
     policy)      options+=(-dict=fuzz/policy.dict) ;;
     api_threads) options+=(-timeout=120) ;; # up to four threads of key agreements, under a sanitizer
+    aead_threads) options+=(-timeout=120) ;; # threads of sessions, refreshes and key file replacements
 esac
 
 status=0
