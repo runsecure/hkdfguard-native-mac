@@ -1112,7 +1112,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: taken)) == Data("mine".utf8))
         let nowhere = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/missing/key.pub"])
         #expect(nowhere.exitCode == 1)
-        #expect(nowhere.stderr.contains("does not exist"), "\(nowhere.stderr)")
+        #expect(nowhere.stderr.contains("No such file or directory"), "\(nowhere.stderr)")
 
         guard #available(macOS 26.0, *) else {
             let result = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/key.pub"])
@@ -1197,7 +1197,24 @@ struct HkdfGuardCommandLineToolTests {
         try Data([1]).write(to: URL(fileURLWithPath: file))
         let result = try Self.runCLI(["delivery-key", "create", "-sn", "com.hkdfguard.tests.cli.delivery.notdir", "--public-key-out", file + "/key.pub"])
         #expect(result.exitCode == 1)
-        #expect(result.stderr.contains("--public-key-out: cannot examine \(file)/key.pub: Not a directory"), "\(result.stderr)")
+        // The folder is named as walked: /var/folders/... is /private/var/folders/...
+        #expect(result.stderr.contains("--public-key-out \(file)/key.pub: "), "\(result.stderr)")
+        #expect(result.stderr.contains("/private\(file.hasPrefix("/private/") ? String(file.dropFirst("/private".count)) : file) is not a folder"), "\(result.stderr)")
+    }
+
+    /// Security review C4: `--public-key-out` reaches its folder as `wrap`
+    /// does, with no symbolic link in it but macOS's own root-owned ones,
+    /// and creates the file within the folder it checked.
+    @Test func cliDeliveryKeyRefusesAnOutputPathThroughALink() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let real = folder + "/real"
+        try FileManager.default.createDirectory(atPath: real, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: folder + "/link", withDestinationPath: real)
+        let result = try Self.runCLI(["delivery-key", "create", "-sn", "com.hkdfguard.tests.cli.delivery.link", "--public-key-out", folder + "/link/key.pub"])
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("is a symbolic link; the path must be a real path"), "\(result.stderr)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: real).isEmpty, "nothing was written through the link")
     }
 
     @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
@@ -1980,6 +1997,36 @@ struct HkdfGuardCommandLineToolTests {
             #expect(result.exitCode == 1, "mode \(String(mode, radix: 8))")
             #expect(result.stderr.contains("permissions are too broad"), "mode \(String(mode, radix: 8)): \(result.stderr)")
         }
+    }
+
+    /// Security review C3: a `--dek-file` on a volume that ignores ownership
+    /// (a disk image a user attaches) is refused: every file there reports
+    /// whoever asks as its owner, so its owner and mode prove nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func cliDekFileRefusesAVolumeThatIgnoresOwnership() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let image = folder + "/t.dmg"
+        let mount = folder + "/mnt"
+        func hdiutil(_ args: [String]) throws -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            p.arguments = args + ["-quiet"]
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+        try #require(try hdiutil(["create", "-size", "2m", "-fs", "HFS+", "-volname", "hkgcli", image]) == 0)
+        try #require(try hdiutil(["attach", "-nobrowse", "-mountpoint", mount, image]) == 0)
+        defer { _ = try? hdiutil(["detach", mount, "-force"]) }
+        var fs = statfs()
+        try #require(statfs(mount, &fs) == 0 && fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0, "the image should mount noowners")
+
+        let dekFilePath = mount + "/dek.b64"
+        try Self.writeDekFile(Self.base64Stdin(Self.randomDEK()), to: dekFilePath, mode: 0o600)
+        let result = try Self.wrapWithDekFile(dekFilePath)
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("is on a volume that ignores ownership"), "stderr: \(result.stderr)")
     }
 
     @Test func cliDekFileAllowsRootOwnershipButStillChecksPermissions() throws {

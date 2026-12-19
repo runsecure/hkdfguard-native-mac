@@ -749,6 +749,9 @@ func machinePolicyJSON() -> Data? {
         object["kekSuite"] = policy.suites.provisionSuite.policyName
         object["requirePostQuantum"] = policy.suites.requirePostQuantum
         object["session"] = sessionPolicyJSON(policy.sessions)
+        if let roots = policy.keyFileRoots {
+            object["keyFileRoots"] = roots
+        }
     }
     return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
 }

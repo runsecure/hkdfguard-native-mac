@@ -430,6 +430,46 @@ Two informational items, to fix when the code nearby is touched:
 **Verify:** each gets a test in `HkdfGuardCommandLineToolTests`. C1, C5 and
 C7 need root, so they belong in `scripts/verify-machine-scope.sh`.
 
+**Status (uncommitted on this branch):** verified 2026-12-18 by the
+maintainer on Apple silicon: the full test suite passes. The first run
+failed two tests, both fixed in the tests:
+`theReleaseDylibExportsNoDeliverySeamAndNoNewCFunction` was missing
+`hkdfguard.rewrap.not_replaced` (added in step 2, L1c), and
+`cliDeliveryKeyRefusesAnOutputPathItCannotExamine` expected the unresolved
+`/var` spelling of the temporary folder.
+
+- **C1:** fixed with the policy allow-list, by the maintainer's choice:
+  `KeyFileRoots`, 1 to 32 absolute folders (no `.`/`..`, not `/`),
+  validated strictly by the library and reported in
+  `hkdfguard_machine_policy`'s JSON. As root under a production policy,
+  `wrap` and `rewrap` write a key file only beneath one of them, compared by
+  identity after opening each root with `openRealFolder`; with none set,
+  root writes no key file. Development mode (no policy) is not limited.
+  Library test `keyFileRootsAreValidatedAndReportedOnlyWhenSet`; root cases
+  in `scripts/verify-machine-scope.sh` section 2. This is a Mac-only policy
+  setting: Linux and Windows have no equivalent yet.
+- **C2:** a failure after the rename (durability, the old contents'
+  overwrite) is now `PublishedWithWarning`. `wrap` commits the delivery and
+  then reports it; `rewrap` writes 1016, not 2005. No automated test: the
+  failure can't be forced from outside the process.
+- **C3:** `--dek-file` on a volume that ignores ownership is refused. Test
+  `cliDekFileRefusesAVolumeThatIgnoresOwnership`.
+- **C4:** `--public-key-out` goes through `openRealFolder`, `openat` and
+  `unlinkIfStillSame`. Test `cliDeliveryKeyRefusesAnOutputPathThroughALink`;
+  two existing tests take the new messages.
+- **C5:** `runSystemJobSide` requires the system context (the library's
+  audit-session test, repeated in the CLI). Root case in the script.
+- **C6:** `rootOwnedSelf` also checks every dyld image outside the shared
+  cache; the comments now say the check runs after the images loaded. Root
+  case in the script, inserting a user-owned library.
+- **C7:** SIGPIPE ignored for the whole process; SIGINT and SIGTERM are
+  held during a system job, which the waits notice, and delivered once the
+  job is booted out and its folder removed. `launchctl` is spawned with an
+  empty mask. No automated test: the timing can't be made reliable.
+- **Informational:** `openRealFolder` now also refuses a root-owned link
+  whose folder has an allow ACL. The other item (path details in root-run
+  error messages) is not changed.
+
 ---
 
 ## Step 5: build and packaging scripts
@@ -455,6 +495,31 @@ Informational:
 **Verify:** run `./build-dist.sh` and `./build-pkg.sh` end to end after each
 change; B5 and B6 should fail a deliberately broken build.
 
+**Status (uncommitted on this branch):**
+
+- **B1:** `setup-hosted-test-kek.sh --configuration` accepts only `Debug`
+  and `DebugHosted`; anything else exits 2 (checked: `release`,
+  `Release`, `Profile`).
+- **B5:** `build-dist.sh` runs itself again under `env -i` with an
+  allow-list until the environment holds nothing else; checked with
+  `OTHER_SWIFT_FLAGS`, `XCODE_XCCONFIG_FILE` and `https_proxy` set, which are
+  dropped. The dylib build and the app archive pass `HKDFGUARD_RELEASE_BUILD`;
+  `HkdfGuardSessionTestSeams.swift` has an `#error` for it with `DEBUG`,
+  `HKDFGUARD_FUZZING` or `HKDFGUARD_BENCH` (checked: a Release dylib built
+  with `-DDEBUG` and the marker fails at the `#error`). The script also
+  fails if a seam symbol is in the unstripped dylib.
+- **B6:** `HkdfGuardNativeMacOS/libhkdfguard.exports` lists the 51 exports;
+  `build-dist.sh` compares `nm -gUj` with it exactly and checks every
+  function `hkdfguard.h` declares is exported.
+  `theReleaseDylibExportsNoDeliverySeamAndNoNewCFunction` compares against
+  the same list.
+- **Informational:** `build-pkg.sh` refuses to choose between two installer
+  identities; the framework's entitlements file no longer has
+  `com.apple.security.app-sandbox`; `postinstall` checks `/`, `/usr`,
+  `/usr/local` and `bin`.
+- Still to run, by the maintainer: `./build-dist.sh` and `./build-pkg.sh`
+  end to end (they sign, and the sandbox here cannot).
+
 ---
 
 ## Step 6: CI and release workflow
@@ -467,6 +532,36 @@ These need repository admin rights, not a Mac.
 | B4 | `.github/workflows/release.yml:57-58`, `111-117` | The `.p12` is imported without `-x`, so the keys are extractable while the keychain is unlocked (V6), and the same job holds `contents: write` | Add `-x`. Split into a build-and-sign job with `contents: read` and a publish job with `contents: write` and no signing secrets |
 | B7 | `.github/workflows/release.yml:85-88`, `199-222` | Release integrity rests on the Developer ID signature alone: no provenance attestation, no tag-signature check, and the checksum in the release notes is editable with the same permission as the asset | Add a pinned `actions/attest-build-provenance`, enable immutable releases, verify the tag signature |
 | B8 | `.github/workflows/fuzz.yml:41-43`, `84` | The nightly run executes `develop` with `security-events: write`, and a finding's only copy is the code-scanning alert | Move the SARIF upload to a job that alone holds the permission; keep a second copy of the reproducer, encrypted to a maintainer key |
+
+**Status (uncommitted on this branch):**
+
+- **B3:** a manual run's package stays on the runner; only
+  `DRY-RUN-report-<sha>` is uploaded (`pkgutil --check-signature`, `spctl`,
+  `stapler validate`, the checksum and the payload list). The dry run still
+  notarizes, since that is part of what it checks.
+- **B4:** `security import -x`. `release.yml` is now `build` (the `release`
+  environment and its secrets, `contents: read`) and `publish` (no
+  environment and no secrets, on `ubuntu-latest`, `contents: write`). The
+  package goes between them as an artifact and is checked against the
+  SHA-256 `build` reports as a job output.
+- **B7:** `publish` runs `actions/attest` (pinned to `1e69f48`, v4.2.2;
+  `attest-build-provenance` v4 is now a wrapper around it) on the package.
+  `build` refuses a tag that is not annotated and signed by a key in
+  `.github/release-signers`, read from `origin/main`. That file holds the
+  maintainer's SSH key; the maintainer chose to require signed tags from
+  v0.9.5 on (v0.9.0-v0.9.2 are unsigned). Immutable releases are a
+  repository setting, to be turned on by an admin (README, "Setting up
+  `release.yml`").
+- **B8:** the fuzz jobs hold `contents: read` only. A finding (SARIF and raw
+  inputs) is encrypted with S/MIME to `.github/fuzz-findings/ci.pem` and
+  `maintainer.pem`, read from the workflow's own commit, and kept 90 days as
+  an artifact. A `report` job (the `fuzz-report` environment, holding
+  `FUZZ_FINDINGS_CI_KEY`; `security-events: write`; no checkout) decrypts
+  each one, checks its category, ref and commit, and uploads it through the
+  code-scanning API. Until the two certificates are committed, every fuzz
+  job fails before fuzzing (fuzz/README.md, "Where a finding goes").
+- Not run: none of the workflows can run from here. The first tag release
+  and the first fuzz night after this change are their tests.
 
 ---
 

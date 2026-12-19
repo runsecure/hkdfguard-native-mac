@@ -1272,6 +1272,8 @@ root's and writable only by root, as must every folder above it.
   </dict>
   <key>SecurityAdminGroup</key><string>secadmins</string>
   <key>DeploymentAdminGroup</key><string>deployers</string>
+  <key>KeyFileRoots</key>
+  <array><string>/Library/Application Support/Orders/keys</string></array>
 </dict>
 ```
 
@@ -1283,6 +1285,37 @@ quietly leave a production service user-scoped. `hkdfguard status` prints
 why. Services the policy doesn't list stay user-scoped. Leaving out
 `SecurityAdminGroup` or `DeploymentAdminGroup` lets any admin who can
 `sudo` act in that role.
+
+### Key file folders in the policy
+
+`KeyFileRoots` lists the folders under which `hkdfguard wrap` and
+`hkdfguard rewrap`, **run as root**, may write a wrapped key file. Root can
+create a file in almost any folder, so without it a deployment admin whose
+`sudo` allows only `hkdfguard wrap` could still put a 133-byte file into
+`/etc/sudoers.d`, `/Library/LaunchDaemons` or the like: not content they
+choose, but enough to break whatever reads that folder.
+
+| Setting | Type | Without it |
+|---|---|---|
+| `KeyFileRoots` | array of 1 to 32 absolute folder paths (no `.` or `..`, not `/`) | under a production policy, root writes no key file at all; with no policy (development mode), root is not limited |
+
+- A key file may be anywhere beneath a listed folder, in a subfolder
+  included. Folders are compared by identity (device and inode), not by
+  spelling.
+- Each listed folder is opened as `wrap` opens a key file's folder: with
+  no symbolic link on the way but macOS's own root-owned ones. A folder
+  that doesn't exist, or is reached through someone else's link, matches
+  nothing.
+- It limits root only. A user-scoped `wrap` run without `sudo` writes
+  where its account can, as before.
+- A policy that holds only suite settings is a production policy too: on
+  such a Mac, `sudo hkdfguard wrap` needs `KeyFileRoots` like any other.
+- A path is checked before any DEK is read or any key is used. Refused:
+  "as root, a key file is written only under one of the policy's
+  KeyFileRoots …; nothing was written".
+
+This is a Mac setting. The Linux and Windows policies have no equivalent
+yet.
 
 ### When the policy goes away
 
@@ -1537,10 +1570,12 @@ sudo hkdfguard retire -sn com.example.orders -fp 3f1c…e09a # security admin
   for its own commands only. Pin the deployment admins' `wrap` rule to the
   key file paths they may write: `wrap` runs as root, so it writes its
   output wherever `--key-file-path` says. It limits the damage a loose rule
-  can do: `--force` replaces only an existing wrapped key, never any other
-  file; a path containing `..` is refused under `sudo`; and nothing is
-  written among hkdfguard's own files (machine KEKs, the policy, the
-  installed tool).
+  can do: as root it writes only under the policy's `KeyFileRoots` (see
+  [Key file folders in the policy](#key-file-folders-in-the-policy));
+  `--force` replaces only an existing wrapped key, never any other file; a
+  path containing `..` is refused under `sudo`; and nothing is written
+  among hkdfguard's own files (machine KEKs, the policy, the installed
+  tool).
 
   Write the rule out in full, ending in `--dek-stdin`, rather than ending
   it in a wildcard:
@@ -1567,10 +1602,17 @@ sudo hkdfguard retire -sn com.example.orders -fp 3f1c…e09a # security admin
   other account can swap the job's definition, its DEK channel or its answer.
   If the CLI dies before sending the DEK, the job gives up after 30 seconds
   and removes its folder; a folder left by a crashed run is removed on the
-  next one. The job runs only if the
-  `hkdfguard` executable and the library it loaded are root's and writable
-  only by root, which the installed package's are; a build run from a
-  source tree is refused.
+  next one. The job's side runs only as that LaunchDaemon job: started from
+  a login session (`sudo hkdfguard __system-job …`), it refuses, so a
+  second administrator can't race a live job for its DEK. Interrupted
+  (Ctrl-C, `kill`) while a job runs, the CLI first stops the job and
+  removes its folder, then exits. The job runs only if the
+  `hkdfguard` executable, the library it loaded and every other library
+  loaded into it outside the system's own are root's and writable only by
+  root, which the installed package's are; a build run from a source tree
+  is refused. That check runs once dyld has loaded those libraries, so it
+  stops the tool going on with one it shouldn't trust; it can't keep that
+  library's start-up code from running.
 - **`wrap` gives the key file to the `RunnerGroup`** (`0640`) unless
   `--group` says otherwise, so the daemons can read it.
 - **`retire` deletes the KEK file** after confirming the fingerprint, and
@@ -1773,7 +1815,9 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
     key file only ciphertext. Every check is made on the opened descriptor,
     so it describes the file that is read. A file carrying an access
     control list is refused too, whatever its mode bits: an ACL can grant
-    read to anyone. So is a file whose ACL can't be read at all.
+    read to anyone. So is a file whose ACL can't be read at all, and a file
+    on a volume mounted with ownership ignored (a disk image or removable
+    media), where every file reports whoever asks as its owner.
   - *No symbolic link above a path (same as the Linux tool).* Neither
     `--key-file-path` nor `--dek-file` may be reached through a symlinked
     folder: whoever could plant one where the operator writes could redirect
@@ -1862,7 +1906,8 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
   (where the local `policy.plist` and the production-mode marker live; a
   folder root made beneath it is fine). Run as root, it also refuses a
   `<path>` containing `..`, so a sudoers rule that pins `wrap` to a folder
-  can't be walked out of.
+  can't be walked out of, and, under a production policy, a `<path>`
+  outside the policy's `KeyFileRoots`.
 
 Exit codes: `0` success, `1` runtime failure, `2` argument error (usage
 printed). Nothing persistent is touched until every argument is validated.
@@ -1979,6 +2024,10 @@ fingerprint. A service has at most two. `show` writes the public half
 again; `hkdfguard retire` of the KEK removes the service's delivery keys
 and replay state with it.
 
+`--public-key-out` never replaces a file, and its folder is reached as
+`wrap` reaches a key file's: with no symbolic link on the way but macOS's
+own root-owned ones. The file is made 0644 within that folder.
+
 Where things are kept: the delivery key is a Secure Enclave key whose
 handle is a keychain item beside the service's KEK (same service, accounts
 `delivery-key-v1` and `delivery-key-prev-v1`, same keychain mode); the
@@ -2067,7 +2116,7 @@ printf '%s' "$VALUE" | hkdfguard decrypt -kf "/Library/Application Support/Order
 
 | Target / package | Product | Purpose |
 |---|---|---|
-| `HkdfGuardNativeMacOS` | `HkdfGuardNativeMacOS.framework` | Embed in a signed macOS app; carries the public header and an app-sandbox entitlement |
+| `HkdfGuardNativeMacOS` | `HkdfGuardNativeMacOS.framework` | Embed in a signed macOS app; carries the public header |
 | `HkdfGuardNativeMacOSDylib` | `libhkdfguard.dylib` | Flat shared library for `dlopen`-based FFI from arbitrary, often unsandboxed, host processes |
 | `HkdfGuardNativeMacOSTests` | `.xctest` | Swift Testing suites for the C entry points and for the CLI as a real subprocess |
 | `hkdfguard-cli/` | `hkdfguard` | SwiftPM package for the CLI; links the dylib through its C ABI only. Bare Mach-O → legacy keychain mode |
@@ -2155,12 +2204,29 @@ directory and only moved into `dist/` once every check passes.
 Every run is a clean build. The script deletes its own build folders
 (`build-arm64/`, `hkdfguard-cli/.build-arm64/`) first and archives the app
 with a temporary DerivedData, so nothing compiled by an earlier run is
-reused. It ignores `XCODE_XCCONFIG_FILE`, `SDKROOT`, `TOOLCHAINS`,
-`SWIFT_EXEC`, `SWIFT_EXEC_MANIFEST` and `CC` from the caller's environment
-and pins `PATH`; only `DEVELOPER_DIR` chooses the toolchain. The dylib and
-the bare CLI are stripped before signing: no debug entries (which record
-build-machine paths and file times) and no local symbols, only the dylib's
-exported C ABI. The script fails if either remains.
+reused. It runs itself again under `env -i`, keeping only an allow-list of
+variables: `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`, `LANG`,
+`LC_ALL`, `DEVELOPER_DIR` and the script's own `HKDFGUARD_*` inputs.
+Everything else is dropped, `OTHER_SWIFT_FLAGS`, `XCODE_XCCONFIG_FILE`,
+`SDKROOT` and proxy settings included, because `xcodebuild` reads every
+environment variable as a build setting. `PATH` is pinned, and only
+`DEVELOPER_DIR` chooses the toolchain.
+
+What ships is compiled with `HKDFGUARD_RELEASE_BUILD`. The library refuses
+to compile when that meets `DEBUG`, `HKDFGUARD_FUZZING` or
+`HKDFGUARD_BENCH`, the conditions its test seams are compiled under, and
+the script fails if a seam's symbol is in the dylib anyway. The dylib's
+exports must match
+[`HkdfGuardNativeMacOS/libhkdfguard.exports`](HkdfGuardNativeMacOS/libhkdfguard.exports)
+exactly, and every function `hkdfguard.h` declares must be among them: a
+symbol made `public` by mistake stops the release. A change that adds or
+removes an export updates that list too;
+`theReleaseDylibExportsNoDeliverySeamAndNoNewCFunction` checks the same
+list against `build/Release/libhkdfguard.dylib`.
+
+The dylib and the bare CLI are stripped before signing: no debug entries
+(which record build-machine paths and file times) and no local symbols,
+only the dylib's exported C ABI. The script fails if either remains.
 
 ```sh
 ./build-dist.sh        # local testing only: "Apple Development", not notarized
@@ -2369,7 +2435,22 @@ secrets, so no other workflow or job can read them. Once, under
 
 Then, under *Settings > Rules > Rulesets*, add a tag ruleset for `v*` that
 only administrators can bypass, so not everyone with write access can
-create a release tag.
+create a release tag. And under *Settings > General > Releases*, turn on
+**immutable releases**: once published, a Release's tag and package can't
+be changed or replaced.
+
+Release tags must be **signed** by a key in `.github/release-signers` on
+`main` (git's `allowed_signers` format). The workflow reads that file from
+`main`, not from the tag's commit, and refuses a tag that is unsigned,
+lightweight, or signed by any other key. To sign with an SSH key, once:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/id_ed25519.pub
+git config gpg.ssh.allowedSignersFile .github/release-signers  # so git tag -v checks it locally
+```
+
+Add or remove a release signer only in a reviewed commit to `main`.
 
 Its secrets:
 
@@ -2399,12 +2480,19 @@ stores the API key in that keychain as the `hkdfguard-notary` notarytool
 profile, runs `build-release.sh` with
 `HKDFGUARD_APP_PROFILE=hkdfguard_app_profile`, and deletes the keychain,
 key and profile whether or not the build succeeded. Run it by hand from `main`
-first: that run does everything except publish, and uploads the `.pkg` as a
-workflow artifact, so you can test the signing setup without making a
-release. The workflow refuses a manual run from a commit that is not on
-`main`. The package it builds is signed and notarized like a release, so
-its artifact is named `DRY-RUN-not-a-release-...` and deleted after one
-day; don't install it anywhere a release belongs.
+first: that run does everything except publish, so you can test the
+signing setup without making a release. The package it builds is signed and
+notarized like a release, so it never leaves the runner: the run uploads
+only `DRY-RUN-report-<commit>`, what `pkgutil`, `spctl` and `stapler` say
+about it, its checksum and its file list. The workflow refuses a manual run
+from a commit that is not on `main`.
+
+The work is split in two jobs. `build` is the only one with the signing
+secrets, and its token can only read the repository; it imports the
+certificates with `-x`, so their private keys can sign but never be
+exported. `publish` has no secret: it takes the package from `build`,
+checks it against the checksum `build` computed, records a signed
+provenance attestation for it, and creates the Release.
 
 ## Publishing a release
 
@@ -2431,9 +2519,18 @@ git tag -s v0.9.4 -m v0.9.4   # must equal v<MARKETING_VERSION>
 git push origin v0.9.4
 ```
 
-The workflow checks that the tag matches `MARKETING_VERSION` and is on
-`main`. After a reviewer approves, it builds, notarizes and publishes the
-Release, with the package's SHA-256 in the release notes.
+The workflow checks that the tag matches `MARKETING_VERSION`, is on `main`
+and is signed by a key in `main`'s `.github/release-signers`. After a
+reviewer approves, it builds, notarizes and publishes the Release, with the
+package's SHA-256 in the release notes and a build provenance attestation
+anyone can check:
+
+```sh
+gh attestation verify hkdfguard-native-macos-0.9.4-osx-arm64.pkg --repo runsecure/hkdfguard-native-mac
+```
+
+It names the workflow run, commit and tag that built the package. A
+package built by hand (below) has no attestation.
 
 To build and publish one by hand instead (the workflow runs the same
 steps):
@@ -2460,7 +2557,7 @@ PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
   echo '```'
 } > dist/release-notes.md
 
-git tag -s "$VERSION" -m "$VERSION"   # signed tag; -a if you have no signing key
+git tag -s "$VERSION" -m "$VERSION"   # signed, as release.yml requires
 git push origin "$VERSION"
 
 gh release create "$VERSION" "dist/$PKG" \
@@ -2957,10 +3054,10 @@ carried by the install folder `HkdfGuard/v1/` here and by the
 
 ## Signing and entitlements
 
-- The **framework** target has `com.apple.security.app-sandbox`. It does not
-  declare `keychain-access-groups`: that capability is enforced against a
-  process's main executable, not the frameworks it loads. It belongs on the
-  app that embeds the framework.
+- The **framework** target declares no entitlements that take effect: the
+  app sandbox and `keychain-access-groups` are both the main executable's,
+  not the frameworks it loads. They belong on the app that embeds the
+  framework.
 - The **dylib** target has no entitlements, on purpose: it loads into
   arbitrary host processes.
 - The **bundled CLI** has two entitlement files: the Release build (what
@@ -3141,7 +3238,7 @@ That is why it never gets the production group. The bundled CLI uses the
 test group in its Debug and DebugHosted builds and the production
 `com.hkdfguard.keys` group only in Release, the configuration `build-dist.sh`
 ships. `build-dist.sh` fails if a shipped bundle carries the test group, and
-`setup-hosted-test-kek.sh` refuses `--configuration Release`. KEKs in the two
+`setup-hosted-test-kek.sh` accepts only `--configuration Debug` or `DebugHosted`, the configurations signed with the test group; anything else, `release` included, is refused. KEKs in the two
 groups are disjoint: a fixture provisioned for tests is invisible to
 production builds, and the reverse.
 

@@ -48,6 +48,9 @@ struct CLIPolicy {
     /// The suite `provision` creates (the policy's KekSuite).
     var kekSuite: String
     var requirePostQuantum: Bool
+    /// The policy's KeyFileRoots: where, as root, a key file may be written.
+    /// nil: not set (see requireKeyFileRootAsRoot).
+    var keyFileRoots: [String]? = nil
 
     func isMachineScoped(_ service: String) -> Bool {
         machineServices[service.lowercased()] != nil
@@ -104,6 +107,13 @@ func loadPolicy() throws -> CLIPolicy {
             services[service] = name
         }
     }
+    var keyFileRoots: [String]?
+    if let raw = object["keyFileRoots"] {
+        guard let roots = raw as? [String] else {
+            throw CLIError("hkdfguard_machine_policy returned keyFileRoots in a form this tool doesn't understand; the library and this tool are not the same version")
+        }
+        keyFileRoots = roots
+    }
     return CLIPolicy(
         production: mode == "production",
         source: object["source"] as? String,
@@ -112,7 +122,8 @@ func loadPolicy() throws -> CLIPolicy {
         machineServices: services,
         machineKeyFolder: folder,
         kekSuite: object["kekSuite"] as? String ?? "unknown",
-        requirePostQuantum: object["requirePostQuantum"] as? Bool ?? false
+        requirePostQuantum: object["requirePostQuantum"] as? Bool ?? false,
+        keyFileRoots: keyFileRoots
     )
 }
 
@@ -242,7 +253,7 @@ func requireAdminRole(_ role: AdminRole, policy: CLIPolicy, service: String, com
 /// Whether an access control list on `fd` could grant anyone anything: any
 /// allow entry at all, or an ACL that can't be read. Deny entries only take
 /// rights away.
-private func aclAllowsAnything(_ fd: Int32) -> Bool {
+func aclAllowsAnything(_ fd: Int32) -> Bool {
     guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
         return errno != ENOENT // no ACL at all; any other failure fails closed
     }
@@ -314,9 +325,18 @@ func rootControls(_ path: String, privateFolder: Bool = false) -> Bool {
     return fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_mode & 0o077 == 0
 }
 
-/// This executable, if it and the libhkdfguard it loaded are root's: the
-/// only code that may run as root -- checked at startup whenever the tool
-/// runs as root (main.swift), and again before a LaunchDaemon job is made.
+/// This executable, if it, the libhkdfguard it loaded, and every other
+/// image loaded into this process are root's: the only code that may run as
+/// root -- checked at startup whenever the tool runs as root (main.swift),
+/// and again before a LaunchDaemon job is made.
+///
+/// What this does not give: it runs after dyld has loaded and initialized
+/// every image, so a library someone else could write has already run its
+/// initializers by the time it is refused. It stops this process going on
+/// to touch keys or launch a job with such code in it, and it tells the
+/// administrator; keeping such code from running as root at all takes
+/// installing the tool where root alone controls it (the installer does).
+/// Images in the dyld shared cache are the sealed system volume's.
 func rootOwnedSelf() throws -> String {
     var size: UInt32 = 0
     _ = _NSGetExecutablePath(nil, &size)
@@ -336,6 +356,24 @@ func rootOwnedSelf() throws -> String {
     }
     guard rootControls(executable), rootControls(library) else {
         throw CLIError("as root, this tool runs only code that root alone controls: this executable (\(executable)) and the library it loaded (\(library)) must be owned by root and writable by root alone, as must every folder above them -- use the installed hkdfguard (/Library/Application Support/HkdfGuard/v1/hkdfguard)")
+    }
+    // Every other image dyld loaded (security review C6): a library pulled
+    // in through an rpath or DYLD_ variable is code running as root too.
+    for index in 0..<_dyld_image_count() {
+        guard let raw = _dyld_get_image_name(index) else {
+            throw CLIError("as root, this tool runs only code that root alone controls, and image \(index) loaded into it has no name to check")
+        }
+        if _dyld_shared_cache_contains_path(raw) {
+            continue // the sealed system volume's
+        }
+        guard let real = realpath(raw, nil) else {
+            throw CLIError("as root, this tool runs only code that root alone controls, and \(String(cString: raw)), loaded into it, can't be found to check")
+        }
+        let image = String(cString: real)
+        free(real)
+        guard rootControls(image) else {
+            throw CLIError("as root, this tool runs only code that root alone controls: \(image), loaded into it, must be owned by root and writable by root alone, as must every folder above it -- use the installed hkdfguard (/Library/Application Support/HkdfGuard/v1/hkdfguard)")
+        }
     }
     return executable
 }
@@ -414,7 +452,15 @@ private func launchctl(_ arguments: [String]) -> Int32 {
     var pid: pid_t = 0
     let argv = (["/bin/launchctl"] + arguments).map { strdup($0) } + [nil]
     defer { argv.forEach { free($0) } }
-    guard posix_spawn(&pid, "/bin/launchctl", nil, nil, argv, nil) == 0 else {
+    // With no signal blocked, whatever runSystemJob is holding back.
+    var attributes: posix_spawnattr_t?
+    posix_spawnattr_init(&attributes)
+    defer { posix_spawnattr_destroy(&attributes) }
+    var none = sigset_t()
+    sigemptyset(&none)
+    posix_spawnattr_setsigmask(&attributes, &none)
+    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK))
+    guard posix_spawn(&pid, "/bin/launchctl", nil, &attributes, argv, nil) == 0 else {
         return -1
     }
     var status: Int32 = 0
@@ -431,6 +477,24 @@ private func xmlEscaped(_ text: String) -> String {
 /// answered. For `wrap`, `dek` goes to it through a FIFO.
 func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeRawBufferPointer? = nil) throws -> SystemJobResult {
     let executable = try rootOwnedSelf()
+
+    // Ctrl-C or a TERM while the job runs would end this process before the
+    // job is booted out and its folder removed (security review C7). Both
+    // are held back instead: the waits below notice them and give up, the
+    // cleanup runs, and only then is the mask restored and the signal
+    // delivered, with its usual effect. Declared first, so it runs last.
+    var held = sigset_t(), previous = sigset_t()
+    sigemptyset(&held)
+    sigaddset(&held, SIGINT)
+    sigaddset(&held, SIGTERM)
+    pthread_sigmask(SIG_BLOCK, &held, &previous)
+    defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
+    func interrupted() -> Bool {
+        var pending = sigset_t()
+        sigpending(&pending)
+        return sigismember(&pending, SIGINT) == 1 || sigismember(&pending, SIGTERM) == 1
+    }
+    let interruptedMessage = "interrupted; the system job was stopped and its folder removed"
 
     try prepareSystemJobsFolder()
     var template = Array("\(systemJobsFolder)/job.XXXXXX".utf8CString)
@@ -484,13 +548,14 @@ func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeR
         // Opening a FIFO for writing fails (ENXIO) until the job opens it
         // for reading; then the DEK goes straight into the job.
         var fd: Int32 = -1
-        while fd < 0 && Date() < deadline {
+        while fd < 0 && Date() < deadline && !interrupted() {
             fd = open("\(folder)/dek.fifo", O_WRONLY | O_NONBLOCK | O_CLOEXEC)
             if fd < 0 {
                 usleep(20_000)
             }
         }
         guard fd >= 0 else {
+            if interrupted() { throw CLIError(interruptedMessage) }
             throw CLIError("the system job never collected the DEK\(jobDiagnostics(folder))")
         }
         _ = fcntl(fd, F_SETFL, 0)
@@ -502,8 +567,11 @@ func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeR
     }
 
     let resultPath = "\(folder)/result.plist"
-    while !FileManager.default.fileExists(atPath: resultPath) && Date() < deadline {
+    while !FileManager.default.fileExists(atPath: resultPath) && Date() < deadline && !interrupted() {
         usleep(50_000)
+    }
+    guard !interrupted() else {
+        throw CLIError(interruptedMessage)
     }
     guard let data = FileManager.default.contents(atPath: resultPath),
           let result = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -518,11 +586,33 @@ private func jobDiagnostics(_ folder: String) -> String {
     return err.isEmpty ? "" : " (job: \(err))"
 }
 
-/// `hkdfguard __system-job <folder>`: the job's side. Root only, in a
-/// root-only folder the CLI made; never listed in the usage.
+/// Whether this process runs outside every login session, as a
+/// LaunchDaemon does: the library's own test (`runningInSystemContext` in
+/// HkdfGuardMachineKEK.swift), repeated here since the CLI reaches the
+/// library only through its C ABI. Judged from the audit session, which no
+/// process can leave: `sudo` from Terminal or SSH keeps its login session.
+func runningInSystemContext() -> Bool {
+    var info = auditinfo_addr_t()
+    guard getaudit_addr(&info, Int32(MemoryLayout<auditinfo_addr_t>.size)) == 0 else {
+        return false
+    }
+    // AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS | _HAS_TTY | _IS_REMOTE | _HAS_CONSOLE_ACCESS
+    let loginSessionFlags: UInt64 = 0x0010 | 0x0020 | 0x1000 | 0x2000
+    return UInt64(info.ai_flags) & loginSessionFlags == 0
+}
+
+/// `hkdfguard __system-job <folder>`: the job's side. Root only, in the
+/// system context, in a root-only folder the CLI made; never listed in the
+/// usage.
 func runSystemJobSide(folder: String) throws {
     guard geteuid() == 0 else {
         throw CLIError("__system-job is internal to hkdfguard and runs only as root")
+    }
+    // Only launchd's job: a second administrator running `sudo hkdfguard
+    // __system-job <folder>` from a login session could otherwise race the
+    // real job for the request and the DEK channel (security review C5).
+    guard runningInSystemContext() else {
+        throw CLIError("__system-job is internal to hkdfguard and runs only as the LaunchDaemon job it makes, never from a login session")
     }
     // Only a folder the CLI made in the jobs folder: root's alone, as is
     // every folder above it.

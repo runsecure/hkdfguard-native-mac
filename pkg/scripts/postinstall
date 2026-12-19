@@ -62,10 +62,12 @@ for dir in "$volume/usr/local" "$bin_dir"; do
     fi
 done
 
-# Both folders, not just bin: whoever can write /usr/local can rename bin
+# Every folder from the volume down, not just bin: whoever can write
+# /usr/local (or /usr, or the volume's root) can rename the folder below
 # away and put their own bin/hkdfguard in its place, or swap it for a
-# symlink between the checks here and the ln below.
-for dir in "$volume/usr/local" "$bin_dir"; do
+# symlink between the checks here and the ln below. ("$volume" is "" for
+# the usual install on /, which is checked as "/".)
+for dir in "${volume:-/}" "$volume/usr" "$volume/usr/local" "$bin_dir"; do
     owner="$(stat -f '%u' "$dir")"
     mode="$(stat -f '%Lp' "$dir")"
     if [ "$owner" != 0 ] || [ $(( 0$mode & 022 )) -ne 0 ]; then

@@ -1171,6 +1171,16 @@ struct CLIError: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 
+/// A failure of writeWrappedKeyFile *after* the new key file took the name:
+/// the file holds the new payload, and something after that (durability,
+/// the old contents' overwrite) failed. Callers treat the key as written --
+/// commit the envelope, write event 1016 -- and still report the failure
+/// (security review C2).
+struct PublishedWithWarning: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
 // Maximum length, in bytes, the library accepts for a service name (see
 // `validServiceName` in HkdfGuardKeychain.swift). Checked here
 // too so an over-length name fails fast with a clear message instead of
@@ -1817,6 +1827,10 @@ func openRealFolder(_ path: String, what: String) throws -> CheckedFolder {
                 let rootOnly = st.st_uid == 0 && fstat(dirFd, &parent) == 0 && parent.st_uid == 0
                     && parent.st_mode & (S_IWGRP | S_IWOTH) == 0
                     && !ownershipIgnored(dirFd) // there, everything looks root's to root
+                    // Nor an ACL on the link's folder letting anyone else
+                    // add or remove entries, the link included: judged as
+                    // rootControls judges folders, any allow entry refused.
+                    && !aclAllowsAnything(dirFd)
                 guard rootOnly else {
                     throw CLIError("\(what) \(path): the folder \(candidate) is a symbolic link; the path must be a real path with no links in it (macOS's own root-owned links, such as /tmp and /var, are accepted)")
                 }
@@ -1884,6 +1898,12 @@ func openDekFile(_ spelledPath: String) throws -> Int32 {
         // A FIFO would block the read indefinitely; a directory or device
         // makes no sense as a key source.
         throw CLIError("--dek-file \(path) is not a regular file")
+    }
+    // On a volume mounted with ownership ignored (disk images, removable
+    // media) every file reports whoever asks as its owner, so the owner and
+    // mode checks below would prove nothing (security review C3).
+    guard !ownershipIgnored(fd) else {
+        throw CLIError("--dek-file \(path) is on a volume that ignores ownership (a disk image or removable media, say), where its owner and mode prove nothing; copy it to a local folder first")
     }
     let euid = geteuid()
     guard st.st_uid == 0 || st.st_uid == euid else {
@@ -2696,7 +2716,7 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
     do {
         try flushFolder(folder)
     } catch {
-        throw CLIError("\(path) now holds the new wrapped key, but that could not be confirmed durable (\(error)); the replaced file's contents were not overwritten")
+        throw PublishedWithWarning("\(path) now holds the new wrapped key, but that could not be confirmed durable (\(error)); the replaced file's contents were not overwritten")
     }
 
     guard replaced.writable else {
@@ -2706,12 +2726,12 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
     // One that still has a name was linked or swapped in that instant, and
     // overwriting it would destroy a file that is still someone's.
     guard fstat(replaced.fd, &checked) == 0, checked.st_nlink == 0 else {
-        throw CLIError("\(path) now holds the new wrapped key, but the file it replaced was linked or moved elsewhere while being replaced, so its old contents were not overwritten")
+        throw PublishedWithWarning("\(path) now holds the new wrapped key, but the file it replaced was linked or moved elsewhere while being replaced, so its old contents were not overwritten")
     }
     do {
         try secureOverwrite(fd: replaced.fd, display: path)
     } catch {
-        throw CLIError("\(path) now holds the new wrapped key, but the old contents of the file it replaced could not be securely overwritten: \(error)")
+        throw PublishedWithWarning("\(path) now holds the new wrapped key, but the old contents of the file it replaced could not be securely overwritten: \(error)")
     }
 }
 
@@ -2818,6 +2838,71 @@ func refuseParentReferencesAsRoot(_ path: String) throws {
         return
     }
     throw CLIError("--key-file-path \(path) contains \"..\"; as root, give the path without it")
+}
+
+// As root, under a production-mode policy, a key file is written only
+// beneath one of the policy's KeyFileRoots (security review C1). Root can
+// create a file in almost any folder; a deployment admin whose sudoers rule
+// allows `hkdfguard wrap` could otherwise put a 133-byte file into
+// /etc/sudoers.d, /Library/LaunchDaemons or the like -- not content they
+// choose, but enough to break what reads that folder. With no policy
+// (development mode) there are no roles to stay within, so nothing is
+// limited; a production policy without KeyFileRoots lets root write none.
+//
+// Compared by identity (device and inode), walking up from the checked
+// folder's descriptor to "/", as refuseHkdfGuardOwnLocations does; each
+// root is opened as the key file's folder is (openRealFolder: no link in it
+// but root's own), so a root that is missing, or reached through a link
+// someone else controls, matches nothing.
+func requireKeyFileRootAsRoot(_ folder: CheckedFolder, display path: String, policy: CLIPolicy, euid: uid_t = geteuid()) throws {
+    guard euid == 0, policy.production else {
+        return
+    }
+    guard let roots = policy.keyFileRoots else {
+        throw CLIError("as root, a key file is written only under one of the policy's KeyFileRoots, and \(policy.source ?? "the policy") sets none; add the folders key files belong in (e.g. <key>KeyFileRoots</key><array><string>/Library/Application Support/MyApp/keys</string></array>) or run without sudo; nothing was written")
+    }
+    var identities: [(dev: dev_t, ino: ino_t)] = []
+    for root in roots {
+        // openRealFolder opens the folder a file path names: the root
+        // itself, with a placeholder file name that is never looked up.
+        guard let opened = try? openRealFolder(root + "/key", what: "KeyFileRoots") else { continue }
+        var st = stat()
+        if fstat(opened.fd, &st) == 0 {
+            identities.append((st.st_dev, st.st_ino))
+        }
+        opened.close()
+    }
+    let refusal = "as root, a key file is written only under one of the policy's KeyFileRoots (\(roots.joined(separator: ", "))), and \(path) is not; nothing was written"
+    var current = dup(folder.fd)
+    guard current >= 0 else {
+        throw CLIError("failed to examine the folder of \(path): \(String(cString: strerror(errno)))")
+    }
+    defer { close(current) }
+    for _ in 0..<Int(MAXPATHLEN) {
+        var st = stat()
+        guard fstat(current, &st) == 0 else {
+            throw CLIError("failed to examine the folders above \(path): \(String(cString: strerror(errno)))")
+        }
+        if identities.contains(where: { $0.dev == st.st_dev && $0.ino == st.st_ino }) {
+            return
+        }
+        let parent = openat(current, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else {
+            throw CLIError("failed to examine the folders above \(path): \(String(cString: strerror(errno)))")
+        }
+        var parentInfo = stat()
+        guard fstat(parent, &parentInfo) == 0 else {
+            close(parent)
+            throw CLIError("failed to examine the folders above \(path): \(String(cString: strerror(errno)))")
+        }
+        if parentInfo.st_dev == st.st_dev && parentInfo.st_ino == st.st_ino {
+            close(parent)
+            throw CLIError(refusal) // reached "/" without meeting a root
+        }
+        close(current)
+        current = parent
+    }
+    throw CLIError(refusal)
 }
 
 // Where a wrapped key file is never written, whoever asks: the places that
@@ -2933,6 +3018,7 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     try refuseParentReferencesAsRoot(spelledArgs.keyFilePath)
     let keyFolder = try openRealFolder(spelledArgs.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
+    try requireKeyFileRootAsRoot(keyFolder, display: spelledArgs.keyFilePath, policy: policy)
 
     // Fast, friendly pre-check: fail before ever touching the Secure
     // Enclave/Keychain if the output path obviously already exists,
@@ -3044,16 +3130,29 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         throw CLIError("fingerprint mismatch for service \"\(args.serviceName)\": the KEK in the keychain is \(hexString(usedFingerprint)), but \(args.keyFilePath) was wrapped under \(hexString(replaced)); nothing was written -- the DEK was NOT committed to that key. If the service's KEK was deliberately replaced, pass --fingerprint with the new KEK's value as printed by provision")
     }
 
-    try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
+    // A failure after the new file took the name still leaves the key
+    // written: the envelope is committed all the same, and the failure
+    // reported after (security review C2).
+    var publishedWarning: PublishedWithWarning?
+    do {
+        try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
+    } catch let warning as PublishedWithWarning {
+        publishedWarning = warning
+    }
 
     // The key file is in place: record the envelope as delivered, so it is
     // refused if it arrives again.
+    var committed = false
     if let handle = pending {
         pending = nil
         let rc = hkdfguardDeliveryCommit(handle)
         guard rc == HKDFGuardStatus.success.rawValue else {
-            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
+            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath)\(publishedWarning.map { " (\($0))" } ?? ""), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
         }
+        committed = true
+    }
+    if let publishedWarning {
+        throw CLIError(committed ? "\(publishedWarning); the envelope was recorded as delivered" : publishedWarning.description)
     }
 
     // The Linux tool's wording for who can read it.
@@ -3098,6 +3197,7 @@ func runRewrap(_ args: RewrapArgs) throws {
     try refuseParentReferencesAsRoot(args.keyFilePath)
     let keyFolder = try openRealFolder(args.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
+    try requireKeyFileRootAsRoot(keyFolder, display: args.keyFilePath, policy: policy)
     try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
     guard let existing = try openReplaceableKeyFile(keyFolder, display: args.keyFilePath) else {
         throw CLIError("\(args.keyFilePath): ERR_FILE_NOT_FOUND: \(describeStatus(-32))")
@@ -3157,6 +3257,10 @@ func runRewrap(_ args: RewrapArgs) throws {
     // only once the file is replaced, 2005 naming it otherwise.
     do {
         try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: new, force: true, group: nil, replacing: old)
+    } catch let warning as PublishedWithWarning {
+        // Replaced, then something after failed: still a replacement (C2).
+        _ = hkdfguardRewrapReplaced(service, old, new, args.keyFilePath)
+        throw CLIError(warning.description)
     } catch {
         _ = hkdfguardRewrapNotReplaced(service, HKDFGuardStatus.fileIO.rawValue, args.keyFilePath)
         throw error
@@ -3572,8 +3676,6 @@ func runDecrypt(_ args: DecryptArgs) throws {
         rendered.bytes[plaintext.count] = 0x0A
         renderedLength = plaintext.count + 1
     }
-    // A closed pipe is a failed write (EPIPE, exit 1), not a silent SIGPIPE.
-    signal(SIGPIPE, SIG_IGN)
     try writeAll(
         fd: STDOUT_FILENO,
         bytes: UnsafeBufferPointer(rebasing: rendered.bytes.bindMemory(to: UInt8.self)[0..<renderedLength]),
@@ -3598,12 +3700,20 @@ func runOrExit(_ body: () throws -> Void) -> Never {
 // A write past RLIMIT_FSIZE fails with EFBIG instead of killing the process,
 // so writeWrappedKeyFile still removes the temporary file it created.
 signal(SIGXFSZ, SIG_IGN)
+// A closed pipe -- stdout to a `head` that has exited, a system job's DEK
+// channel whose reader died -- is a failed write (EPIPE, exit 1) that the
+// caller reports and cleans up after, never a silent SIGPIPE death
+// (security review C7).
+signal(SIGPIPE, SIG_IGN)
 
-// As root, before any library function is called: this executable and the
-// libhkdfguard it loaded must be root's and writable by root alone, whatever
-// the command. Otherwise whoever can write either file -- a build tree the
-// executable's rpath still points into, say -- runs their code as root the
-// next time an administrator uses `sudo hkdfguard`. (The system job checks
+// As root, before any library function is called: this executable, the
+// libhkdfguard it loaded and every other non-system image must be root's and
+// writable by root alone, whatever the command. Otherwise whoever can write
+// one -- a build tree the executable's rpath still points into, say -- has
+// their code used as root the next time an administrator runs `sudo
+// hkdfguard`. This runs after dyld loaded those images, so their
+// initializers have already run: it refuses to go on with them, it does
+// not keep them from loading (see rootOwnedSelf). (The system job checks
 // the same again before it hands the executable to launchd.)
 if geteuid() == 0 {
     do {

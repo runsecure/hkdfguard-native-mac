@@ -136,6 +136,55 @@ struct HkdfGuardMachineScopeTests {
         #expect(classical["kekSuite"] as? String == "P-256")
     }
 
+    /// Security review C1: `KeyFileRoots`, the folders the command-line
+    /// tool may write key files under as root. Validated strictly; reported
+    /// in the policy JSON only when set.
+    @Test func keyFileRootsAreValidatedAndReportedOnlyWhenSet() throws {
+        func roots(_ value: Any) -> [String]? {
+            guard case .loaded(let policy) = parseMachinePolicy(["KeyFileRoots": value], source: "p") else { return nil }
+            return policy.keyFileRoots
+        }
+        guard case .loaded(let unset) = parseMachinePolicy([:], source: "p") else {
+            Issue.record("an empty policy did not load")
+            return
+        }
+        #expect(unset.keyFileRoots == nil)
+        #expect(roots(["/Library/Application Support/Orders"]) == ["/Library/Application Support/Orders"])
+        #expect(roots(["/opt/app/keys/", "//srv//keys"]) == ["/opt/app/keys", "/srv/keys"], "trailing and doubled slashes dropped")
+
+        let tooMany = (0...keyFileRootsMaxCount).map { "/k/\($0)" }
+        let cases: [(Any, String)] = [
+            ([String](), "an array of 1 to"),
+            ("/opt/keys", "an array of 1 to"),
+            (tooMany, "an array of 1 to"),
+            ([7], "must hold strings"),
+            (["opt/keys"], "not an absolute folder path"),
+            (["/"], "anywhere"),
+            (["///"], "anywhere"),
+            (["/opt/../etc"], "\"..\""),
+            (["/opt/./keys"], "\"..\""),
+            (["/opt/keys", "/opt/keys/"], "twice"),
+            (["/" + String(repeating: "a", count: Int(PATH_MAX))], "not an absolute folder path"),
+        ]
+        for (value, expected) in cases {
+            guard case .invalid(let reason) = parseMachinePolicy(["KeyFileRoots": value], source: "p") else {
+                Issue.record("accepted KeyFileRoots \(value)")
+                continue
+            }
+            #expect(reason.contains(expected), "\(value): \(reason)")
+        }
+
+        func json(_ load: PolicyLoad) throws -> [String: Any] {
+            let data = try #require(Self.with(load) { machinePolicyJSON() })
+            return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        #expect(try json(.none)["keyFileRoots"] == nil)
+        #expect(try json(.loaded(unset))["keyFileRoots"] == nil)
+        var set = unset
+        set.keyFileRoots = ["/opt/keys", "/srv/keys"]
+        #expect(try json(.loaded(set))["keyFileRoots"] as? [String] == ["/opt/keys", "/srv/keys"])
+    }
+
     @Test func thePolicyJSONReportsTheSessionSettingsAndTheAgeLimitsOnlyWhenSet() throws {
         func session(_ load: PolicyLoad) throws -> [String: Any] {
             let data = try #require(Self.with(load) { machinePolicyJSON() })

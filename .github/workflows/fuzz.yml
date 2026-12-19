@@ -10,13 +10,24 @@
 #     shows on the Actions tab;
 #   - for a finding, a code scanning alert (Security tab, tool
 #     "hkdfguard-fuzz", on the branch that was fuzzed): what failed, the
-#     input that did it, and the end of the fuzzer's log.
+#     input that did it, and the end of the fuzzer's log;
+#   - and a second copy of the same, kept 90 days as the artifact
+#     fuzz-finding-<target>-<run id>, encrypted (S/MIME, AES-256) to two
+#     certificates in .github/fuzz-findings/: the maintainer's
+#     (maintainer.pem), whose key never leaves the maintainer, and the
+#     report job's (ci.pem), whose key is the FUZZ_FINDINGS_CI_KEY secret of
+#     the fuzz-report environment. See fuzz/README.md for making them.
 #
 # A run's log, summary and artifacts can be read by everyone who can see
 # the repository, and a finding's input is a reproducer for whatever it
-# found. So the first two say only *that* a target failed, no artifact is
-# kept, and everything else goes into the alert, which only people with
-# write access can read. The alert is the only copy.
+# found. So the first two say only *that* a target failed, the only
+# artifact is encrypted, and everything else goes into the alert, which
+# only people with write access can read.
+#
+# The fuzz jobs run the fuzzed branch's code, so they hold no secret and
+# no write permission (security review B8): the report job, which runs no
+# code from that branch, alone holds security-events: write and the key
+# that opens the finding.
 #
 # The fuzz build needs no Secure Enclave and no keychain (its KEKs are
 # software keys in memory: fuzz/Sources/Support/FuzzKEKStore.swift), so a
@@ -40,7 +51,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write # to upload a finding as a code scanning alert
 
 concurrency:
   group: fuzz
@@ -84,6 +94,26 @@ jobs:
           ref: ${{ inputs.ref || 'develop' }}
           persist-credentials: false
 
+      # The certificates a finding is encrypted to, from this workflow's own
+      # commit (the default branch), not from the branch being fuzzed. A
+      # night with nowhere to send a finding fails here, before fuzzing,
+      # rather than lose one.
+      - name: Check out the finding certificates
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .finding-certificates
+          sparse-checkout: .github/fuzz-findings
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check the finding certificates
+        run: |
+          for cert in ci maintainer; do
+            pem=".finding-certificates/.github/fuzz-findings/$cert.pem"
+            [ -f "$pem" ] && openssl x509 -in "$pem" -noout -checkend 0 >/dev/null \
+              || { echo "::error::$pem is missing or expired; a finding would have nowhere to go (see fuzz/README.md, \"Where a finding goes\")"; exit 1; }
+          done
+
       # libFuzzer, built from LLVM's source at the commit
       # fuzz/build-libfuzzer.sh names, with this Xcode's clang.
       - name: Restore libFuzzer
@@ -121,15 +151,103 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           fuzz/campaign.sh "$TARGET" "$SECONDS_PER_TARGET"
 
-      # A finding: its details, to the Security tab and nowhere else. One
-      # category per distinct finding (fuzz/finding_sarif.py), so an alert
-      # is never closed or replaced by a later upload: a person dismisses
-      # it, once the input no longer reproduces.
-      - name: Report the finding to code scanning
+      # A finding: the SARIF, the inputs and where they came from, encrypted
+      # to both certificates. Only this ciphertext leaves the job.
+      - name: Encrypt the finding
         if: failure() && steps.fuzz.outputs.sarif != ''
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        env:
+          TARGET: ${{ matrix.target }}
+          SARIF: ${{ steps.fuzz.outputs.sarif }}
+          CATEGORY: ${{ steps.fuzz.outputs.category }}
+          FINDING_REF: ${{ steps.fuzz.outputs.ref }}
+          FINDING_SHA: ${{ steps.fuzz.outputs.sha }}
+        run: |
+          umask 077
+          bundle="$RUNNER_TEMP/finding"
+          mkdir -p "$bundle"
+          cp "$SARIF" "$bundle/finding.sarif"
+          cp -R "fuzz/artifacts/$TARGET" "$bundle/inputs"
+          printf 'category=%s\nref=%s\nsha=%s\ntarget=%s\n' "$CATEGORY" "$FINDING_REF" "$FINDING_SHA" "$TARGET" > "$bundle/finding.env"
+          tar -C "$bundle" -cf "$RUNNER_TEMP/finding.tar" .
+          mkdir -p "$RUNNER_TEMP/out"
+          certs=.finding-certificates/.github/fuzz-findings
+          openssl smime -encrypt -binary -aes256 -in "$RUNNER_TEMP/finding.tar" -outform DER \
+            -out "$RUNNER_TEMP/out/finding.p7m" "$certs/ci.pem" "$certs/maintainer.pem"
+          rm -rf "$bundle" "$RUNNER_TEMP/finding.tar"
+
+      - name: Keep the encrypted finding
+        if: failure() && steps.fuzz.outputs.sarif != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          sarif_file: ${{ steps.fuzz.outputs.sarif }}
-          category: ${{ steps.fuzz.outputs.category }}
-          ref: ${{ steps.fuzz.outputs.ref }}
-          sha: ${{ steps.fuzz.outputs.sha }}
+          name: fuzz-finding-${{ matrix.target }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/out/finding.p7m
+          if-no-files-found: error
+          retention-days: 90
+
+  # Each finding to code scanning. One category per distinct finding
+  # (fuzz/finding_sarif.py), so an alert is never closed or replaced by a
+  # later upload: a person dismisses it, once the input no longer
+  # reproduces. Runs nothing from the fuzzed branch: it decrypts, checks
+  # and uploads.
+  report:
+    name: Report findings
+    needs: fuzz
+    if: always() && needs.fuzz.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: fuzz-report
+    permissions:
+      actions: read
+      security-events: write
+    steps:
+      - name: Download the encrypted findings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-finding-*-${{ github.run_id }}
+          path: findings
+        continue-on-error: true # a failure without a finding (a build break) leaves none
+
+      - name: Decrypt and upload each finding
+        env:
+          FUZZ_FINDINGS_CI_KEY: ${{ secrets.FUZZ_FINDINGS_CI_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(findings/*/finding.p7m)
+          [ ${#files[@]} -gt 0 ] || { echo "no finding to report (a target failed without one: see its job)"; exit 0; }
+          [ -n "$FUZZ_FINDINGS_CI_KEY" ] || { echo "::error::FUZZ_FINDINGS_CI_KEY is not set in the fuzz-report environment; the findings are in the encrypted artifacts only"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/ci.key"
+          printf '%s\n' "$FUZZ_FINDINGS_CI_KEY" > "$key"
+          trap 'rm -rf "$key" "$RUNNER_TEMP/finding"' EXIT
+          for p7m in "${files[@]}"; do
+            work="$RUNNER_TEMP/finding"
+            rm -rf "$work"; mkdir -p "$work"
+            openssl smime -decrypt -binary -inform DER -in "$p7m" -inkey "$key" -out "$work/finding.tar"
+            tar -C "$work" -xf "$work/finding.tar" ./finding.sarif ./finding.env
+            # finding.env came from the fuzzed branch's job: read as data,
+            # each value checked for the form it must have, never sourced.
+            category="$(sed -n 's/^category=//p' "$work/finding.env")"
+            ref="$(sed -n 's/^ref=//p' "$work/finding.env")"
+            sha="$(sed -n 's/^sha=//p' "$work/finding.env")"
+            [[ "$category" =~ ^fuzz-[a-z_]+-[0-9a-f]{16}$ ]] || { echo "::error::$p7m: unexpected category"; exit 1; }
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$p7m: unexpected commit"; exit 1; }
+            [[ "$ref" =~ ^refs/(heads|tags)/[A-Za-z0-9._/-]+$ ]] || { echo "::error::$p7m: unexpected ref"; exit 1; }
+            # The category as upload-sarif records it: the run's automation id.
+            python3 -I - "$work/finding.sarif" "$category" <<'PY'
+          import json, sys
+          path, category = sys.argv[1], sys.argv[2]
+          with open(path) as f:
+              sarif = json.load(f)
+          for run in sarif["runs"]:
+              run["automationDetails"] = {"id": category + "/"}
+          with open(path, "w") as f:
+              json.dump(sarif, f)
+          PY
+            gzip -c "$work/finding.sarif" | base64 -w0 > "$work/sarif.b64"
+            jq -n --arg commit_sha "$sha" --arg ref "$ref" --rawfile sarif "$work/sarif.b64" \
+              '{commit_sha: $commit_sha, ref: $ref, sarif: $sarif, tool_name: "hkdfguard-fuzz"}' \
+              | gh api --method POST "repos/$GITHUB_REPOSITORY/code-scanning/sarifs" --input - >/dev/null
+            echo "uploaded one finding ($category)"
+          done

@@ -342,35 +342,41 @@ func removeDeliveryKeysAfterRetire(service: String) throws {
 // MARK: - delivery-key
 
 // Checked before a key is made, so a path that cannot be written costs
-// nothing: the name must be free.
+// nothing: the name must be free. The folder is reached as `wrap` reaches
+// its key file's (openRealFolder): no symbolic link above it but macOS's own
+// root-owned ones (security review C4).
 func requireFreeOutputPath(_ path: String, flag: String) throws {
+    let folder = try openRealFolder(path, what: flag)
+    defer { folder.close() }
     var st = stat()
-    if lstat(path, &st) == 0 {
+    if fstatat(folder.fd, folder.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 {
         throw CLIError("\(flag): \(path) already exists; a public key file is never replaced")
     }
     guard errno == ENOENT else {
         throw CLIError("\(flag): cannot examine \(path): \(String(cString: strerror(errno)))")
     }
-    let folder = (path as NSString).deletingLastPathComponent
-    var folderInfo = stat()
-    guard stat(folder.isEmpty ? "." : folder, &folderInfo) == 0, folderInfo.st_mode & S_IFMT == S_IFDIR else {
-        throw CLIError("\(flag): the folder of \(path) does not exist")
-    }
 }
 
-// Writes a public key file: mode 0644, never replacing a file.
+// Writes a public key file: mode 0644, never replacing a file. Created and,
+// if not written in full, removed within the checked folder (openat,
+// unlinkIfStillSame), so a folder swapped for a link meanwhile redirects
+// neither.
 func writePublicKeyFile(_ path: String, bytes: [UInt8], flag: String) throws {
+    let folder = try openRealFolder(path, what: flag)
+    defer { folder.close() }
     // O_EXCL: a file that appeared since requireFreeOutputPath looked is
     // never replaced ("File exists").
-    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+    let fd = openat(folder.fd, folder.leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
     guard fd >= 0 else {
         throw CLIError("\(flag): failed to create \(path): \(String(cString: strerror(errno)))")
     }
-    // A file that was not written in full is removed: no partial key is left.
+    // A file that was not written in full is removed: no partial key is
+    // left. Only while the name is still this file: one someone put there
+    // since is left alone.
     var written = false
     defer {
+        if !written { _ = unlinkIfStillSame(folder, fd: fd) }
         close(fd)
-        if !written { unlink(path) }
     }
     // 0644 whatever the umask. On a file this process has just created this
     // does not fail; were it to, the file would keep the stricter mode the

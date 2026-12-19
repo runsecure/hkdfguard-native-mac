@@ -6,18 +6,24 @@
 # to a GitHub Release.
 #
 #   push a tag vX.Y.Z   tests, builds, signs, notarizes, and publishes the
-#                       Release. The tag must equal v<MARKETING_VERSION> and
-#                       point at a commit on main.
-#   run by hand         the same build, uploaded only as a workflow artifact
-#                       (no tag, no Release) -- to check the signing setup.
-#                       Only from a commit on main. The package is as signed
-#                       and notarized as a release, so the artifact is named
-#                       DRY-RUN and deleted after a day.
+#                       Release. The tag must equal v<MARKETING_VERSION>,
+#                       point at a commit on main, and be signed by a key in
+#                       main's .github/release-signers.
+#   run by hand         the same build, to check the signing setup. Only from
+#                       a commit on main. The package never leaves the
+#                       runner: only a report of its signature, notarization
+#                       and checksum is uploaded (security review B3).
+#
+# Two jobs (security review B4): `build` holds the signing secrets and may
+# only read the repository; `publish` holds no secret, and alone may write
+# the Release and its provenance attestation (B7).
 #
 # The signing credentials are secrets of the `release` environment, never of
 # the repository, so only a job that names that environment can read them;
 # protect the environment with required reviewers and restrict it to v* tags
-# (see README.md, "Continuous integration").
+# (see README.md, "Continuous integration"). Turn on immutable releases
+# (Settings > General > Releases) so a published Release's tag and package
+# can't be changed.
 name: Release
 
 on:
@@ -48,14 +54,17 @@ jobs:
     secrets:
       LINUX_REPO_TOKEN: ${{ secrets.LINUX_REPO_TOKEN }}
 
-  release:
-    name: Build, sign, notarize, publish
+  build:
+    name: Build, sign, notarize
     needs: test
     runs-on: macos-26
     timeout-minutes: 90
     environment: release
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      package: ${{ steps.pkg.outputs.name }}
+      sha256: ${{ steps.pkg.outputs.sha256 }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,6 +88,22 @@ jobs:
             | sed 's/DYLIB_CURRENT_VERSION = //; s/;//' | sort -u)"
           [ "$dylib_versions" = "$versions" ] \
             || { echo "::error::DYLIB_CURRENT_VERSION ($(tr '\n' ' ' <<<"$dylib_versions")) must equal MARKETING_VERSION $versions"; exit 1; }
+
+      # Signed by a key main lists (security review B7). The tag is fetched
+      # again as itself: checkout can leave it as a plain ref without its
+      # signature. The allowed signers come from main, so a tag can't bring
+      # its own.
+      - name: Check the tag's signature
+        if: github.ref_type == 'tag'
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag ] \
+            || { echo "::error::$GITHUB_REF_NAME is not an annotated, signed tag"; exit 1; }
+          git show origin/main:.github/release-signers > "$RUNNER_TEMP/release-signers" \
+            || { echo "::error::main has no .github/release-signers"; exit 1; }
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" \
+            verify-tag "$GITHUB_REF_NAME" \
+            || { echo "::error::$GITHUB_REF_NAME is not signed by a key in main's .github/release-signers"; exit 1; }
 
       # For a manual run as well as a tag: whatever this job signs and
       # notarizes installs like a release, so it is only ever built from main.
@@ -108,7 +133,9 @@ jobs:
           import() {
             local p12="$RUNNER_TEMP/import.p12"
             printf '%s' "$1" | base64 --decode > "$p12"
-            security import "$p12" -k "$keychain" -f pkcs12 -P "$SIGNING_P12_PASSWORD" \
+            # -x: the private keys can be used, never exported, while the
+            # keychain is unlocked (security review B4, V6).
+            security import "$p12" -k "$keychain" -f pkcs12 -P "$SIGNING_P12_PASSWORD" -x \
               -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/xcodebuild
             rm -f "$p12"
           }
@@ -180,27 +207,113 @@ jobs:
         run: |
           pkg="$(ls dist/hkdfguard-native-macos-*-osx-arm64.pkg | grep -v -e '-UNSIGNED' | head -n 1)"
           [ -f "$pkg" ] && [ -f "$pkg.sha256" ] || { echo "::error::no signed package in dist/"; exit 1; }
-          echo "path=$pkg" >> "$GITHUB_OUTPUT"
+          sha256="$(shasum -a 256 "$pkg" | awk '{print $1}')"
+          grep -q "^$sha256 " "$pkg.sha256" || { echo "::error::$pkg does not match $pkg.sha256"; exit 1; }
+          {
+            echo "path=$pkg"
+            echo "name=$(basename "$pkg")"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
           cat "$pkg.sha256"
 
-      # A manual run's package is real -- signed, notarized, with the current
-      # version number -- but is not a release: the artifact says so in its
-      # name and is kept one day, long enough to inspect it.
-      - name: Upload the package
+      # A tag's package goes to the publish job, which checks it against the
+      # checksum above.
+      - name: Hand the package to the publish job
+        if: github.ref_type == 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ github.ref_type == 'tag' && 'hkdfguard-native-macos-osx-arm64' || format('DRY-RUN-not-a-release-hkdfguard-native-macos-osx-arm64-{0}', github.sha) }}
-          path: |
-            ${{ steps.pkg.outputs.path }}
-            ${{ steps.pkg.outputs.path }}.sha256
+          name: hkdfguard-native-macos-osx-arm64
+          path: ${{ steps.pkg.outputs.path }}
           if-no-files-found: error
-          retention-days: ${{ github.ref_type == 'tag' && 30 || 1 }}
+          retention-days: 7
+
+      # A manual run's package is real -- signed, notarized, with the current
+      # version number -- but is not a release, so it stays on this runner:
+      # only what it would have been is uploaded (security review B3).
+      - name: Report the dry run
+        if: github.ref_type != 'tag'
+        env:
+          PKG: ${{ steps.pkg.outputs.path }}
+        run: |
+          report="$RUNNER_TEMP/DRY-RUN-report.txt"
+          {
+            echo "DRY RUN -- not a release. Built from $GITHUB_SHA by run $GITHUB_RUN_ID."
+            echo "The package itself was not uploaded."
+            echo
+            echo "== SHA-256"; cat "$PKG.sha256"
+            echo; echo "== pkgutil --check-signature"; pkgutil --check-signature "$PKG" 2>&1 || true
+            echo; echo "== spctl --assess --type install"; spctl --assess -vv --type install "$PKG" 2>&1 || true
+            echo; echo "== stapler validate"; xcrun stapler validate "$PKG" 2>&1 || true
+            echo; echo "== payload"; pkgutil --payload-files "$PKG" 2>&1 || true
+          } > "$report"
+          cat "$report"
+      - name: Upload the dry-run report
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DRY-RUN-report-${{ github.sha }}
+          path: ${{ runner.temp }}/DRY-RUN-report.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/import.p12" "$RUNNER_TEMP/app.provisionprofile"
+          if [ -n "${PROVISIONING_PROFILE_PATH:-}" ]; then
+            rm -f "$PROVISIONING_PROFILE_PATH"
+          fi
+
+  # No secret and no runner with signing material: it takes the package the
+  # build job made, checks it against the checksum that job computed,
+  # records its provenance, and publishes it.
+  publish:
+    name: Attest and publish
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write     # the Release
+      id-token: write     # the Sigstore certificate for the attestation
+      attestations: write # storing the attestation
+    steps:
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hkdfguard-native-macos-osx-arm64
+          path: package
+
+      - name: Check the package
+        id: pkg
+        env:
+          NAME: ${{ needs.build.outputs.package }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          [[ "$NAME" =~ ^hkdfguard-native-macos-[0-9]+\.[0-9]+\.[0-9]+-osx-arm64\.pkg$ ]] \
+            || { echo "::error::unexpected package name: $NAME"; exit 1; }
+          pkg="package/$NAME"
+          [ -f "$pkg" ] || { echo "::error::$NAME was not handed over"; exit 1; }
+          echo "$SHA256  $pkg" | sha256sum -c - \
+            || { echo "::error::$NAME is not the package the build job made"; exit 1; }
+          printf '%s  %s\n' "$SHA256" "$NAME" > "$pkg.sha256"
+          echo "path=$pkg" >> "$GITHUB_OUTPUT"
+
+      # SLSA build provenance for the package, signed through Sigstore and
+      # kept by GitHub: `gh attestation verify <pkg> --repo <owner/repo>`
+      # shows which workflow run, commit and tag made it (security review B7).
+      - name: Attest the package's provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.pkg.outputs.path }}
 
       # The checksum goes in the release notes -- outside the asset, so
       # replacing the package cannot also replace the value it is checked
       # against (see README.md, "Publishing a release").
       - name: Publish the GitHub Release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           PKG: ${{ steps.pkg.outputs.path }}
@@ -214,20 +327,10 @@ jobs:
             echo '```'
             echo
             echo "Built by GitHub Actions run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID from $GITHUB_SHA."
+            echo "Provenance: \`gh attestation verify $(basename "$PKG") --repo $GITHUB_REPOSITORY\`."
           } > "$RUNNER_TEMP/release-notes.md"
           gh release create "$GITHUB_REF_NAME" "$PKG" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
-
-      - name: Remove signing material
-        if: always()
-        run: |
-          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
-            security delete-keychain "$SIGNING_KEYCHAIN" || true
-          fi
-          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/import.p12" "$RUNNER_TEMP/app.provisionprofile"
-          if [ -n "${PROVISIONING_PROFILE_PATH:-}" ]; then
-            rm -f "$PROVISIONING_PROFILE_PATH"
-          fi

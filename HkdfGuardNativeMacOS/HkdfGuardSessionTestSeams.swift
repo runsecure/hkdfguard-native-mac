@@ -10,6 +10,16 @@
 //  symbols for it.
 //
 
+// build-dist.sh builds what ships with HKDFGUARD_RELEASE_BUILD set. Every
+// test seam in the library is behind DEBUG, HKDFGUARD_FUZZING or
+// HKDFGUARD_BENCH, and xcodebuild takes build settings from the
+// environment -- an OTHER_SWIFT_FLAGS of -DDEBUG would compile them into a
+// Release dylib (security review B5, V5). So a release build that meets
+// any of them stops here rather than ship them.
+#if HKDFGUARD_RELEASE_BUILD && (DEBUG || HKDFGUARD_FUZZING || HKDFGUARD_BENCH)
+#error("HKDFGUARD_RELEASE_BUILD with DEBUG, HKDFGUARD_FUZZING or HKDFGUARD_BENCH: a release build would ship the test seams")
+#endif
+
 #if DEBUG || HKDFGUARD_FUZZING
 
 import Foundation

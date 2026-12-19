@@ -1228,6 +1228,11 @@ struct HkdfGuardDeliveryCheckTests {
         }
         // Exported, defined symbols, one name a line (both architectures of a universal build).
         let exported = Set(try nm(["-gUj"]).split(separator: "\n").map(String.init))
+        // Exactly the checked-in list build-dist.sh enforces (security review B6).
+        let listed = try String(contentsOf: DeliveryVectorFile.macRoot.appendingPathComponent("HkdfGuardNativeMacOS/libhkdfguard.exports"), encoding: .utf8)
+        let expected = Set(listed.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") })
+        #expect(exported.subtracting(expected).isEmpty, "exported but not in libhkdfguard.exports: \(exported.subtracting(expected).sorted())")
+        #expect(expected.subtracting(exported).isEmpty, "in libhkdfguard.exports but not exported: \(expected.subtracting(exported).sorted())")
         let header = try String(contentsOf: DeliveryVectorFile.macRoot.appendingPathComponent("HkdfGuardNativeMacOS/hkdfguard.h"), encoding: .utf8)
         let cFunctions = Set(exported.filter { $0.hasPrefix("_hkdfguard_") })
         #expect(!cFunctions.isEmpty)
@@ -1238,7 +1243,7 @@ struct HkdfGuardDeliveryCheckTests {
         let entryPoints = Set(exported.filter { $0.hasPrefix("_hkdfguard.") })
         #expect(entryPoints == Set(["plaintext_allowed", "key_create", "key_rotate", "key_retire", "key_show", "remove_service",
                                     "wrap_envelope", "commit", "abandon", "detail"].map { "_hkdfguard.delivery.\($0)" }
-                                   + ["_hkdfguard.rewrap.key_file", "_hkdfguard.rewrap.replaced"]))
+                                   + ["_hkdfguard.rewrap.key_file", "_hkdfguard.rewrap.replaced", "_hkdfguard.rewrap.not_replaced"]))
         #expect(!header.contains("hkdfguard.delivery") && !header.contains("hkdfguard_delivery") && !header.contains("wrap_envelope"),
                 "the header declares a delivery function")
         #expect(!header.contains("hkdfguard.rewrap"), "the header declares the command-line tool's rewrap entry points")

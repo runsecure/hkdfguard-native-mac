@@ -58,6 +58,50 @@ struct MachinePolicy: Equatable {
     var suites = SuitePolicy()
     var sessions = SessionPolicy()
     var delivery = DeliveryPolicy()
+    /// `KeyFileRoots`: the folders under which the command-line tool, run
+    /// as root, may write a wrapped key file (security review C1). nil: not
+    /// set, and a production-mode policy then lets root write none. The
+    /// library itself never writes key files; it only validates the
+    /// setting and reports it (`hkdfguard_machine_policy`).
+    var keyFileRoots: [String]? = nil
+}
+
+/// The most folders `KeyFileRoots` may name.
+let keyFileRootsMaxCount = 32
+
+/// Validates `KeyFileRoots`: a non-empty array of at most 32 absolute
+/// folder paths, each without "." or ".." components, not "/" itself, at
+/// most PATH_MAX bytes, none twice. Trailing slashes are dropped. Whether a
+/// folder exists is the tool's question when it writes, not the policy's.
+func parseKeyFileRoots(_ raw: Any?) throws -> [String]? {
+    guard let raw else {
+        return nil
+    }
+    guard let paths = raw as? [Any], !paths.isEmpty, paths.count <= keyFileRootsMaxCount else {
+        throw PolicyError(reason: "KeyFileRoots must be an array of 1 to \(keyFileRootsMaxCount) folder paths")
+    }
+    var roots: [String] = []
+    for entry in paths {
+        guard let path = entry as? String else {
+            throw PolicyError(reason: "KeyFileRoots must hold strings (folder paths)")
+        }
+        let parts = path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+        guard path.hasPrefix("/"), path.utf8.count < Int(PATH_MAX), !path.utf8.contains(0) else {
+            throw PolicyError(reason: "KeyFileRoots: \"\(path)\" is not an absolute folder path")
+        }
+        guard !parts.isEmpty else {
+            throw PolicyError(reason: "KeyFileRoots: \"/\" would let root write a key file anywhere; name the folders key files belong in")
+        }
+        guard !parts.contains("."), !parts.contains("..") else {
+            throw PolicyError(reason: "KeyFileRoots: \"\(path)\" contains \".\" or \"..\"; give the folder's path without them")
+        }
+        let normalized = "/" + parts.joined(separator: "/")
+        guard !roots.contains(normalized) else {
+            throw PolicyError(reason: "KeyFileRoots names \"\(normalized)\" twice")
+        }
+        roots.append(normalized)
+    }
+    return roots
 }
 
 /// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6): who may sign
@@ -328,7 +372,7 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             "SessionMaxSessions", "SessionRequireLockedMemory", "SessionMaxWrappedSessions",
             "PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds",
             "DeliveryMaxEnvelopeLifetimeSeconds", "DeliveryClockSkewSeconds", "DeliveryRequireSigned",
-            "DeliveryPinnedSigners",
+            "DeliveryPinnedSigners", "KeyFileRoots",
         ]
         if let unknown = Set(values.keys).subtracting(known).sorted().first {
             throw PolicyError(reason: "unknown setting \"\(unknown)\"")
@@ -381,7 +425,8 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             machineServices: services,
             suites: suites,
             sessions: try parseSessionPolicy(values),
-            delivery: try parseDeliveryPolicy(values, machineServices: Set(services.keys))))
+            delivery: try parseDeliveryPolicy(values, machineServices: Set(services.keys)),
+            keyFileRoots: try parseKeyFileRoots(values["KeyFileRoots"])))
     } catch let error as PolicyError {
         return .invalid("\(source): \(error.reason)")
     } catch {
