@@ -1,6 +1,13 @@
 #!/bin/sh
 # postinstall for com.hkdfguard.native. Runs as root after the payload is
-# in place. Its only job is the PATH symlink:
+# in place. It creates the default folder for key files,
+#
+#   /Library/Application Support/HkdfGuard/keys   root:wheel 0755
+#
+# (the library reads key files only from the policy's KeyFileRoots, by
+# default this folder), only if nothing is there: an existing one is left as
+# it is, as Linux's packages leave /var/lib/hkdfguard/keys. And it makes the
+# PATH symlink:
 #
 #   /usr/local/bin/hkdfguard
 #       -> /Library/Application Support/HkdfGuard/v1/hkdfguard
@@ -45,6 +52,15 @@ has_allow_acl() {
     acl_listing="$(ls -lde "$1" 2>/dev/null)" || return 0
     printf '%s\n' "$acl_listing" | grep -qE '^ *[0-9]+: .* allow '
 }
+
+keys_dir="$volume/Library/Application Support/HkdfGuard/keys"
+if [ ! -e "$keys_dir" ] && [ ! -L "$keys_dir" ]; then
+    if mkdir -m 0755 "$keys_dir" && chown root:wheel "$keys_dir"; then
+        log "created $keys_dir (root:wheel 0755): make a folder per service in it for its key files"
+    else
+        log "could not create $keys_dir; create it, root:wheel 0755, before writing key files there"
+    fi
+fi
 
 if [ ! -x "$volume$cli" ]; then
     log "$volume$cli is missing; no PATH symlink"

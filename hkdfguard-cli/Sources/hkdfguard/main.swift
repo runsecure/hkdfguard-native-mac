@@ -340,6 +340,7 @@ let statusDescriptions: [Int32: String] = [
     -37:  "the key file appears to hold an UNWRAPPED DEK -- treat it as exposed", // ERR_FILE_PLAINTEXT_KEY
     -38:  "the key file is not a well-formed wrapped DEK", // ERR_FILE_MALFORMED
     -39:  "the key file is a symbolic link, owned by another user, or writable by group or others", // ERR_FILE_UNTRUSTED
+    -40:  "the key file is not under a folder key files may be in (the policy's KeyFileRoots; by default /Library/Application Support/HkdfGuard/keys, and ~/.hkdfguard in development mode)", // ERR_FILE_OUTSIDE_ROOTS
     -96:  "failed to set up access control for a new key", // ERR_MAC_ACCESS_CONTROL_CREATION_FAILED
     -97:  "the Secure Enclave refused to generate a new key", // ERR_MAC_KEY_GENERATION_FAILED
     -98:  "failed to persist the newly generated key to the keychain", // ERR_MAC_KEYCHAIN_WRITE_FAILED
@@ -396,6 +397,7 @@ let statusNames: [Int32: String] = [
     -37:  "ERR_FILE_PLAINTEXT_KEY",
     -38:  "ERR_FILE_MALFORMED",
     -39:  "ERR_FILE_UNTRUSTED",
+    -40:  "ERR_FILE_OUTSIDE_ROOTS",
     -96:  "ERR_MAC_ACCESS_CONTROL_CREATION_FAILED",
     -97:  "ERR_MAC_KEY_GENERATION_FAILED",
     -98:  "ERR_MAC_KEYCHAIN_WRITE_FAILED",
@@ -2840,27 +2842,24 @@ func refuseParentReferencesAsRoot(_ path: String) throws {
     throw CLIError("--key-file-path \(path) contains \"..\"; as root, give the path without it")
 }
 
-// As root, under a production-mode policy, a key file is written only
-// beneath one of the policy's KeyFileRoots (security review C1). Root can
-// create a file in almost any folder; a deployment admin whose sudoers rule
-// allows `hkdfguard wrap` could otherwise put a 133-byte file into
-// /etc/sudoers.d, /Library/LaunchDaemons or the like -- not content they
-// choose, but enough to break what reads that folder. With no policy
-// (development mode) there are no roles to stay within, so nothing is
-// limited; a production policy without KeyFileRoots lets root write none.
+// The key file `wrap` or `rewrap` is about to write must be in one of the
+// folders key files may be in, at any depth -- the policy's KeyFileRoots,
+// by default /Library/Application Support/HkdfGuard/keys, and in
+// development mode ~/.hkdfguard as well (`keyFileRoots` in
+// hkdfguard_machine_policy's answer) -- since the library refuses to read
+// one anywhere else (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS), as on Linux. Asked
+// before the DEK is read or the Secure Enclave reached. As root it also
+// keeps a deployment admin whose sudoers rule allows `hkdfguard wrap` from
+// putting a 133-byte file into /etc/sudoers.d, /Library/LaunchDaemons or
+// the like (security review C1).
 //
 // Compared by identity (device and inode), walking up from the checked
 // folder's descriptor to "/", as refuseHkdfGuardOwnLocations does; each
 // root is opened as the key file's folder is (openRealFolder: no link in it
 // but root's own), so a root that is missing, or reached through a link
 // someone else controls, matches nothing.
-func requireKeyFileRootAsRoot(_ folder: CheckedFolder, display path: String, policy: CLIPolicy, euid: uid_t = geteuid()) throws {
-    guard euid == 0, policy.production else {
-        return
-    }
-    guard let roots = policy.keyFileRoots else {
-        throw CLIError("as root, a key file is written only under one of the policy's KeyFileRoots, and \(policy.source ?? "the policy") sets none; add the folders key files belong in (e.g. <key>KeyFileRoots</key><array><string>/Library/Application Support/MyApp/keys</string></array>) or run without sudo; nothing was written")
-    }
+func requireKeyFileRoot(_ folder: CheckedFolder, display path: String, policy: CLIPolicy) throws {
+    let roots = policy.keyFileRoots
     var identities: [(dev: dev_t, ino: ino_t)] = []
     for root in roots {
         // openRealFolder opens the folder a file path names: the root
@@ -2872,7 +2871,10 @@ func requireKeyFileRootAsRoot(_ folder: CheckedFolder, display path: String, pol
         }
         opened.close()
     }
-    let refusal = "as root, a key file is written only under one of the policy's KeyFileRoots (\(roots.joined(separator: ", "))), and \(path) is not; nothing was written"
+    let mkdirHint = policy.production
+        ? "or add its folder to the policy's KeyFileRoots"
+        : "creating the folder first if need be (mkdir -m 700 ~/.hkdfguard)"
+    let refusal = "\(path) is not under a folder key files may be in (\(roots.joined(separator: ", "))), so the library would refuse to read it (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS). Write it under one of those folders, \(mkdirHint). Nothing was written"
     var current = dup(folder.fd)
     guard current >= 0 else {
         throw CLIError("failed to examine the folder of \(path): \(String(cString: strerror(errno)))")
@@ -3018,7 +3020,10 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     try refuseParentReferencesAsRoot(spelledArgs.keyFilePath)
     let keyFolder = try openRealFolder(spelledArgs.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
-    try requireKeyFileRootAsRoot(keyFolder, display: spelledArgs.keyFilePath, policy: policy)
+    // hkdfguard's own folders first, so they are named as such even where
+    // a policy's KeyFileRoots would take them in; then the key file roots.
+    try refuseHkdfGuardOwnLocations(keyFolder, display: spelledArgs.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
+    try requireKeyFileRoot(keyFolder, display: spelledArgs.keyFilePath, policy: policy)
 
     // Fast, friendly pre-check: fail before ever touching the Secure
     // Enclave/Keychain if the output path obviously already exists,
@@ -3063,7 +3068,6 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
 
     // For a machine-scoped service the key file goes, by default, to the
     // runner group whose daemons unwrap it (below).
-    try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
 
     // Resolved before the DEK is read or the Secure Enclave is used, so a
     // bad --group fails fast and costs nothing. Without --group: owner-only
@@ -3197,8 +3201,8 @@ func runRewrap(_ args: RewrapArgs) throws {
     try refuseParentReferencesAsRoot(args.keyFilePath)
     let keyFolder = try openRealFolder(args.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
-    try requireKeyFileRootAsRoot(keyFolder, display: args.keyFilePath, policy: policy)
     try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
+    try requireKeyFileRoot(keyFolder, display: args.keyFilePath, policy: policy)
     guard let existing = try openReplaceableKeyFile(keyFolder, display: args.keyFilePath) else {
         throw CLIError("\(args.keyFilePath): ERR_FILE_NOT_FOUND: \(describeStatus(-32))")
     }

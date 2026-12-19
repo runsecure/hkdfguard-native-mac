@@ -315,6 +315,18 @@ func auditPlaintextKeyFile(path: [UInt8]) {
     )
 }
 
+/// hkdfguard_open_file refused `path` as FILE_OUTSIDE_ROOTS: it is not in
+/// a folder key files may be in. Event 2003, as on Linux: a caller steered
+/// at a file it shouldn't read. (Its other refusals of an untrusted or
+/// malformed file are not recorded by hkdfguard_open_file itself.)
+func auditKeyFileOutsideRoots(path: [UInt8]) {
+    auditEmit(
+        .warning, .integrityFailure,
+        fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileOutsideRoots.auditName)(\(HKDFGuardStatus.fileOutsideRoots.rawValue))",
+        message: "\(AuditOp.openFile.rawValue) refused a key file: it is not under a folder key files may be in (KeyFileRoots, or the defaults); it was not opened",
+        labelled: ("path", path))
+}
+
 // MARK: - Encrypt and decrypt sessions
 //
 // docs/specs/aead-sessions-v1.md §10. Every record names the service and
@@ -381,6 +393,8 @@ func auditSessionKeyFileRefused(_ op: AuditOp, path: [UInt8], code: Int32) {
         return
     case .fileInsecure:
         meaning = "the key file, or a folder deciding what its path names, could have been replaced by someone other than its owner or root; it was not read"
+    case .fileOutsideRoots:
+        meaning = "the key file is not under a folder key files may be in (KeyFileRoots, or the defaults); it was not opened"
     case .fileMalformed, .fileTooShort, .fileTooLong:
         meaning = "the key file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)"
     default:

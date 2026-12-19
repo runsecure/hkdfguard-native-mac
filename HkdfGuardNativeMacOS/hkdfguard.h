@@ -89,7 +89,7 @@ extern "C" {
  *     -9           policy
  *    -10 ..  -15   wrapped payload
  *    -16 ..  -31   KEK
- *    -32 ..  -63   key file (hkdfguard_open_file); -40..-63 reserved
+ *    -32 ..  -63   key file (hkdfguard_open_file); -41..-63 reserved
  *    -64 ..  -79   Windows-specific
  *    -80 ..  -95   Linux-specific
  *    -96 .. -111   macOS-specific
@@ -142,7 +142,8 @@ extern "C" {
 #define HKDFGUARD_ERR_FILE_PLAINTEXT_KEY (-37)  /* key file looks like an UNWRAPPED DEK (32 raw bytes, or its base64 or hex): treat as a key exposure */
 #define HKDFGUARD_ERR_FILE_MALFORMED (-38)      /* key file is the right length but not a well-formed wrapped DEK */
 #define HKDFGUARD_ERR_FILE_UNTRUSTED (-39)      /* key file, or a directory deciding what its path names, is owned by another user, writable by group/others (by mode or ACL), or on a volume ignoring ownership: someone else could have replaced it */
-/* -40..-63 reserved for future common codes. */
+#define HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40) /* key file's folder (symlinks followed) is not at or beneath a folder key files may be in (the policy's KeyFileRoots; default /Library/Application Support/HkdfGuard/keys, and ~/.hkdfguard in development mode): it was not opened */
+/* -41..-63 reserved for future common codes. */
 
 /* Windows-specific (-64..-79). Not returned on macOS. */
 #define HKDFGUARD_ERR_WIN_GROUP_INVALID (-64)   /* refines HKDFGUARD_ERR_POLICY_INVALID; Windows only */
@@ -504,7 +505,10 @@ int hkdfguard_keychain_mode(
 // HKDFGUARD_ERR_POLICY_INVALID). Unless invalid, "session" holds the
 // Session* settings in effect, defaults included, by their plist names,
 // and PayloadEncryptMaxAgeSeconds and PayloadMaxAgeSeconds when the policy
-// sets them (absent: no limit). Also "machineKeyFolder", and
+// sets them (absent: no limit), and "keyFileRoots": the folders key files
+// may be in (see hkdfguard_open_file), the policy's or the defaults, with
+// "~/.hkdfguard" spelled out as this user's home in development mode. Also
+// "machineKeyFolder", and
 // "systemContext": whether this process may use machine KEKs at all. The
 // CLI uses it to enforce the admin roles. `*out_len` is the capacity on
 // entry; set to the length written, or to the length needed with
@@ -720,6 +724,22 @@ int hkdfguard_generate_and_wrap_dek(
 // socket, directory, or device is refused (HKDFGUARD_ERR_FILE_IO) without blocking. Every
 // check is made on the opened descriptor, so it describes the file that is
 // read.
+//
+// And the folder the file is in -- reached with every symlink in the path
+// followed, as above -- must be one of the folders key files may be in, or
+// beneath one at any depth; HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS otherwise, as
+// on Linux, decided before the file is opened (it is looked up, so a
+// missing file is still HKDFGUARD_ERR_FILE_NOT_FOUND, but not opened). The
+// folders are the policy's KeyFileRoots; without that setting,
+// /Library/Application Support/HkdfGuard/keys, and in development mode (no
+// policy) also this user's ~/.hkdfguard (the home folder of the effective
+// user, from the user database, not $HOME). They are compared by identity
+// (device and inode), each opened as a key file's folder is, so a folder
+// that is missing, or reached through a link someone else controls,
+// allows nothing. The folder checks come first: a key file in a folder
+// someone else could change is HKDFGUARD_ERR_FILE_UNTRUSTED wherever it
+// is. HKDFGUARD_ERR_POLICY_INVALID: the policy is invalid, so which
+// folders are allowed can't be known.
 //
 // Pass an absolute path your application controls -- not one taken from an
 // untrusted source, and not relative (it would resolve against the current

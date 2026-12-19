@@ -761,6 +761,15 @@ final class HkdfGuardSessionTests {
         #expect(sessionCache().countForTests == 0)
         #expect(!Self.records("event=2006 ").filter { $0.contains("plaintext.key") && $0.contains("op=hkdfguard_encrypt") }.isEmpty, "no 2006 for the plaintext key")
         #expect(!Self.records("event=2003 ").filter { $0.contains("group-writable.key") }.isEmpty, "no 2003 for the group-writable file")
+
+        // Outside every key file root: -40 at open, audited as 2003, as
+        // hkdfguard_open_file's is.
+        KeyFileRootsTestSeam.$only.withValue([folder.appendingPathComponent("nowhere").path]) {
+            #expect(Self.encrypt(service, target, Self.aes, [1]).status == -40)
+            #expect(Self.decrypt(service, target, Self.aes, Array(String(repeating: "A", count: 40).utf8), capacity: 16).status == -40)
+        }
+        #expect(sessionCache().countForTests == 0)
+        #expect(!Self.records("event=2003 ").filter { $0.contains("target.key") && $0.contains("op=hkdfguard_encrypt result=FILE_OUTSIDE_ROOTS(-40)") }.isEmpty, "no 2003 for the file outside the roots")
     }
 
     // MARK: Limits and idle eviction

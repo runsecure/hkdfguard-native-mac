@@ -136,10 +136,10 @@ struct HkdfGuardMachineScopeTests {
         #expect(classical["kekSuite"] as? String == "P-256")
     }
 
-    /// Security review C1: `KeyFileRoots`, the folders the command-line
-    /// tool may write key files under as root. Validated strictly; reported
-    /// in the policy JSON only when set.
-    @Test func keyFileRootsAreValidatedAndReportedOnlyWhenSet() throws {
+    /// `KeyFileRoots`, the folders key files may be in (security review C1,
+    /// and Linux's `key_files.roots`). Validated strictly; the policy JSON
+    /// reports the roots in effect, defaults included.
+    @Test func keyFileRootsAreValidatedAndReported() throws {
         func roots(_ value: Any) -> [String]? {
             guard case .loaded(let policy) = parseMachinePolicy(["KeyFileRoots": value], source: "p") else { return nil }
             return policy.keyFileRoots
@@ -178,8 +178,10 @@ struct HkdfGuardMachineScopeTests {
             let data = try #require(Self.with(load) { machinePolicyJSON() })
             return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
-        #expect(try json(.none)["keyFileRoots"] == nil)
-        #expect(try json(.loaded(unset))["keyFileRoots"] == nil)
+        #expect(try json(.none)["keyFileRoots"] as? [String] == keyFileRoots(under: .none))
+        #expect(try json(.none)["keyFileRoots"] as? [String] != defaultKeyFileRoots, "development mode adds ~/.hkdfguard")
+        #expect(try json(.loaded(unset))["keyFileRoots"] as? [String] == defaultKeyFileRoots)
+        #expect(try json(.invalid("x"))["keyFileRoots"] == nil)
         var set = unset
         set.keyFileRoots = ["/opt/keys", "/srv/keys"]
         #expect(try json(.loaded(set))["keyFileRoots"] as? [String] == ["/opt/keys", "/srv/keys"])

@@ -48,9 +48,9 @@ struct CLIPolicy {
     /// The suite `provision` creates (the policy's KekSuite).
     var kekSuite: String
     var requirePostQuantum: Bool
-    /// The policy's KeyFileRoots: where, as root, a key file may be written.
-    /// nil: not set (see requireKeyFileRootAsRoot).
-    var keyFileRoots: [String]? = nil
+    /// The folders key files may be in, as the library reports them: the
+    /// policy's KeyFileRoots or the defaults (see requireKeyFileRoot).
+    var keyFileRoots: [String]
 
     func isMachineScoped(_ service: String) -> Bool {
         machineServices[service.lowercased()] != nil
@@ -107,12 +107,10 @@ func loadPolicy() throws -> CLIPolicy {
             services[service] = name
         }
     }
-    var keyFileRoots: [String]?
-    if let raw = object["keyFileRoots"] {
-        guard let roots = raw as? [String] else {
-            throw CLIError("hkdfguard_machine_policy returned keyFileRoots in a form this tool doesn't understand; the library and this tool are not the same version")
-        }
-        keyFileRoots = roots
+    // Required: without it this tool couldn't tell where a key file the
+    // library will read may be written.
+    guard let keyFileRoots = object["keyFileRoots"] as? [String] else {
+        throw CLIError("hkdfguard_machine_policy returned no keyFileRoots, or one in a form this tool doesn't understand; the library and this tool are not the same version")
     }
     return CLIPolicy(
         production: mode == "production",

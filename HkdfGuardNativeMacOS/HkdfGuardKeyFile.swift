@@ -212,6 +212,60 @@ func openKeyFileFolder(_ path: [UInt8]) -> KeyFileFolderOpen {
     return .opened(current)
 }
 
+/// Whether the folder open as `folderFd` is one of `roots`, or beneath one
+/// at any depth. Compared by identity (device and inode), walking up from
+/// the descriptor through ".." to "/", so no path is decoded or looked up
+/// again, and `/srv/keys` never allows `/srv/keys-old`. Each root is opened
+/// as a key file's folder is (`openKeyFileFolder`: a link in it followed
+/// only if this user or root controls it), so a root that is missing, or
+/// reached through a link someone else could retarget, matches nothing.
+func folderIsWithinKeyFileRoots(folderFd: Int32, roots: [String]) -> Bool {
+    var identities: [(dev: dev_t, ino: ino_t)] = []
+    for root in roots {
+        guard case .opened(let fd) = openKeyFileFolder(Array(root.utf8)) else {
+            continue
+        }
+        var info = stat()
+        if fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
+            identities.append((info.st_dev, info.st_ino))
+        }
+        close(fd)
+    }
+    guard !identities.isEmpty else {
+        return false
+    }
+    var current = dup(folderFd)
+    guard current >= 0 else {
+        return false
+    }
+    defer { close(current) }
+    for _ in 0..<Int(MAXPATHLEN) { // a path has at most this many folders
+        var info = stat()
+        guard fstat(current, &info) == 0 else {
+            return false
+        }
+        if identities.contains(where: { $0.dev == info.st_dev && $0.ino == info.st_ino }) {
+            return true
+        }
+        let parent = openat(current, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else {
+            return false
+        }
+        var parentInfo = stat()
+        guard fstat(parent, &parentInfo) == 0 else {
+            close(parent)
+            return false
+        }
+        if parentInfo.st_dev == info.st_dev && parentInfo.st_ino == info.st_ino {
+            close(parent) // reached "/" without meeting a root
+            return false
+        }
+        close(current)
+        current = parent
+    }
+    return false
+}
+
 /// Whether `fd` is on a volume mounted with ownership ignored (the default
 /// for disk images and removable media a user mounts). There the kernel
 /// reports every file and folder as owned by whoever asks, so the owner
@@ -366,6 +420,26 @@ private func readWrappedFile(
     case .untrustedLink: return (.fileInsecure, 0)
     }
     defer { close(folderFd) }
+
+    // Only in a folder key files may be in (KeyFileRoots, or the defaults),
+    // at any depth, as on Linux: judged on the folder just opened, every
+    // link followed, and before the file is opened -- a file outside every
+    // root is never opened, not even to see what it is. Linux's order of
+    // refusals is kept: a folder someone else could change is untrusted,
+    // and a missing file missing, wherever they are.
+    guard let roots = currentKeyFileRoots() else {
+        return (.policyInvalid, 0)
+    }
+    guard folderIsWithinKeyFileRoots(folderFd: folderFd, roots: roots) else {
+        guard keyFileFoldersAreTrusted(folderFd: folderFd) else {
+            return (.fileInsecure, 0)
+        }
+        var named = stat()
+        guard fstatat(folderFd, path + lastSlash + 1, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return (fileOpenStatus(errno: errno), 0)
+        }
+        return (.fileOutsideRoots, 0)
+    }
 
     // O_NOFOLLOW: a symlink as the final component is refused, not followed.
     // O_NONBLOCK: a FIFO with no writer would otherwise block here; it has
@@ -591,9 +665,14 @@ public func hkdfguard_open_file(
     let status = zeroingOutOnFailure(outPtr, outLen) {
         openFileCore(pathPtr: pathPtr, outPtr: outPtr, outLen: outLen)
     }
-    if status == HKDFGuardStatus.fileUnprotectedKey.rawValue, let pathPtr {
+    if status == HKDFGuardStatus.fileUnprotectedKey.rawValue || status == HKDFGuardStatus.fileOutsideRoots.rawValue, let pathPtr {
         let length = strnlen(pathPtr, Int(PATH_MAX))
-        auditPlaintextKeyFile(path: pathPtr.withMemoryRebound(to: UInt8.self, capacity: length) { Array(UnsafeBufferPointer(start: $0, count: length)) })
+        let path = pathPtr.withMemoryRebound(to: UInt8.self, capacity: length) { Array(UnsafeBufferPointer(start: $0, count: length)) }
+        if status == HKDFGuardStatus.fileUnprotectedKey.rawValue {
+            auditPlaintextKeyFile(path: path)
+        } else {
+            auditKeyFileOutsideRoots(path: path)
+        }
     }
     return status
 }

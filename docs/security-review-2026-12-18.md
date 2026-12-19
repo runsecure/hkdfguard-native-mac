@@ -56,12 +56,12 @@ Record the outcome next to the finding before starting on it.
 
 | ID | Outcome | Effect |
 | --- | --- | --- |
-| V1 | **Open.** Needs root and a production policy. | M1 |
+| V1 | **Closed without running (2026-12-19), by the maintainer's decision.** The answer would only set M1's severity: M1's fix (root needs the deployment role to replace a file sealed to another KEK, refused before any KEK is used) applies whether or not root can hold a usable user-scoped KEK, and `scripts/verify-machine-scope.sh` passes with it. | M1: fixed regardless; severity left as reported |
 | V2 | **Confirmed.** A plain `xcodebuild -scheme hkdfguard-app -configuration Release build`, signed `Apple Development` with the team provisioning profile, carries `com.apple.security.get-task-allow = true` and `keychain-access-groups = [<team>.com.hkdfguard.keys]`, the production group. | M2 stands at medium as described |
 | V3 | **No change needed.** A probe signed `--options runtime` reads `CS_HARD` and `CS_KILL` set in its live `kSecCodeInfoStatus` (`0x22011311`), the same as one signed `runtime,kill,hard`; unsigned, `CS_HARD` is clear. The Hardened Runtime implies both. | L6: close with a comment saying so |
 | V4 | **Confirmed.** `xcodebuild -configuration release` (and `RELEASE`) resolves to `Release`. `setup-hosted-test-kek.sh --configuration release` passes its check and builds `hkdfguard-app` with the production entitlements. | B1 is real |
 | V5 | **Confirmed, by another variable.** `SWIFT_ACTIVE_COMPILATION_CONDITIONS` from the environment is ignored (Xcode defines it), but `OTHER_SWIFT_FLAGS` from the environment reaches the Release dylib build's settings, so `OTHER_SWIFT_FLAGS=-DDEBUG ./build-dist.sh` would compile the test seams in. A Release dylib built as `build-dist.sh` builds it, with `OTHER_SWIFT_FLAGS=-DDEBUG` in the environment, holds 13 `SessionTestSeams` symbols, among them `plantedKEK`. | B5 is real; also unset or allow-list `OTHER_SWIFT_FLAGS` |
-| V6 | **Open.** Creating a scratch keychain could not run in the review's sandbox. | B4: add `-x` regardless; severity pending |
+| V6 | **Closed without running (2026-12-19), by the maintainer's decision.** The answer would only set B4's severity: `release.yml` now imports with `-x`, and signing runs in a job with `contents: read` and no publishing rights, whatever an import without `-x` would have allowed. | B4: fixed regardless; severity left as reported |
 | V7 | **Holds.** A probe of the same pattern (an existential store returning `.found([UInt8](data))`, `case .found(var bytes)`, `defer { secureZero(&bytes) }`) zeroes the store's own buffer at `-Onone` and `-O`. | L7c: no change; a library unit test can pin it |
 
 ---
@@ -87,7 +87,7 @@ Record the outcome next to the finding before starting on it.
   `scripts/verify-machine-scope.sh`) that runs the command above as a
   non-deployer and expects exit 1, the original file byte-identical, and
   the role-refusal audit record.
-- **Status (uncommitted on this branch):** done. Under euid 0, a
+- **Status:** done. Under euid 0, a
   user-scoped `wrap --force` whose replaced file is sealed to a KEK other
   than the service's (or whose KEK can't be read) calls
   `requireAdminRole(.deployment, …)` before the DEK is read, with or without
@@ -115,7 +115,7 @@ Record the outcome next to the finding before starting on it.
   `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO` to that Release configuration.
 - **Verify:** repeat V2 and expect the test group; run `./build-dist.sh`
   and expect the production group in the exported app, unchanged.
-- **Status (uncommitted on this branch):** done. `HKDFGUARD_APP_ENTITLEMENTS`
+- **Status:** done. `HKDFGUARD_APP_ENTITLEMENTS`
   now defaults to `hkdfguard.tests.entitlements` in the app's Release
   configuration; `-showBuildSettings` confirms Release takes the test file
   by default and the production file when `build-dist.sh` passes it.
@@ -146,10 +146,10 @@ at `05955ce`:
   text the Mac deliberately leaves out (unsigned envelopes, `mu`, and
   hedged signing in `seal-dek`). Its §5.3, which it says is "the Linux
   spec's format and rule", lacked the Linux amendment for F8. It has now
-  been amended to match Linux, along with its §12 replay tests. Its status
-  line marks the rule as not yet implemented on macOS (L1e).
+  been amended to match Linux, along with its §12 replay tests. With L1e
+  done, its status line reads "Implemented in 0.9.4", as Linux's does.
 
-| Item | Linux ID | Spec | Status (uncommitted on this branch) |
+| Item | Linux ID | Spec | Status |
 | --- | --- | --- | --- |
 | L1a | F6 | `aead-sessions-v1.md` §17.4 | Done: `finishAttempt` stores the limits whenever the attempt read the policy and ends a session past `maxAge`; test `aTightenedAgeLimitReachesAFailOpenSessionWhoseRefreshesFail` |
 | L1b | F5 | `aead-sessions-v1.md` §8, §16.9 | Done: entries taken at first encryption, released at `endRemoved`, removed below 2^16 with no other holder; seam `budgetKeepThreshold`; tests `aCountBelowTheKeepThresholdIsResetByAReopenAndOneAtItIsNot`, `endedSessionsLeaveNoBudgetEntriesAndASharedOneStays` |
@@ -300,7 +300,7 @@ L2 to L7 applied.
   links.
 - **Verify:** a test in `HkdfGuardOpenFileTests` with a symlink in a
   group-writable folder pointing at a trusted folder; expect `-39`.
-- **Status (uncommitted on this branch):** done, the preferred fix.
+- **Status:** done, the preferred fix.
   `openKeyFileFolder` opens the folder part one component at a time with
   `O_NOFOLLOW`. A link is followed only if it is owned by this user or
   root, sits on a volume that keeps ownership, has no ACL letting anyone
@@ -324,7 +324,7 @@ L2 to L7 applied.
   audit from that.
 - **Verify:** a test that rewrites the buffer from inside a seam between
   the copy and the audit and checks the record's hash is the original's.
-- **Status (uncommitted on this branch):** done. The core returns the copy
+- **Status:** done. The core returns the copy
   it opened, and event 1003 is written from it. The test-only
   `UnwrapTestSeam.afterOpen` runs between the open and the audit;
   `theUnwrapRecordNamesThePayloadOpenedNotTheBufferAfterwards` overwrites
@@ -343,7 +343,7 @@ L2 to L7 applied.
 - **Verify:** the delivery store already takes an injectable
   `copyMatching`; add the same seam for the KEK lookup and test each
   status.
-- **Status (uncommitted on this branch):** done. Both lookups go through
+- **Status:** done. Both lookups go through
   `searchForDuplicateKeychainItems`: success with at most one item, or
   `errSecItemNotFound`, lets the read go ahead; more than one is refused as
   before; the four access statuses are `.accessDenied`; any other status,
@@ -364,7 +364,7 @@ L2 to L7 applied.
   or default `PayloadEncryptMaxAgeSeconds`; that is a cross-platform policy
   decision.
 - **Verify:** none needed for the documentation change.
-- **Status (uncommitted on this branch):** documented in the README's
+- **Status:** documented in the README's
   "Encryption budget" paragraph and at `hkdfguard_encrypt` in
   `hkdfguard.h`. Whether production mode should require or default
   `PayloadEncryptMaxAgeSeconds` is still open, as a cross-platform
@@ -381,7 +381,7 @@ L2 to L7 applied.
   with a comment saying so.
 - **Verify:** `codeSignatureWeaknesses` against a hardened and an
   unhardened test host.
-- **Status (uncommitted on this branch):** closed with a comment. V3
+- **Status:** closed with a comment. V3
   showed the Hardened Runtime implies `CS_HARD` and `CS_KILL`, so the
   `CS_RUNTIME` check covers them.
 
@@ -400,7 +400,7 @@ L2 to L7 applied.
   passes through `[UInt8]` copies whose zeroing depends on the array being
   uniquely referenced (V7). If V7 fails, carry the blob in a `Data` with a
   zeroing deallocator, as `takeKeychainSecret` does for a KEK.
-- **Status (uncommitted on this branch):** L7a and L7b done. L7c needs no
+- **Status:** L7a and L7b done. L7c needs no
   change: V7 holds.
 
 ---
@@ -430,7 +430,7 @@ Two informational items, to fix when the code nearby is touched:
 **Verify:** each gets a test in `HkdfGuardCommandLineToolTests`. C1, C5 and
 C7 need root, so they belong in `scripts/verify-machine-scope.sh`.
 
-**Status (uncommitted on this branch):** verified 2026-12-18 by the
+**Status:** verified 2026-12-18 by the
 maintainer on Apple silicon: the full test suite passes. The first run
 failed two tests, both fixed in the tests:
 `theReleaseDylibExportsNoDeliverySeamAndNoNewCFunction` was missing
@@ -438,16 +438,26 @@ failed two tests, both fixed in the tests:
 `cliDeliveryKeyRefusesAnOutputPathItCannotExamine` expected the unresolved
 `/var` spelling of the temporary folder.
 
-- **C1:** fixed with the policy allow-list, by the maintainer's choice:
-  `KeyFileRoots`, 1 to 32 absolute folders (no `.`/`..`, not `/`),
-  validated strictly by the library and reported in
-  `hkdfguard_machine_policy`'s JSON. As root under a production policy,
-  `wrap` and `rewrap` write a key file only beneath one of them, compared by
-  identity after opening each root with `openRealFolder`; with none set,
-  root writes no key file. Development mode (no policy) is not limited.
-  Library test `keyFileRootsAreValidatedAndReportedOnlyWhenSet`; root cases
-  in `scripts/verify-machine-scope.sh` section 2. This is a Mac-only policy
-  setting: Linux and Windows have no equivalent yet.
+- **C1:** fixed with the policy allow-list, by the maintainer's choice,
+  and then brought in line with Linux's `key_files.roots` (Linux #74):
+  `KeyFileRoots`, 1 to 64 absolute folders (no `.`/`..`, not `/`, none
+  twice), validated strictly by the library. The library itself reads a
+  key file only from a folder that is a root or beneath one, every link
+  followed, compared by identity (`hkdfguard_open_file` and the sessions'
+  opens and refreshes); anywhere else is the new shared code
+  `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` (-40), decided before the file is
+  opened and recorded as event 2003. Without the setting:
+  `/Library/Application Support/HkdfGuard/keys` (the installer package
+  creates it, root:wheel 0755), and in development mode also the effective
+  user's `~/.hkdfguard`; listing roots replaces the default, as on Linux.
+  `wrap` and `rewrap` write only there too, whoever runs them, so the root
+  case the finding names is covered. `hkdfguard_machine_policy` reports the
+  roots in effect. Tests: `onlyAFileBeneathAKeyFileRootIsRead`,
+  `theDefaultRootsDependOnTheMode`, `aFileOutsideTheRootsIsAudited`,
+  `keyFileErrorsAreOpenFilesCodes` (sessions), `keyFileRootsAreValidatedAndReported`,
+  `cliKeyFilesAreOnlyWrittenAndReadInAKeyFileRoot`; root cases in
+  `scripts/verify-machine-scope.sh` section 2. The CLI tests keep their
+  key files in `~/.hkdfguard/cli-tests-<uuid>`.
 - **C2:** a failure after the rename (durability, the old contents'
   overwrite) is now `PublishedWithWarning`. `wrap` commits the delivery and
   then reports it; `rewrap` writes 1016, not 2005. No automated test: the
@@ -495,7 +505,7 @@ Informational:
 **Verify:** run `./build-dist.sh` and `./build-pkg.sh` end to end after each
 change; B5 and B6 should fail a deliberately broken build.
 
-**Status (uncommitted on this branch):**
+**Status:**
 
 - **B1:** `setup-hosted-test-kek.sh --configuration` accepts only `Debug`
   and `DebugHosted`; anything else exits 2 (checked: `release`,
@@ -533,7 +543,7 @@ These need repository admin rights, not a Mac.
 | B7 | `.github/workflows/release.yml:85-88`, `199-222` | Release integrity rests on the Developer ID signature alone: no provenance attestation, no tag-signature check, and the checksum in the release notes is editable with the same permission as the asset | Add a pinned `actions/attest-build-provenance`, enable immutable releases, verify the tag signature |
 | B8 | `.github/workflows/fuzz.yml:41-43`, `84` | The nightly run executes `develop` with `security-events: write`, and a finding's only copy is the code-scanning alert | Move the SARIF upload to a job that alone holds the permission; keep a second copy of the reproducer, encrypted to a maintainer key |
 
-**Status (uncommitted on this branch):**
+**Status:**
 
 - **B3:** a manual run's package stays on the runner; only
   `DRY-RUN-report-<sha>` is uploaded (`pkgutil --check-signature`, `spctl`,
@@ -549,7 +559,7 @@ These need repository admin rights, not a Mac.
   `build` refuses a tag that is not annotated and signed by a key in
   `.github/release-signers`, read from `origin/main`. That file holds the
   maintainer's SSH key; the maintainer chose to require signed tags from
-  v0.9.5 on (v0.9.0-v0.9.2 are unsigned). Immutable releases are a
+  v0.9.4, the release this work ships in, on (v0.9.0-v0.9.2 are unsigned). Immutable releases are a
   repository setting, to be turned on by an admin (README, "Setting up
   `release.yml`").
 - **B8:** the fuzz jobs hold `contents: read` only. A finding (SARIF and raw

@@ -16,7 +16,8 @@ import os
 ///   0 = success, -1 = invalidInputLength, -2 = outputBufferTooSmall,
 ///   -32 = fileNotFound, -33 = fileAccessDenied,
 ///   -34 = fileIO, -35 = fileTooShort, -36 = fileTooLong,
-///   -37 = fileUnprotectedKey, -38 = fileMalformed, -39 = fileInsecure
+///   -37 = fileUnprotectedKey, -38 = fileMalformed, -39 = fileInsecure,
+///   -40 = fileOutsideRoots
 ///   (the shared HkdfGuard status table; see hkdfguard.h).
 ///
 /// `hkdfguard_open_file` never touches the keychain or the Secure Enclave,
@@ -398,7 +399,109 @@ struct HkdfGuardOpenFileTests {
                      "\(path) is no longer root-owned, owner-writable only, single-link")
         try #require(info.st_size > off_t(Self.wrappedLength), "\(path) is no longer larger than a payload")
 
-        #expect(Self.openFile(path).status == -36)
+        // Its folder is no key file root; made one here, the ownership
+        // check is what's tested.
+        let status = KeyFileRootsTestSeam.$only.withValue(["/System/Library/CoreServices"]) { Self.openFile(path).status }
+        #expect(status == -36)
+    }
+
+    // MARK: - Where key files may be (KeyFileRoots, as on Linux)
+
+    /// Only a file whose folder -- every link followed -- is a key file root
+    /// or beneath one is read; judged before the file is opened, after the
+    /// folder checks. Linux's `only_a_file_beneath_a_key_file_root_is_read`.
+    @Test func onlyAFileBeneathAKeyFileRootIsRead() throws {
+        let base = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let inside = base.appendingPathComponent("keys")
+        let sibling = base.appendingPathComponent("keys-old")
+        let outside = base.appendingPathComponent("elsewhere")
+        for dir in [inside, sibling, outside, inside.appendingPathComponent("orders")] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            chmod(dir.path, 0o700)
+        }
+        func put(_ folder: URL, _ name: String, _ bytes: [UInt8] = Self.structurallyValidPayload()) throws -> String {
+            let file = folder.appendingPathComponent(name)
+            try Self.write(bytes, to: file)
+            chmod(file.path, 0o600)
+            return file.path
+        }
+        func open(_ path: String) -> Int32 {
+            KeyFileRootsTestSeam.$only.withValue([inside.path]) { Self.openFile(path).status }
+        }
+
+        #expect(open(try put(inside, "a.key")) == 0)
+        #expect(open(try put(inside.appendingPathComponent("orders"), "a.key")) == 0, "any depth")
+        #expect(open(try put(outside, "a.key")) == -40)
+        #expect(open(try put(sibling, "a.key")) == -40, "a shared prefix is not a root")
+        #expect(open(inside.path) == -40, "the root itself")
+
+        // A link to a folder is judged by where it leads.
+        let outLink = inside.appendingPathComponent("leads-out")
+        try FileManager.default.createSymbolicLink(at: outLink, withDestinationURL: outside)
+        #expect(open(outLink.path + "/a.key") == -40, "a link in a root leading out of it")
+        let inLink = outside.appendingPathComponent("leads-in")
+        try FileManager.default.createSymbolicLink(at: inLink, withDestinationURL: inside)
+        #expect(open(inLink.path + "/a.key") == 0, "a link elsewhere leading into a root")
+        #expect(open(inside.path + "/orders/../../elsewhere/a.key") == -40, "`..` is followed before the roots are asked")
+
+        // Nothing outside the roots is opened, not even to see what it is:
+        // a 32-byte file is not a plaintext key, a folder not an I/O error,
+        // an unreadable file not access denied.
+        #expect(open(try put(outside, "dek.raw", [UInt8](repeating: 0x5A, count: 32))) == -40)
+        #expect(open(outside.path + "/orders-not-a-file") == -32)
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("sub"), withIntermediateDirectories: false)
+        #expect(open(outside.appendingPathComponent("sub").path) == -40)
+        if geteuid() != 0 {
+            let locked = try put(outside, "locked.key")
+            chmod(locked, 0o000)
+            #expect(open(locked) == -40)
+        }
+        // ...and the folder checks still come first: a root listed by
+        // mistake holds nothing someone else could have replaced.
+        chmod(inside.path, 0o777)
+        #expect(open(inside.path + "/a.key") == -39)
+        chmod(inside.path, 0o700)
+        chmod(outside.path, 0o777)
+        #expect(open(outside.path + "/a.key") == -39, "untrusted, wherever it is")
+        chmod(outside.path, 0o700)
+        // A missing file is missing, wherever it would have been.
+        #expect(open(outside.path + "/absent.key") == -32)
+
+        // A root that is missing allows nothing; nor does one reached
+        // through a link someone else could retarget.
+        let gone = KeyFileRootsTestSeam.$only.withValue([base.appendingPathComponent("gone").path]) {
+            Self.openFile(inside.path + "/a.key").status
+        }
+        #expect(gone == -40)
+    }
+
+    /// Without `KeyFileRoots`, and with no policy, the defaults apply, and
+    /// `~/.hkdfguard` of the effective user's home in development mode only.
+    @Test func theDefaultRootsDependOnTheMode() throws {
+        let home = try #require(effectiveUserHomeFolder())
+        let developerFolder = (home.hasSuffix("/") ? String(home.dropLast()) : home) + "/.hkdfguard"
+        #expect(keyFileRoots(under: .none) == ["/Library/Application Support/HkdfGuard/keys", developerFolder])
+        let policy = MachinePolicy(source: "p", securityAdminGroup: nil, deploymentAdminGroup: nil, machineServices: [:])
+        #expect(keyFileRoots(under: .loaded(policy)) == ["/Library/Application Support/HkdfGuard/keys"], "not ~/.hkdfguard")
+        var listed = policy
+        listed.keyFileRoots = ["/opt/keys"]
+        #expect(keyFileRoots(under: .loaded(listed)) == ["/opt/keys"], "listing roots replaces the defaults")
+        #expect(keyFileRoots(under: .invalid("x")) == nil)
+    }
+
+    /// hkdfguard_open_file records a file outside every root as event 2003,
+    /// naming it, as on Linux.
+    @Test func aFileOutsideTheRootsIsAudited() throws {
+        auditCapture.withLock { if $0 == nil { $0 = [] } }
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("stray-\(UUID().uuidString).key")
+        try Self.write(Self.structurallyValidPayload(), to: file)
+        let status = KeyFileRootsTestSeam.$only.withValue([dir.path + "/nowhere"]) { Self.openFile(file.path).status }
+        #expect(status == -40)
+        let record = auditCapture.withLock { ($0 ?? []).last { $0.contains(file.lastPathComponent) } }
+        #expect(record?.contains("event=2003 op=hkdfguard_open_file result=FILE_OUTSIDE_ROOTS(-40)") == true, "\(record ?? "(no record)")")
     }
 
     // MARK: - Folders above the file (as on Linux)

@@ -23,6 +23,7 @@
 #if DEBUG || HKDFGUARD_FUZZING
 
 import Foundation
+import os
 
 /// The frozen wall clock (`wallClockNow`), in seconds since the epoch, for
 /// the calls one test task makes; nil: the real one (spec §17.8's clock
@@ -50,6 +51,26 @@ enum RewrapTestSeam {
 /// audit record is written: a test rewrites the caller's buffer here.
 enum UnwrapTestSeam {
     @TaskLocal static var afterOpen: (@Sendable () -> Void)?
+}
+
+/// The folders key files may be in (`currentKeyFileRoots`), for tests and
+/// the fuzz harnesses, whose key files live in scratch folders.
+enum KeyFileRootsTestSeam {
+    /// Exactly these roots, for the calls one test task makes, whatever the
+    /// policy says: a test of the roots themselves. Refresh attempts, on
+    /// threads of their own, never see it.
+    @TaskLocal static var only: [String]?
+
+    private static let extraValue = OSAllocatedUnfairLock<[String]>(initialState: [NSTemporaryDirectory()])
+
+    /// Process-wide: folders allowed besides whatever the policy, or its
+    /// absence, allows. This process's temporary folder unless a harness
+    /// says otherwise, so the tests' scratch folders hold key files the
+    /// library reads; release builds have no such thing.
+    static var extra: [String] {
+        get { extraValue.withLock { $0 } }
+        set { extraValue.withLock { $0 = newValue } }
+    }
 }
 
 /// Every seam is process-wide: the session tests that use them run

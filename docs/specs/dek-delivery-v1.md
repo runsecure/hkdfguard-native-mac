@@ -1,6 +1,6 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (macOS)
 
-**Status:** Implemented in 0.9.4; the §5.3 amendment is implemented on this branch · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3, following the Linux spec)
+**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3, following the Linux spec)
 **Decision record:** [hkdfguard-native-linux ADR-0004](../../../hkdfguard-native-linux/docs/adr/0004-signed-ml-kem-dek-delivery.md)
 **Reference spec:** [hkdfguard-native-linux `docs/specs/dek-delivery-v1.md`](../../../hkdfguard-native-linux/docs/specs/dek-delivery-v1.md)
 **Applies to:** hkdfguard-native-mac.

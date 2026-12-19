@@ -723,7 +723,13 @@ func machinePolicyJSON() -> Data? {
         "machineKeyFolder": machineKeyFolder(),
         "systemContext": runningInSystemContext(),
     ]
-    switch currentMachinePolicy() {
+    let load = currentMachinePolicy()
+    // The folders key files may be in: what the library reads from and the
+    // command-line tool writes to.
+    if let roots = keyFileRoots(under: load) {
+        object["keyFileRoots"] = roots
+    }
+    switch load {
     case .none:
         object["mode"] = "development"
         object["kekSuite"] = SuitePolicy().provisionSuite.policyName
@@ -749,9 +755,6 @@ func machinePolicyJSON() -> Data? {
         object["kekSuite"] = policy.suites.provisionSuite.policyName
         object["requirePostQuantum"] = policy.suites.requirePostQuantum
         object["session"] = sessionPolicyJSON(policy.sessions)
-        if let roots = policy.keyFileRoots {
-            object["keyFileRoots"] = roots
-        }
     }
     return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
 }

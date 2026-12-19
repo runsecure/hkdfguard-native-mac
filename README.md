@@ -378,7 +378,7 @@ Console.app shows the same records live.
 | 1004 | error | A KEK was retired by the CLI's `retire` (written by the CLI, category `audit`); names its fingerprint, scope and the admin behind `sudo`. A corrupt item or file retired with `--corrupt` has no fingerprint: its record carries `kek_fingerprint=none corrupt=1`. |
 | 2000 | error | `KEK_ACCESS_DENIED`. |
 | 2002 | fault | `KEK_INVALID`. |
-| 2003 | error | Unwrap rejected a tampered, corrupted, misdirected or unknown-suite payload: `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`. |
+| 2003 | error | Unwrap rejected a tampered, corrupted, misdirected or unknown-suite payload: `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`. Or `hkdfguard_open_file` refused a key file outside every folder key files may be in (`FILE_OUTSIDE_ROOTS`); names the file. |
 | 2004 | fault | `POLICY_INVALID`: the production policy can't be used; every call fails closed until it is fixed (see [Production mode](#production-mode-machine-scoped-keks)). |
 | 2005 | fault | `PROVIDER_UNAVAILABLE`, `CRYPTO_ERROR`, `INTERNAL_ERROR`, or one of the macOS refinements of `PROVIDER_ERROR` (-96..-100). |
 | 2006 | fault | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
@@ -410,8 +410,9 @@ Encrypt and decrypt use these IDs with `op=hkdfguard_encrypt`,
 `op=hkdfguard_decrypt`, or `op=session_refresh` for the refresher. A
 session's reveal fails with the records an unwrap would write (2000, 2003,
 2004, 2005), and its key file's refusals with `hkdfguard_open_file`'s (2006 for a
-plaintext key; 2003 for an untrusted or malformed file, as the spec asks,
-where `hkdfguard_open_file` itself records nothing for those). A refresh
+plaintext key; 2003 for a file outside the key file folders, and for an
+untrusted or malformed one, as the spec asks, where `hkdfguard_open_file`
+itself records nothing for the last two). A refresh
 writes them at most once per attempt, and every record written for a
 session by the refresher names the session's identity as `session_euid`
 and `session_egid`: the record's own `uid` and `euid` are the process's.
@@ -458,7 +459,7 @@ not pass through it:
 ```c
 uint8_t wrapped[HKDFGUARD_WRAPPED_MAX_LEN];
 int wrapped_len = sizeof wrapped;
-int status = hkdfguard_open_file("/etc/example/ingest.key", wrapped, &wrapped_len);
+int status = hkdfguard_open_file("/Library/Application Support/HkdfGuard/keys/ingest/ingest.key", wrapped, &wrapped_len);
 if (status == 0)
     status = hkdfguard_unwrap_dek("com.example.ingest", wrapped, wrapped_len, dek, &dek_len);
 ```
@@ -480,6 +481,17 @@ reach `out` only on success; on any failure the whole declared capacity of
   made on the opened descriptor (`fstat`), so it describes the file that is
   actually read. At most 126 bytes are read, and a file larger than a
   payload is rejected from its size before any read.
+- **Where.** The folder the file is in, reached with every link in the
+  path followed, must be one of the folders key files may be in, or
+  beneath one at any depth, or it is `fileOutsideRoots` (-40), as on
+  Linux: by default `/Library/Application Support/HkdfGuard/keys`, and in
+  development mode (no policy) also `~/.hkdfguard`; under a policy, its
+  `KeyFileRoots` (see [Where key files may be](#where-key-files-may-be)).
+  Decided before the file is opened, so nothing outside the folders is
+  opened, not even to see what it is (a missing file is still
+  `fileNotFound`). The folder checks below come first: a key file in a
+  folder someone else could change is `fileInsecure` (-39) wherever it is.
+  Recorded as event 2003, naming the file.
 - **Ownership.** The file must be owned by the process's effective user
   **or by root**, and writable by no one but its owner, or it is
   `fileInsecure` (-39). The CLI's `wrap` output (0600) always passes. Root is accepted so an administrator or MDM can
@@ -524,9 +536,9 @@ reach `out` only on success; on any failure the whole declared capacity of
   mounts) is `fileInsecure` (-39): there every item reports whoever asks as
   its owner, so the owner checks above would prove nothing. A folder the `admin` group
   can write, such as `/Applications`, is refused: every administrator could
-  replace the key there without root. Keep key files under a root-owned
-  folder such as `/Library/Application Support/<app>` (`0755`), or in the
-  service account's home folder.
+  replace the key there without root. Keep key files in a folder per
+  service under `/Library/Application Support/HkdfGuard/keys` (`0755`,
+  root's), or, on a developer's Mac, under `~/.hkdfguard` (`0700`).
 - **Pass a trusted, absolute path.** The function opens what it is told.
   Don't hand it paths from untrusted input (its status codes say whether a
   file exists, is readable, and its size class — a small oracle if a
@@ -604,7 +616,7 @@ CLI prints, and the audit trail records, for
 | `-18` | `ERR_KEK_ACCESS_DENIED` | `keychainAccessDenied` | locked keychain / no UI session / ACL denial / declined prompt / missing entitlement / Secure Enclave won't load keys in this session (keybag locked, e.g. SSH after `security unlock-keychain`) / an ML-KEM KEK on a macOS before 26. **A key likely exists**; don't create or delete anything. Also, from wrap and provision, a P-256 KEK under the policy's `RequirePostQuantum`: `hkdfguard status` says so; retire it and provision again |
 | `-19` | `ERR_KEK_INVALID` | `kekCorrupted` | an item exists but can't be reconstructed into a key, and a throwaway probe key shows the enclave works in this session; never auto-replaced |
 | `-20` | `ERR_PROCESS_HARDENING_FAILED` | `processHardeningFailed` | `hkdfguard_harden_process` couldn't disable core dumps or debugger attachment, or (with `HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE`) the process can still be debugged by its own user |
-| `-32` | `ERR_FILE_NOT_FOUND` | `fileNotFound` | no file at the path, or a path component is not a directory (`hkdfguard_open_file` only, as are `-33` to `-39`) |
+| `-32` | `ERR_FILE_NOT_FOUND` | `fileNotFound` | no file at the path, or a path component is not a directory (`hkdfguard_open_file` only, as are `-33` to `-40`) |
 | `-33` | `ERR_FILE_ACCESS_DENIED` | `fileAccessDenied` | this process may not read the file or a directory on its path |
 | `-34` | `ERR_FILE_IO` | `fileIO` | a directory, FIFO, socket, or device; or `open`/`fstat`/`read` failed |
 | `-35` | `ERR_FILE_TOO_SHORT` | `fileTooShort` | fewer than 133 bytes, and not a plaintext DEK |
@@ -612,6 +624,7 @@ CLI prints, and the audit trail records, for
 | `-37` | `ERR_FILE_PLAINTEXT_KEY` | `fileUnprotectedKey` | the file appears to hold a bare, unwrapped DEK (any 32-byte value as raw/base64/hex matches). **Treat the key as exposed** and rotate it |
 | `-38` | `ERR_FILE_MALFORMED` | `fileMalformed` | 133 bytes, but the fingerprint is all zeros |
 | `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed), or a path through a link to a folder that someone else could retarget; owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file is directly in), or has an ACL letting someone else add or remove entries |
+| `-40` | `ERR_FILE_OUTSIDE_ROOTS` | `fileOutsideRoots` | the file's folder (links followed) is not one of the folders key files may be in, nor beneath one: the policy's `KeyFileRoots`, by default `/Library/Application Support/HkdfGuard/keys`, and `~/.hkdfguard` in development mode. It was not opened (see [Where key files may be](#where-key-files-may-be)) |
 | `-96` | `ERR_MAC_ACCESS_CONTROL_CREATION_FAILED` | `accessControlCreationFailed` | refines `ERR_PROVIDER_ERROR` (-4) |
 | `-97` | `ERR_MAC_KEY_GENERATION_FAILED` | `keyGenerationFailed` | the enclave refused to generate a key; refines -4 |
 | `-98` | `ERR_MAC_KEYCHAIN_WRITE_FAILED` | `keychainWriteFailed` | refines -4 |
@@ -659,7 +672,7 @@ const char* aad = "HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB";
 const uint8_t secret[] = "Server=db;Password=...";
 char value[HKDFGUARD_AEAD_VALUE_LEN(sizeof secret - 1) + 1];
 int value_len = sizeof value;
-int rc = hkdfguard_encrypt("com.example.orders", "/Library/Application Support/Orders/key.bin",
+int rc = hkdfguard_encrypt("com.example.orders", "/Library/Application Support/HkdfGuard/keys/orders/key.bin",
                            HKDFGUARD_AEAD_AES_256_GCM,
                            (const uint8_t*)aad, (int)strlen(aad),
                            secret, (int)(sizeof secret - 1),
@@ -668,7 +681,7 @@ int rc = hkdfguard_encrypt("com.example.orders", "/Library/Application Support/O
 
 uint8_t plain[256];
 int plain_len = sizeof plain;
-rc = hkdfguard_decrypt("com.example.orders", "/Library/Application Support/Orders/key.bin",
+rc = hkdfguard_decrypt("com.example.orders", "/Library/Application Support/HkdfGuard/keys/orders/key.bin",
                        HKDFGUARD_AEAD_AES_256_GCM,
                        (const uint8_t*)aad, (int)strlen(aad),
                        value, value_len, plain, &plain_len);
@@ -1286,36 +1299,69 @@ why. Services the policy doesn't list stay user-scoped. Leaving out
 `SecurityAdminGroup` or `DeploymentAdminGroup` lets any admin who can
 `sudo` act in that role.
 
-### Key file folders in the policy
+### Where key files may be
 
-`KeyFileRoots` lists the folders under which `hkdfguard wrap` and
-`hkdfguard rewrap`, **run as root**, may write a wrapped key file. Root can
-create a file in almost any folder, so without it a deployment admin whose
-`sudo` allows only `hkdfguard wrap` could still put a 133-byte file into
-`/etc/sudoers.d`, `/Library/LaunchDaemons` or the like: not content they
-choose, but enough to break whatever reads that folder.
+The library reads a key file only from a folder key files may be in, or
+one beneath it at any depth: `hkdfguard_open_file`, and the encrypt and
+decrypt sessions at their open and every refresh. A file anywhere else is
+`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` (`-40`), never opened, and recorded as
+audit event 2003 with its path. `hkdfguard wrap` and `hkdfguard rewrap`
+write a key file nowhere else either, whoever runs them, and check before
+any DEK is read or any key used. As on Linux, where the setting is
+`key_files.roots`.
+
+| Mode | Folders |
+|---|---|
+| Development (no policy) | `/Library/Application Support/HkdfGuard/keys`, and `~/.hkdfguard` in the home folder of the process's effective user |
+| Production, without `KeyFileRoots` | `/Library/Application Support/HkdfGuard/keys` |
+| Production, with `KeyFileRoots` | the folders it lists, and only those |
 
 | Setting | Type | Without it |
 |---|---|---|
-| `KeyFileRoots` | array of 1 to 32 absolute folder paths (no `.` or `..`, not `/`) | under a production policy, root writes no key file at all; with no policy (development mode), root is not limited |
+| `KeyFileRoots` | array of 1 to 64 absolute folder paths (no `.` or `..`, not `/`, none twice) | `/Library/Application Support/HkdfGuard/keys` |
 
-- A key file may be anywhere beneath a listed folder, in a subfolder
-  included. Folders are compared by identity (device and inode), not by
-  spelling.
-- Each listed folder is opened as `wrap` opens a key file's folder: with
-  no symbolic link on the way but macOS's own root-owned ones. A folder
-  that doesn't exist, or is reached through someone else's link, matches
-  nothing.
-- It limits root only. A user-scoped `wrap` run without `sudo` writes
-  where its account can, as before.
-- A policy that holds only suite settings is a production policy too: on
-  such a Mac, `sudo hkdfguard wrap` needs `KeyFileRoots` like any other.
-- A path is checked before any DEK is read or any key is used. Refused:
-  "as root, a key file is written only under one of the policy's
-  KeyFileRoots …; nothing was written".
-
-This is a Mac setting. The Linux and Windows policies have no equivalent
-yet.
+- **The default folder.** The installer package creates
+  `/Library/Application Support/HkdfGuard/keys`, `root:wheel 0755`, and
+  leaves an existing one as it is. Inside it, make a folder per service.
+  Installed some other way, create it yourself, the same way.
+- **`~/.hkdfguard`** is development mode's only: a developer's key files,
+  in a folder of their own (`mkdir -m 700 ~/.hkdfguard`). The home folder
+  is the user database's, not `$HOME`. A production policy doesn't allow
+  it unless it lists it.
+- **Listing roots replaces the default.** To keep it, list it too. To
+  allow more folders, list them all.
+- **Any depth.** `/Library/Application Support/HkdfGuard/keys` allows
+  `.../keys/orders/dek.key`. A root itself is not a key file.
+- **Compared by identity** (device and inode), not as text:
+  `/srv/keys` does not allow `/srv/keys-old/a.key`, and another spelling of
+  the same folder is the same folder.
+- **Links are judged by where they lead.** A link to a folder inside a
+  root that leads outside every root is refused; one elsewhere that leads
+  into a root is accepted (if it passes the folder checks). Each root is
+  opened the way a key file's folder is, so a root that doesn't exist, or
+  is reached through a link someone else could change, allows nothing.
+  The CLI is stricter: it writes only through macOS's own root-owned
+  links.
+- **On top of the ownership checks, never instead of them.** A key file
+  someone else could have replaced is `-39` wherever it is, so a root
+  listed by mistake (`/tmp`, say) still admits nothing untrusted.
+- **Invalid policies.** An empty list, a relative path, `.` or `..` in a
+  path, `/` itself, a duplicate, or more than 64 folders makes the whole
+  policy invalid (`-9`).
+- **Sessions.** A session reads its key file again at every refresh, with
+  the policy as it is then. One whose folder is removed from the roots
+  fails each refresh, and after `SessionMaxRefreshFailures` it is
+  suspended, as for any key file that stops passing its checks.
+- **Root.** Root can create a file in almost any folder, so without this
+  a deployment admin whose `sudo` allows only `hkdfguard wrap` could put a
+  133-byte file into `/etc/sudoers.d`, `/Library/LaunchDaemons` or the
+  like: not content they choose, but enough to break whatever reads that
+  folder (security review C1).
+- **Refused:** "<path> is not under a folder key files may be in (…), so
+  the library would refuse to read it (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS).
+  … Nothing was written".
+- **`hkdfguard_machine_policy`** reports the folders in effect as
+  `keyFileRoots`, the defaults included.
 
 ### When the policy goes away
 
@@ -1550,7 +1596,7 @@ sudo hkdfguard provision -sn com.example.orders            # security admin
 # fingerprint: 3f1c…e09a -- record this; retire requires it
 
 printf '%s' "$DEK_B64" | sudo hkdfguard wrap \
-    -kf /Library/Application\ Support/Orders/dek.key -sn com.example.orders \
+    -kf /Library/Application\ Support/Orders/keys/dek.key -sn com.example.orders \
     --dek-stdin -fp 3f1c…e09a                               # deployment admin
 
 sudo hkdfguard retire -sn com.example.orders -fp 3f1c…e09a # security admin
@@ -1570,8 +1616,8 @@ sudo hkdfguard retire -sn com.example.orders -fp 3f1c…e09a # security admin
   for its own commands only. Pin the deployment admins' `wrap` rule to the
   key file paths they may write: `wrap` runs as root, so it writes its
   output wherever `--key-file-path` says. It limits the damage a loose rule
-  can do: as root it writes only under the policy's `KeyFileRoots` (see
-  [Key file folders in the policy](#key-file-folders-in-the-policy));
+  can do: it writes only under the folders key files may be in (see
+  [Where key files may be](#where-key-files-may-be));
   `--force` replaces only an existing wrapped key, never any other file; a
   path containing `..` is refused under `sudo`; and nothing is written
   among hkdfguard's own files (machine KEKs, the policy, the installed
@@ -1581,10 +1627,10 @@ sudo hkdfguard retire -sn com.example.orders -fp 3f1c…e09a # security admin
   it in a wildcard:
 
   ```
-  %orders-deploy ALL = (root) /usr/local/bin/hkdfguard wrap -kf /Library/Application\ Support/Orders/dek.key -sn com.example.orders --dek-stdin -fp [0-9a-f]*
+  %orders-deploy ALL = (root) /usr/local/bin/hkdfguard wrap -kf /Library/Application\ Support/Orders/keys/dek.key -sn com.example.orders --dek-stdin -fp [0-9a-f]*
   ```
 
-  sudo's `*` matches spaces too, so a rule ending `-kf /Library/Application\ Support/Orders/*`
+  sudo's `*` matches spaces too, so a rule ending `-kf /Library/Application\ Support/Orders/keys/*`
   also allows whatever is added after the path: another `-sn`, `--group`,
   `--force`, `--dek-file`. And `--dek-file` should not be left open: under
   `sudo` the tool reads as root, so it accepts any root-only file. Its
@@ -1906,8 +1952,9 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
   (where the local `policy.plist` and the production-mode marker live; a
   folder root made beneath it is fine). Run as root, it also refuses a
   `<path>` containing `..`, so a sudoers rule that pins `wrap` to a folder
-  can't be walked out of, and, under a production policy, a `<path>`
-  outside the policy's `KeyFileRoots`.
+  can't be walked out of. And whoever runs it, it refuses a `<path>`
+  outside the folders key files may be in (see
+  [Where key files may be](#where-key-files-may-be)).
 
 Exit codes: `0` success, `1` runtime failure, `2` argument error (usage
 printed). Nothing persistent is touched until every argument is validated.
@@ -1944,7 +1991,7 @@ Example pipeline use:
 
 ```sh
 hkdfguard provision -sn com.example.ingest      # prints "fingerprint: <hex>" -- record it
-printf '%s' "$DEK_B64" | hkdfguard wrap -kf /etc/example/ingest.key -sn com.example.ingest \
+printf '%s' "$DEK_B64" | hkdfguard wrap -kf ~/.hkdfguard/ingest/ingest.key -sn com.example.ingest \
     --dek-stdin -fp <recorded fingerprint>                     # refuses if the KEK is not that one
 
 # Later, after migrating everything to a new service name:
@@ -2001,7 +2048,7 @@ printf '%s' "$DEK_B64" | hkdfguard seal-dek --service-name com.example.orders \
     --expires-in 15m --dek-stdin --sign-key signer.key --out dek.envelope
 
 # Mac:
-hkdfguard wrap -kf ~/Library/Orders/orders.key -sn com.example.orders \
+hkdfguard wrap -kf ~/.hkdfguard/orders/orders.key -sn com.example.orders \
     --dek-envelope-file dek.envelope -fp <KEK fingerprint from provision>
 ```
 
@@ -2076,11 +2123,11 @@ anything.
 
 ```sh
 # A value from encrypted configuration: strip the port's prefix first.
-hkdfguard decrypt -kf "/Library/Application Support/Orders/key.bin" -sn com.example.orders \
+hkdfguard decrypt -kf "/Library/Application Support/HkdfGuard/keys/orders/key.bin" -sn com.example.orders \
     -alg aesgcm256 -sid ConnectionStrings:Db -v "${VALUE#enc::v*::}"
 
 # Straight into the program that needs it, as exact bytes.
-printf '%s' "$VALUE" | hkdfguard decrypt -kf "/Library/Application Support/Orders/key.bin" \
+printf '%s' "$VALUE" | hkdfguard decrypt -kf "/Library/Application Support/HkdfGuard/keys/orders/key.bin" \
     -sn com.example.orders -alg chachapoly --purpose none --value-stdin --raw | consumer
 ```
 
@@ -2962,7 +3009,7 @@ for f, value_t in ((lib.hkdfguard_encrypt, u8p), (lib.hkdfguard_decrypt, ctypes.
 def as_bytes(data):
     return (ctypes.c_uint8 * len(data)).from_buffer_copy(data), len(data)
 
-SERVICE, KEY_FILE = b"com.example.orders", b"/Library/Application Support/Orders/key.bin"
+SERVICE, KEY_FILE = b"com.example.orders", b"/Library/Application Support/HkdfGuard/keys/orders/key.bin"
 aad, aad_len = as_bytes(b"HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB")
 
 def encrypt(plaintext: bytes) -> str:
@@ -3144,7 +3191,12 @@ Thirteen Swift Testing suites. The four largest:
   leaves the old key) and the overwrite of the replaced file, the reserved
   locations, file permissions, exit codes, and —
   hosted — the bundled CLI's data-protection provision/wrap/retire with
-  this host unwrapping.
+  this host unwrapping. It runs the Release tool and library, which read
+  key files only from the folders key files may be in, so it keeps its key
+  files in `~/.hkdfguard/cli-tests-<uuid>` (created `0700`; run folders more
+  than a day old are removed) and expects development mode (no policy).
+  The library's own suites run on its Debug build, whose test seam
+  (`KeyFileRootsTestSeam`) adds the process's temporary folder.
 
 - **`HkdfGuardSessionTests`** (`.serialized`) covers encrypt and decrypt
   (spec §11) with software KEKs, so it runs on CI without a Secure Enclave
