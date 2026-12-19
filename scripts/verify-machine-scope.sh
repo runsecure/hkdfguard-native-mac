@@ -11,7 +11,12 @@
 #     second run verifies it
 #   - wrap: refused for an admin outside DeploymentAdminGroup, then done in
 #     the system job, --fingerprint confirmed, the payload naming the suite,
-#     the key file given to the runner group by default
+#     the key file given to the runner group by default; a user-scoped
+#     `wrap --force` over that key file refused for the same admin; a key
+#     file outside the policy's KeyFileRoots refused, and with none set,
+#     one outside the default /Library/Application Support/HkdfGuard/keys
+#   - as root: `__system-job` refused outside the system context, and an
+#     inserted library root doesn't control stops the tool
 #   - unwrap: works for a LaunchDaemon running as a RunnerGroup member
 #     (nobody); refused from this Terminal (root, via sudo) and for an
 #     account outside the group
@@ -192,9 +197,33 @@ GROUP_GID="$(dscl . -read "/Groups/$GROUP" PrimaryGroupID 2>/dev/null | awk '{pr
 dscacheutil -flushcache
 dsmemberutil flushcache >/dev/null 2>&1
 
+echo "== the tool as root (security review C5, C6)"
+# C5: the job's side runs only as the LaunchDaemon job, never from a login
+# session -- a second administrator can't race a live job for its DEK.
+OUT=$("$CLI" __system-job "$HG/jobs/job.verify" 2>&1)
+expect "__system-job from this Terminal is refused" "never from a login session" "$OUT"
+# C6: any image loaded into the tool that root alone doesn't control stops
+# it, not just the executable and libhkdfguard: here a library of
+# $SUDO_USER's, inserted through DYLD_INSERT_LIBRARIES (the staged tool is
+# not built with the Hardened Runtime, so dyld honors it).
+INSERTED="$(sudo -u "$SUDO_USER" mktemp -d /tmp/hkdfguard-verify.XXXXXX)"
+printf 'void hkdfguard_verify_inserted(void) {}\n' > "$INSERTED/i.c"
+cc -dynamiclib "$INSERTED/i.c" -o "$INSERTED/i.dylib" 2>/dev/null && chown -R "$SUDO_USER" "$INSERTED"
+if [[ -f "$INSERTED/i.dylib" ]]; then
+    OUT=$(DYLD_INSERT_LIBRARIES="$INSERTED/i.dylib" "$CLI" status -sn com.hkdfguard.verify.mlkem 2>&1)
+    expect "a library root doesn't control, loaded into the tool, stops it" "i.dylib, loaded into it, must be owned by root" "$OUT"
+else
+    fail "could not build a library to insert"
+fi
+rm -rf "$INSERTED"
+
 # The suite pass in progress: its service, key file, and the policy's suite
 # settings (empty: the defaults).
 SERVICE=""; KEYFILE=""; SUITE_KEYS=""
+# Where key files may be (KeyFileRoots, security review C1; the library
+# reads none elsewhere): this script's key folder. Emptied for the one case
+# that checks a policy without it, where the default applies.
+ROOTS_KEYS="<key>KeyFileRoots</key><array><string>$STAGE/keys</string></array>"
 
 write_policy() { # write_policy <security group> <deployment group>
     cat > "$POLICY" <<PLIST
@@ -207,6 +236,7 @@ write_policy() { # write_policy <security group> <deployment group>
   <key>SecurityAdminGroup</key><string>$1</string>
   <key>DeploymentAdminGroup</key><string>$2</string>
   $SUITE_KEYS
+  $ROOTS_KEYS
 </dict></plist>
 PLIST
     chown root:wheel "$POLICY"; chmod 0644 "$POLICY"
@@ -305,6 +335,34 @@ verify_suite() { # verify_suite <tag> <suite name> <suite byte> <KEK file format
     [[ "$(byte_at 32 "$KEYFILE")" = "$suite_byte" ]] && pass "the payload names suite $suite_byte" \
         || fail "the payload names suite $(byte_at 32 "$KEYFILE"), not $suite_byte"
     expect "the key file goes to the runner group by default" "root:$GROUP 640" "$(stat -f '%Su:%Sg %Lp' "$KEYFILE" 2>&1)"
+
+    # Security review 2026-12-18, M1: a user-scoped name on the command line
+    # doesn't make replacing the machine service's key file a user-scoped
+    # wrap. Root replacing a file sealed to another KEK takes the deployment
+    # role, --fingerprint or not.
+    write_policy admin "$GROUP"      # a security admin, not a deployment admin
+    local BEFORE
+    BEFORE=$(shasum -a 256 "$KEYFILE")
+    OUT=$("$CLI" wrap -kf "$KEYFILE" -sn "$SERVICE.user" --dek-file "$STAGE/dek.b64" --force -fp "$(printf '%064d' 1)" 2>&1)
+    expect "a user-scoped wrap --force over a machine key file is refused" "replacing it as root takes the deployment role" "$OUT"
+    expect "for an admin outside DeploymentAdminGroup" "not a member of $GROUP, the policy's DeploymentAdminGroup" "$OUT"
+    [[ "$(shasum -a 256 "$KEYFILE")" = "$BEFORE" ]] && pass "and the machine key file is unchanged" \
+        || fail "the machine key file was replaced"
+    write_policy admin admin
+
+    # Security review C1: a key file is written only under the policy's
+    # KeyFileRoots -- not in a root-only folder elsewhere (the staging
+    # folder's out/ stands in for /etc/sudoers.d) -- and, when the policy
+    # names none, only under the default, which this script's folder isn't.
+    OUT=$("$CLI" wrap -kf "$STAGE/out/c1-$tag.key" -sn $SERVICE --dek-file "$STAGE/dek.b64" -fp "$FP" 2>&1)
+    expect "as root, a key file outside KeyFileRoots is refused" "is not under a folder key files may be in" "$OUT"
+    [[ ! -e "$STAGE/out/c1-$tag.key" ]] && pass "and nothing was written there" || fail "a key file was written outside KeyFileRoots"
+    ROOTS_KEYS=""; write_policy admin admin
+    OUT=$("$CLI" wrap -kf "$KEYFILE" -sn $SERVICE --dek-file "$STAGE/dek.b64" -fp "$FP" --force 2>&1)
+    expect "with no KeyFileRoots in the policy, only the default folder is allowed" "(/Library/Application Support/HkdfGuard/keys)" "$OUT"
+    OUT=$("$STAGE/bin/consumer" "$KEYFILE" $SERVICE 2>&1)
+    expect "and the library won't read a key file outside it" "open=-40" "$OUT"
+    ROOTS_KEYS="<key>KeyFileRoots</key><array><string>$STAGE/keys</string></array>"; write_policy admin admin
 
     echo "== $suite: 3. unwrap (runtime)"
     OUT=$(consumer_daemon nobody "$tag-nobody-1")

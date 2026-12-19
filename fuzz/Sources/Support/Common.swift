@@ -94,6 +94,10 @@ let fuzzDirectory: String = {
     guard chmod(base, 0o700) == 0, chmod(path, 0o700) == 0 else {
         finding("fuzz setup: can't make \(path) private")
     }
+    // The library reads key files only from the folders key files may be in
+    // (KeyFileRoots): the harnesses' own folder is one, and nothing else
+    // added, so an arbitrary path is judged against the real roots.
+    KeyFileRootsTestSeam.extra = [path]
     return path
 }()
 

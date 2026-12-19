@@ -729,22 +729,36 @@ public func hkdfguard_unwrap_dek(
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
+    // The record names the payload that was opened: the library's own copy,
+    // not the caller's buffer read again, which the caller may have changed
+    // meanwhile (security review L3).
+    var opened: Data?
     let status = zeroingOutOnFailure(outPtr, outLen) {
-        unwrapDekCore(servicePtr: servicePtr, wrappedPtr: wrappedPtr, wrappedLen: wrappedLen, outPtr: outPtr, outLen: outLen)
+        let (status, payload) = unwrapDekCore(servicePtr: servicePtr, wrappedPtr: wrappedPtr, wrappedLen: wrappedLen, outPtr: outPtr, outLen: outLen)
+        opened = payload
+        return status
     }
-    let consumed = status == HKDFGuardStatus.success.rawValue
-        ? wrappedPtr.map { UnsafeBufferPointer(start: $0, count: Int(wrappedLen)) } : nil
-    auditDekCall(.unwrap, servicePtr, status: status, payload: consumed)
+    #if DEBUG || HKDFGUARD_FUZZING
+    UnwrapTestSeam.afterOpen?()
+    #endif
+    if status == HKDFGuardStatus.success.rawValue, let opened {
+        opened.withUnsafeBytes { raw in
+            auditDekCall(.unwrap, servicePtr, status: status, payload: raw.bindMemory(to: UInt8.self))
+        }
+    } else {
+        auditDekCall(.unwrap, servicePtr, status: status, payload: nil)
+    }
     return status
 }
 
+/// The status and, on success, the copy of the payload that was opened.
 private func unwrapDekCore(
     servicePtr: UnsafePointer<CChar>?,
     wrappedPtr: UnsafePointer<UInt8>?,
     wrappedLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
-) -> Int32 {
+) -> (Int32, Data?) {
     withPolicySnapshot {
         unwrapDekUnderPolicy(servicePtr: servicePtr, wrappedPtr: wrappedPtr, wrappedLen: wrappedLen, outPtr: outPtr, outLen: outLen)
     }
@@ -756,18 +770,18 @@ private func unwrapDekUnderPolicy(
     wrappedLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
-) -> Int32 {
+) -> (Int32, Data?) {
     // Argument checks, all before any keychain
     // lookup or Secure Enclave operation.
     guard let outLen, let wrappedPtr else {
-        return HKDFGuardStatus.invalidInputLength.rawValue
+        return (HKDFGuardStatus.invalidInputLength.rawValue, nil)
     }
     let capacity = outLen.pointee
     guard wrappedLen >= 0, capacity >= 0 else {
-        return HKDFGuardStatus.invalidInputLength.rawValue
+        return (HKDFGuardStatus.invalidInputLength.rawValue, nil)
     }
     guard let servicePtr, let service = normalizedService(from: servicePtr) else {
-        return HKDFGuardStatus.invalidServiceIdentifier.rawValue
+        return (HKDFGuardStatus.invalidServiceIdentifier.rawValue, nil)
     }
 
     // The plaintext size is a constant: a too-small buffer -- including the
@@ -776,16 +790,16 @@ private func unwrapDekUnderPolicy(
     // for a caller who cannot receive it.
     guard Int(capacity) >= hkdfguardDekLength else {
         outLen.pointee = Int32(hkdfguardDekLength)
-        return HKDFGuardStatus.outputBufferTooSmall.rawValue
+        return (HKDFGuardStatus.outputBufferTooSmall.rawValue, nil)
     }
     guard let outPtr else {
-        return HKDFGuardStatus.invalidInputLength.rawValue // a declared capacity with nowhere to write
+        return (HKDFGuardStatus.invalidInputLength.rawValue, nil) // a declared capacity with nowhere to write
     }
 
     // Every payload this library produces is exactly hkdfguardWrappedLength
     // bytes, so anything else is malformed and rejected before it is read.
     guard wrappedLen == Int32(hkdfguardWrappedLength) else {
-        return HKDFGuardStatus.payloadMalformed.rawValue
+        return (HKDFGuardStatus.payloadMalformed.rawValue, nil)
     }
 
     // The payload is copied once, here, and only the copy is looked at from
@@ -798,7 +812,7 @@ private func unwrapDekUnderPolicy(
     // with the DEK is unknown here, so the encrypt limit can't apply.
     guard let limits = currentPayloadPolicy()?.ages else {
         machineLog.error("hkdfguard_unwrap_dek for service \(service, privacy: .public) can't use the policy: it is invalid")
-        return HKDFGuardStatus.policyInvalid.rawValue
+        return (HKDFGuardStatus.policyInvalid.rawValue, nil)
     }
     // Decrypted straight into the caller's buffer (its capacity was checked
     // above): the library keeps no copy of the DEK of its own to clean up.
@@ -809,11 +823,11 @@ private func unwrapDekUnderPolicy(
         } ?? HKDFGuardStatus.success.rawValue
     })
     guard openStatus == HKDFGuardStatus.success.rawValue else {
-        return openStatus
+        return (openStatus, nil)
     }
     outLen.pointee = Int32(hkdfguardDekLength)
 
-    return HKDFGuardStatus.success.rawValue
+    return (HKDFGuardStatus.success.rawValue, payload)
 }
 
 /// Everything `hkdfguard_unwrap_dek` checks about a payload, from its
@@ -955,7 +969,12 @@ func openPayload(_ payload: Data, kek: KEK, service: String, into out: UnsafeMut
     }
 
     // Read from the header only now that it has authenticated (spec §17.1).
-    if let admit, let createdAt = payloadDekCreatedAt(bytes) {
+    // A payload that authenticated always carries it; if it somehow didn't,
+    // the age check must not be skipped (security review L7a).
+    if let admit {
+        guard let createdAt = payloadDekCreatedAt(bytes) else {
+            return HKDFGuardStatus.unexpectedOutputLength.rawValue // INTERNAL_ERROR
+        }
         let admitted = admit(createdAt)
         guard admitted == HKDFGuardStatus.success.rawValue else {
             return admitted

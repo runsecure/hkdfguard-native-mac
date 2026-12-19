@@ -195,8 +195,15 @@ final class Session: @unchecked Sendable {
     let memoryProtection: UInt32
     /// HMAC-SHA-256(process_key, DEK) (spec §5.6): not secret.
     private let commit: [UInt8]
-    /// [AES-256-GCM's, ChaCha20-Poly1305's] (spec §8).
-    private let budgets: [EncryptionBudget]
+    /// The registry indexes of [AES-256-GCM's, ChaCha20-Poly1305's] keys
+    /// (spec §8), and the registry. An entry is taken at the first
+    /// encryption with that algorithm and given back when the session ends.
+    private let budgetIndexes: [[UInt8]]
+    private let registry: EncryptionBudgets
+    /// The entries this session holds; guarded by `budgetLock` (taken under
+    /// `keys`, before the registry's lock).
+    private let budgetLock = PThreadMutex()
+    private var heldBudgets: [EncryptionBudget?] = [nil, nil]
 
     // MARK: Key state, guarded by `keys`.
     let keys = PThreadRWLock()
@@ -207,8 +214,8 @@ final class Session: @unchecked Sendable {
     var lastReveal: UInt64
     var refreshNs: UInt64
     var maxFailures: UInt32
-    /// The age limits from the policy read at open or by the last
-    /// successful refresh (spec §17.4).
+    /// The age limits from the policy read at open or by the last refresh
+    /// attempt that read it, whatever that attempt's outcome (spec §17.4).
     var ages: DekAgeLimits
 
     // MARK: The refresher's state, guarded by `schedule`.
@@ -244,7 +251,7 @@ final class Session: @unchecked Sendable {
     private var authLast: UInt64?
 
     fileprivate init(key: SessionCacheKey, slot: SessionSlot, memoryProtection: UInt32, commit: [UInt8],
-                     budgets: [EncryptionBudget], payload: Data, fileID: KeyFileID, dekCreatedAt: UInt64,
+                     budgetIndexes: [[UInt8]], registry: EncryptionBudgets, payload: Data, fileID: KeyFileID, dekCreatedAt: UInt64,
                      settings: SessionPolicy, start: UInt64) {
         self.key = key
         switch key.source {
@@ -260,7 +267,8 @@ final class Session: @unchecked Sendable {
         self.slot = slot
         self.memoryProtection = memoryProtection
         self.commit = commit
-        self.budgets = budgets
+        self.budgetIndexes = budgetIndexes
+        self.registry = registry
         let refresh = UInt64(settings.refreshSeconds) * nanosecondsPerSecond
         self.lastReveal = start
         self.refreshNs = refresh
@@ -275,6 +283,7 @@ final class Session: @unchecked Sendable {
 
     deinit {
         secureZero(&payload) // not secret, but wiped when the session ends (spec §5.2 step 7)
+        releaseBudgets() // a no-op once endRemoved has given them back
         // `slot` wipes its whole block and returns it to the slab as it goes.
     }
 
@@ -324,8 +333,28 @@ final class Session: @unchecked Sendable {
         }
     }
 
+    /// `algorithm`'s budget, its registry entry taken on first use. The
+    /// caller holds `keys` and is about to encrypt.
     func budget(_ algorithm: AeadAlgorithm) -> EncryptionBudget {
-        budgets[algorithm.index]
+        budgetLock.withLock {
+            if let held = heldBudgets[algorithm.index] {
+                return held
+            }
+            let taken = registry.acquire(budgetIndexes[algorithm.index])
+            heldBudgets[algorithm.index] = taken
+            return taken
+        }
+    }
+
+    /// Gives back every registry entry this session holds. The caller holds
+    /// `keys` for writing, so no encryption is using them.
+    private func releaseBudgets() {
+        budgetLock.withLock {
+            for index in heldBudgets.indices where heldBudgets[index] != nil {
+                registry.release(budgetIndexes[index])
+                heldBudgets[index] = nil
+            }
+        }
     }
 
     func commitMatches(_ dek: UnsafeRawBufferPointer, processKey: UnsafeRawBufferPointer) -> Bool {
@@ -403,6 +432,7 @@ final class Session: @unchecked Sendable {
         if status != .ended {
             slot.wipe(active)
             status = .ended
+            releaseBudgets()
         }
         keys.unlock()
     }
@@ -746,9 +776,9 @@ final class SessionCache: @unchecked Sendable {
         let dek = UnsafeRawBufferPointer(start: slot.dek(0), count: 32)
         let chacha = UnsafeRawBufferPointer(start: slot.chacha(0), count: 32)
         let commit = hmacSHA256(key: slab.processKey, message: dek)
-        let budgets = [
-            self.budgets.budget(for: hmacSHA256(key: slab.budgetKey, message: dek)),
-            self.budgets.budget(for: hmacSHA256(key: slab.budgetKey, message: chacha)),
+        let budgetIndexes = [
+            hmacSHA256(key: slab.budgetKey, message: dek),
+            hmacSHA256(key: slab.budgetKey, message: chacha),
         ]
         // Locked only when both the slot's memory and the header's are.
         let memoryProtection = slab.isLocked ? slotSlab.protectionBits : slotSlab.protectionBits & ~SessionMemoryProtection.locked
@@ -757,7 +787,8 @@ final class SessionCache: @unchecked Sendable {
             op: op, service: key.service, source: source, payload: payload,
             refreshSeconds: settings.refreshSeconds, maxRefreshFailures: settings.maxRefreshFailures,
             idleSeconds: settings.idleSeconds, memoryProtection: memoryProtection))
-        let session = Session(key: key, slot: slot, memoryProtection: memoryProtection, commit: commit, budgets: budgets,
+        let session = Session(key: key, slot: slot, memoryProtection: memoryProtection, commit: commit,
+                              budgetIndexes: budgetIndexes, registry: budgets,
                               payload: Data(payload), fileID: fileID, dekCreatedAt: dekCreatedAt, settings: settings, start: start)
         return (HKDFGuardStatus.success.rawValue, session)
     }

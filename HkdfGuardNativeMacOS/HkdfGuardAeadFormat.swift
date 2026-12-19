@@ -309,6 +309,11 @@ final class EncryptionBudget: @unchecked Sendable {
         case refused(first: Bool, limit: UInt64)
     }
 
+    /// The encryptions counted so far.
+    var used: UInt64 {
+        lock.withLock { count }
+    }
+
     /// Takes one unit, before encrypting. Not refunded if the encryption
     /// then fails.
     func consume() -> Consumed {
@@ -325,28 +330,71 @@ final class EncryptionBudget: @unchecked Sendable {
 }
 
 /// Budgets by registry index, `HMAC-SHA-256(budget_key, key)`, so the index
-/// is no stable fingerprint of the key. Entries outlive sessions and are
-/// never freed: an idle eviction and a reopen must not reset a key's count,
-/// and two path spellings of one key file share it.
+/// is no stable fingerprint of the key; two path spellings of one key file
+/// share one. An entry is taken at a session's first encryption with that
+/// key and algorithm, and given back when the session ends: then, if no
+/// other live session holds it and its count is below the keep threshold
+/// (2^16), it is removed, so a process using one wrapped key per object
+/// does not grow the registry for its whole life. An entry that reached the
+/// threshold is kept, and its count survives every later session of that
+/// key (spec §8, §16.9).
 final class EncryptionBudgets: @unchecked Sendable {
-    // @unchecked: `budgets` is guarded by `lock`.
+    // @unchecked: `budgets` is guarded by `lock`. Lock order: a session's
+    // budget lock, then this one, then an EncryptionBudget's.
     private let lock = PThreadMutex()
-    private var budgets: [[UInt8]: EncryptionBudget] = [:]
+    private struct Entry {
+        let budget: EncryptionBudget
+        var holders: Int
+    }
+    private var budgets: [[UInt8]: Entry] = [:]
 
-    func budget(for index: [UInt8]) -> EncryptionBudget {
+    static let keepAt: UInt64 = 1 << 16
+
+    /// The keep threshold, lowered by the test seam.
+    static var keepThreshold: UInt64 {
+        #if DEBUG || HKDFGUARD_FUZZING
+        if let lowered = SessionTestSeams.budgetKeepThreshold {
+            return lowered
+        }
+        #endif
+        return keepAt
+    }
+
+    /// Takes `index`'s entry for one more session, creating it if need be.
+    func acquire(_ index: [UInt8]) -> EncryptionBudget {
         lock.withLock {
-            if let existing = budgets[index] {
-                return existing
+            if var existing = budgets[index] {
+                existing.holders += 1
+                budgets[index] = existing
+                return existing.budget
             }
             let budget = EncryptionBudget()
-            budgets[index] = budget
+            budgets[index] = Entry(budget: budget, holders: 1)
             return budget
+        }
+    }
+
+    /// Gives back one session's hold on `index`. Decided under `lock`, so no
+    /// other session can be taking the same entry at that moment.
+    func release(_ index: [UInt8]) {
+        lock.withLock {
+            guard var entry = budgets[index] else { return }
+            entry.holders -= 1
+            if entry.holders <= 0 && entry.budget.used < Self.keepThreshold {
+                budgets.removeValue(forKey: index)
+            } else {
+                budgets[index] = entry
+            }
         }
     }
 
     #if DEBUG || HKDFGUARD_FUZZING
     func removeAllForTests() {
         lock.withLock { budgets.removeAll() }
+    }
+
+    var countForTests: Int {
+        lock.withLock { budgets.count }
     }
     #endif
 }

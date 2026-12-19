@@ -64,12 +64,19 @@ while [ $# -gt 0 ]; do
             ;;
         --configuration)
             CONFIGURATION="${2:?--configuration requires a value}"
-            # Release carries the PRODUCTION access group; this script only
-            # provisions test fixtures, which belong in the test-only group.
-            if [ "$CONFIGURATION" = "Release" ]; then
-                echo "error: --configuration Release would provision into the production com.hkdfguard.keys group; use Debug" >&2
-                exit 2
-            fi
+            # Only the configurations known to sign with the test-only access
+            # group. Anything else is refused, not just the spelling
+            # "Release": xcodebuild matches configuration names without
+            # regard to case, so "release" is Release too, with the
+            # PRODUCTION group (security review B1). This script only
+            # provisions test fixtures.
+            case "$CONFIGURATION" in
+                Debug|DebugHosted) ;;
+                *)
+                    echo "error: --configuration must be Debug or DebugHosted (the configurations signed with the test-only access group); \"$CONFIGURATION\" could provision into the production com.hkdfguard.keys group" >&2
+                    exit 2
+                    ;;
+            esac
             shift 2
             ;;
         -h|--help)

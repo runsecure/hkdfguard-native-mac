@@ -10,9 +10,20 @@
 //  symbols for it.
 //
 
+// build-dist.sh builds what ships with HKDFGUARD_RELEASE_BUILD set. Every
+// test seam in the library is behind DEBUG, HKDFGUARD_FUZZING or
+// HKDFGUARD_BENCH, and xcodebuild takes build settings from the
+// environment -- an OTHER_SWIFT_FLAGS of -DDEBUG would compile them into a
+// Release dylib (security review B5, V5). So a release build that meets
+// any of them stops here rather than ship them.
+#if HKDFGUARD_RELEASE_BUILD && (DEBUG || HKDFGUARD_FUZZING || HKDFGUARD_BENCH)
+#error("HKDFGUARD_RELEASE_BUILD with DEBUG, HKDFGUARD_FUZZING or HKDFGUARD_BENCH: a release build would ship the test seams")
+#endif
+
 #if DEBUG || HKDFGUARD_FUZZING
 
 import Foundation
+import os
 
 /// The frozen wall clock (`wallClockNow`), in seconds since the epoch, for
 /// the calls one test task makes; nil: the real one (spec §17.8's clock
@@ -36,6 +47,32 @@ enum RewrapTestSeam {
     @TaskLocal static var beforeSeal: (@Sendable () -> Void)?
 }
 
+/// Runs inside hkdfguard_unwrap_dek once the payload has opened, before its
+/// audit record is written: a test rewrites the caller's buffer here.
+enum UnwrapTestSeam {
+    @TaskLocal static var afterOpen: (@Sendable () -> Void)?
+}
+
+/// The folders key files may be in (`currentKeyFileRoots`), for tests and
+/// the fuzz harnesses, whose key files live in scratch folders.
+enum KeyFileRootsTestSeam {
+    /// Exactly these roots, for the calls one test task makes, whatever the
+    /// policy says: a test of the roots themselves. Refresh attempts, on
+    /// threads of their own, never see it.
+    @TaskLocal static var only: [String]?
+
+    private static let extraValue = OSAllocatedUnfairLock<[String]>(initialState: [NSTemporaryDirectory()])
+
+    /// Process-wide: folders allowed besides whatever the policy, or its
+    /// absence, allows. This process's temporary folder unless a harness
+    /// says otherwise, so the tests' scratch folders hold key files the
+    /// library reads; release builds have no such thing.
+    static var extra: [String] {
+        get { extraValue.withLock { $0 } }
+        set { extraValue.withLock { $0 = newValue } }
+    }
+}
+
 /// Every seam is process-wide: the session tests that use them run
 /// serialized, and nothing else in the test run opens a session.
 enum SessionTestSeams {
@@ -46,6 +83,7 @@ enum SessionTestSeams {
     // `lock`, through the accessors below.
     nonisolated(unsafe) private static var clockValue: UInt64?
     nonisolated(unsafe) private static var budgetLimitValues: (warnAt: UInt64, limit: UInt64)?
+    nonisolated(unsafe) private static var budgetKeepThresholdValue: UInt64?
     nonisolated(unsafe) private static var manualValue = false
     nonisolated(unsafe) private static var failWithValue: Int32 = 0
     nonisolated(unsafe) private static var hangValue = false
@@ -109,6 +147,12 @@ enum SessionTestSeams {
     static var budgetLimits: (warnAt: UInt64, limit: UInt64)? {
         get { lock.withLock { budgetLimitValues } }
         set { lock.withLock { budgetLimitValues = newValue } }
+    }
+
+    /// Lowered keep threshold for registry entries (spec §8); nil: 2^16.
+    static var budgetKeepThreshold: UInt64? {
+        get { lock.withLock { budgetKeepThresholdValue } }
+        set { lock.withLock { budgetKeepThresholdValue = newValue } }
     }
 
     // MARK: Refresher

@@ -482,15 +482,39 @@ struct HkdfGuardDeliveryFormatTests {
         state = state.recording(createdAt: 120, envelopeID: Self.id(3), now: 130)
         #expect(state == ReplayState(floor: 120, entries: [.init(createdAt: 120, envelopeID: Self.id(3))]))
         // A sender whose clock runs ahead raises the floor only to this
-        // Mac's clock, so an envelope a correct clock seals next is accepted.
+        // Mac's clock, and its envelope stays remembered above the floor.
         state = state.recording(createdAt: 400, envelopeID: Self.id(4), now: 130)
         #expect(state.floor == 130)
         #expect(state.entries.map(\.createdAt) == [400])
-        #expect(state.verdict(createdAt: 131, envelopeID: Self.id(5), now: 132) == .fresh)
         #expect(state.verdict(createdAt: 400, envelopeID: Self.id(4), now: 132) != .fresh, "still remembered")
-        state = state.recording(createdAt: 131, envelopeID: Self.id(5), now: 132)
-        #expect(state.floor == 131)
-        #expect(Set(state.entries.map(\.envelopeID)) == [Self.id(4), Self.id(5)])
+    }
+
+    // Spec §5.3, second rule: nothing older than the newest accepted.
+    @Test func afterAFastClockEnvelopeAnOlderOneIsRefusedUntilTheClockPassesIt() {
+        // B, dated 270 s ahead of the Mac's clock, is accepted at 130.
+        var state = ReplayState.empty.recording(createdAt: 120, envelopeID: Self.id(1), now: 130)
+        state = state.recording(createdAt: 400, envelopeID: Self.id(2), now: 130)
+        #expect(state.floor == 130)
+        // A, sealed before B and never delivered, dated above the floor but
+        // before B: refused, so it can't replace B's DEK.
+        let older = state.verdict(createdAt: 200, envelopeID: Self.id(3), now: 131)
+        #expect(older != .fresh)
+        if case .replayed(let why) = older {
+            #expect(why.contains("400"), "names when deliveries resume: \(why)")
+        }
+        // A correctly dated envelope is refused while the clock is behind B...
+        #expect(state.verdict(createdAt: 300, envelopeID: Self.id(4), now: 300) != .fresh)
+        #expect(state.verdict(createdAt: 399, envelopeID: Self.id(4), now: 399) != .fresh)
+        // ...and accepted once it is dated at or after B: equal passes.
+        #expect(state.verdict(createdAt: 400, envelopeID: Self.id(4), now: 400) == .fresh)
+        #expect(state.verdict(createdAt: 401, envelopeID: Self.id(4), now: 401) == .fresh)
+        // An envelope dated after B is accepted at once, whatever the clock.
+        #expect(state.verdict(createdAt: 401, envelopeID: Self.id(5), now: 131) == .fresh)
+        // Accepting one dated at B keeps B remembered beside it.
+        state = state.recording(createdAt: 400, envelopeID: Self.id(4), now: 400)
+        #expect(state.floor == 400)
+        #expect(Set(state.entries.map(\.envelopeID)) == [Self.id(2), Self.id(4)])
+        #expect(state.verdict(createdAt: 400, envelopeID: Self.id(2), now: 401) != .fresh, "B still refused")
     }
 
     @Test func twoEnvelopesOfTheSameSecondAreBothAcceptedInEitherOrder() {
@@ -1204,6 +1228,11 @@ struct HkdfGuardDeliveryCheckTests {
         }
         // Exported, defined symbols, one name a line (both architectures of a universal build).
         let exported = Set(try nm(["-gUj"]).split(separator: "\n").map(String.init))
+        // Exactly the checked-in list build-dist.sh enforces (security review B6).
+        let listed = try String(contentsOf: DeliveryVectorFile.macRoot.appendingPathComponent("HkdfGuardNativeMacOS/libhkdfguard.exports"), encoding: .utf8)
+        let expected = Set(listed.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") })
+        #expect(exported.subtracting(expected).isEmpty, "exported but not in libhkdfguard.exports: \(exported.subtracting(expected).sorted())")
+        #expect(expected.subtracting(exported).isEmpty, "in libhkdfguard.exports but not exported: \(expected.subtracting(exported).sorted())")
         let header = try String(contentsOf: DeliveryVectorFile.macRoot.appendingPathComponent("HkdfGuardNativeMacOS/hkdfguard.h"), encoding: .utf8)
         let cFunctions = Set(exported.filter { $0.hasPrefix("_hkdfguard_") })
         #expect(!cFunctions.isEmpty)
@@ -1214,7 +1243,7 @@ struct HkdfGuardDeliveryCheckTests {
         let entryPoints = Set(exported.filter { $0.hasPrefix("_hkdfguard.") })
         #expect(entryPoints == Set(["plaintext_allowed", "key_create", "key_rotate", "key_retire", "key_show", "remove_service",
                                     "wrap_envelope", "commit", "abandon", "detail"].map { "_hkdfguard.delivery.\($0)" }
-                                   + ["_hkdfguard.rewrap.key_file", "_hkdfguard.rewrap.replaced"]))
+                                   + ["_hkdfguard.rewrap.key_file", "_hkdfguard.rewrap.replaced", "_hkdfguard.rewrap.not_replaced"]))
         #expect(!header.contains("hkdfguard.delivery") && !header.contains("hkdfguard_delivery") && !header.contains("wrap_envelope"),
                 "the header declares a delivery function")
         #expect(!header.contains("hkdfguard.rewrap"), "the header declares the command-line tool's rewrap entry points")

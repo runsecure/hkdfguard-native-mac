@@ -14,7 +14,8 @@
 #
 # Nor are a local policy.plist or the production-mode marker beside it: a
 # reinstalled library must find this Mac still in production mode. Delete
-# them by hand to return the Mac to development mode.
+# them by hand to return the Mac to development mode. Nor are key files:
+# $root_dir/keys, the default folder for them, is removed only if empty.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -51,6 +52,11 @@ if [ -e "$root_dir" ] || [ -L "$root_dir" ]; then
     if [ -d "$root_dir/v1" ] && [ ! -L "$root_dir/v1" ]; then
         rm -rf "$root_dir/v1"
         echo "==> Removed $root_dir/v1"
+    fi
+    if [ -d "$root_dir/keys" ] && [ ! -L "$root_dir/keys" ]; then
+        rmdir "$root_dir/keys" 2>/dev/null \
+            && echo "==> Removed $root_dir/keys (it was empty)" \
+            || echo "==> Left $root_dir/keys: it holds key files"
     fi
     rmdir "$root_dir" 2>/dev/null || true
     if [ -e "$root_dir/production-mode" ] || [ -L "$root_dir/production-mode" ]; then

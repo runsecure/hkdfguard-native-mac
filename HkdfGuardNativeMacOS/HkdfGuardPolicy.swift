@@ -58,6 +58,112 @@ struct MachinePolicy: Equatable {
     var suites = SuitePolicy()
     var sessions = SessionPolicy()
     var delivery = DeliveryPolicy()
+    /// `KeyFileRoots`: the folders a key file may be in, at any depth --
+    /// the only ones the library reads one from (`FILE_OUTSIDE_ROOTS`) and
+    /// the command-line tool writes one to, as Linux's `key_files.roots`.
+    /// nil: not set, and `defaultKeyFileRoots` apply. Listing roots replaces
+    /// the defaults; to keep them, list them too.
+    var keyFileRoots: [String]? = nil
+}
+
+/// The most folders `KeyFileRoots` may name, as on Linux.
+let keyFileRootsMaxCount = 64
+
+/// Where key files may be when the policy doesn't say (`KeyFileRoots`
+/// unset), or there is no policy: beside the policy and the machine KEKs,
+/// in a folder of its own. The installer package creates it, root:wheel
+/// 0755; make a folder per service inside it.
+let defaultKeyFileRoots = ["/Library/Application Support/HkdfGuard/keys"]
+
+/// In development mode (no policy) a key file may also be in this folder of
+/// the effective user's home, at any depth: `~/.hkdfguard`.
+let developmentKeyFileFolderName = ".hkdfguard"
+
+/// The effective user's home folder from the user database -- not `$HOME`,
+/// which whoever started the process chose. nil if there is none.
+func effectiveUserHomeFolder() -> String? {
+    var entry = passwd()
+    var result: UnsafeMutablePointer<passwd>?
+    var buffer = [CChar](repeating: 0, count: 16_384)
+    guard getpwuid_r(geteuid(), &entry, &buffer, buffer.count, &result) == 0,
+          result != nil, let dir = entry.pw_dir else {
+        return nil
+    }
+    let home = String(cString: dir)
+    guard home.hasPrefix("/"), home != "/" else {
+        return nil
+    }
+    return home
+}
+
+/// The folders a key file may be in, at any depth, under `load`: the
+/// policy's `KeyFileRoots`, else `defaultKeyFileRoots`, and in development
+/// mode `~/.hkdfguard` as well. nil: the policy is invalid, so nothing is
+/// allowed (POLICY_INVALID).
+func keyFileRoots(under load: PolicyLoad) -> [String]? {
+    var roots: [String]
+    switch load {
+    case .invalid:
+        return nil
+    case .none:
+        roots = defaultKeyFileRoots
+        if let home = effectiveUserHomeFolder() {
+            roots.append((home.hasSuffix("/") ? String(home.dropLast()) : home) + "/" + developmentKeyFileFolderName)
+        }
+    case .loaded(let policy):
+        roots = policy.keyFileRoots ?? defaultKeyFileRoots
+    }
+    return roots
+}
+
+/// The folders a key file may be in now (see `keyFileRoots(under:)`), as
+/// every key-file read asks -- a session's refreshes included, on threads
+/// of their own -- or nil when the policy is invalid.
+func currentKeyFileRoots() -> [String]? {
+    #if DEBUG || HKDFGUARD_FUZZING
+    if let only = KeyFileRootsTestSeam.only {
+        return only
+    }
+    let load = SessionTestSeams.policy ?? currentMachinePolicy()
+    return keyFileRoots(under: load).map { $0 + KeyFileRootsTestSeam.extra }
+    #else
+    return keyFileRoots(under: currentMachinePolicy())
+    #endif
+}
+
+/// Validates `KeyFileRoots`: a non-empty array of at most 64 absolute
+/// folder paths, each without "." or ".." components, not "/" itself, at
+/// most PATH_MAX bytes, none twice. Trailing slashes are dropped. Whether a
+/// folder exists is the tool's question when it writes, not the policy's.
+func parseKeyFileRoots(_ raw: Any?) throws -> [String]? {
+    guard let raw else {
+        return nil
+    }
+    guard let paths = raw as? [Any], !paths.isEmpty, paths.count <= keyFileRootsMaxCount else {
+        throw PolicyError(reason: "KeyFileRoots must be an array of 1 to \(keyFileRootsMaxCount) folder paths")
+    }
+    var roots: [String] = []
+    for entry in paths {
+        guard let path = entry as? String else {
+            throw PolicyError(reason: "KeyFileRoots must hold strings (folder paths)")
+        }
+        let parts = path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+        guard path.hasPrefix("/"), path.utf8.count < Int(PATH_MAX), !path.utf8.contains(0) else {
+            throw PolicyError(reason: "KeyFileRoots: \"\(path)\" is not an absolute folder path")
+        }
+        guard !parts.isEmpty else {
+            throw PolicyError(reason: "KeyFileRoots: \"/\" would allow a key file anywhere; name the folders key files belong in")
+        }
+        guard !parts.contains("."), !parts.contains("..") else {
+            throw PolicyError(reason: "KeyFileRoots: \"\(path)\" contains \".\" or \"..\"; give the folder's path without them")
+        }
+        let normalized = "/" + parts.joined(separator: "/")
+        guard !roots.contains(normalized) else {
+            throw PolicyError(reason: "KeyFileRoots names \"\(normalized)\" twice")
+        }
+        roots.append(normalized)
+    }
+    return roots
 }
 
 /// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6): who may sign
@@ -328,7 +434,7 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             "SessionMaxSessions", "SessionRequireLockedMemory", "SessionMaxWrappedSessions",
             "PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds",
             "DeliveryMaxEnvelopeLifetimeSeconds", "DeliveryClockSkewSeconds", "DeliveryRequireSigned",
-            "DeliveryPinnedSigners",
+            "DeliveryPinnedSigners", "KeyFileRoots",
         ]
         if let unknown = Set(values.keys).subtracting(known).sorted().first {
             throw PolicyError(reason: "unknown setting \"\(unknown)\"")
@@ -381,7 +487,8 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             machineServices: services,
             suites: suites,
             sessions: try parseSessionPolicy(values),
-            delivery: try parseDeliveryPolicy(values, machineServices: Set(services.keys))))
+            delivery: try parseDeliveryPolicy(values, machineServices: Set(services.keys)),
+            keyFileRoots: try parseKeyFileRoots(values["KeyFileRoots"])))
     } catch let error as PolicyError {
         return .invalid("\(source): \(error.reason)")
     } catch {

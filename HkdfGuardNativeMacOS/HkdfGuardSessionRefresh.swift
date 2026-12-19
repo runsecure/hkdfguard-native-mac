@@ -236,18 +236,35 @@ private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UIn
     session.keys.readLock()
     let staging = 1 - session.active
     session.keys.unlock()
-    // The policy this attempt read governs the session from now on.
+    // The policy this attempt read governs the session from now on, whatever
+    // the attempt's outcome: its age limits too, so a tightened limit
+    // reaches a session whose provider is failing, a fail-open one included
+    // (spec §17.4). An attempt that could not read the policy changes none.
+    var expired = false
+    if case .expired = outcome {
+        expired = true
+    }
     if let settings {
         session.scheduleRefreshNs = UInt64(settings.refreshSeconds) * nanosecondsPerSecond
         session.setIdle(seconds: settings.idleSeconds)
         session.keys.writeLock()
         session.refreshNs = session.scheduleRefreshNs
         session.maxFailures = settings.maxRefreshFailures
+        session.ages = settings.ages
         session.keys.unlock()
+        // Past PayloadMaxAgeSeconds under the policy just read, whether or
+        // not the provider answered: the session ends (spec §17.4). A
+        // revealed DEK was checked in revealAgain; this catches the rest.
+        if !expired, let refusal = dekAgeRefusal(settings.ages, createdAt: session.dekCreatedAt, encrypt: false) {
+            _ = refuseDekByAge(DekAgeRefused(op: .sessionRefresh, service: session.service, source: session.auditSource,
+                                             payload: session.payload, dekCreatedAt: session.dekCreatedAt, sessionEnded: true),
+                               settings.ages, refusal)
+            expired = true
+        }
     }
     // An expired DEK ends the session however late the attempt finished:
     // ending is never unsafe, and its keys must not be used again.
-    if case .expired = outcome {
+    if expired {
         session.slot.wipe(staging)
         session.schedule.unlock()
         scheduleHeld = false
@@ -295,9 +312,6 @@ private func finishAttempt(_ cache: SessionCache, _ session: Session, start: UIn
         session.active = staging
         session.slot.wipe(old)
         session.lastReveal = start
-        if let settings {
-            session.ages = settings.ages // the limits this successful refresh read (spec §17.4)
-        }
         let resumed = session.status == .suspended
         session.status = .active
         session.keys.unlock()
