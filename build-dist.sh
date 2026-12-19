@@ -59,6 +59,42 @@ if [ "$(/usr/bin/id -u)" -eq 0 ]; then
     exit 1
 fi
 
+# The environment is an allow-list, not a deny-list (security review B5):
+# xcodebuild turns every environment variable into a build setting -- an
+# OTHER_SWIFT_FLAGS of -DDEBUG compiles the test seams into the Release
+# dylib -- and SwiftPM, clang and codesign read others. So the script runs
+# again under `env -i`, keeping only the variables named here, until the
+# environment holds nothing else. Proxy settings (http_proxy and the like)
+# are dropped too: nothing here needs one on a release machine.
+BUILD_DIST_ENVIRONMENT=(
+    HOME USER LOGNAME SHELL TMPDIR TERM LANG LC_ALL DEVELOPER_DIR
+    HKDFGUARD_RELEASE HKDFGUARD_SIGN_IDENTITY HKDFGUARD_NOTARY_PROFILE
+    HKDFGUARD_APP_EXPORT HKDFGUARD_APP_PROFILE HKDFGUARD_TEAM_ID
+    HKDFGUARD_ASC_KEY_PATH HKDFGUARD_ASC_KEY_ID HKDFGUARD_ASC_ISSUER_ID
+)
+environment_is_clean() {
+    local name allowed
+    while IFS= read -r name; do
+        case "$name" in
+            PATH|PWD|OLDPWD|SHLVL|_) continue ;; # set by the shell itself
+        esac
+        allowed=0
+        for keep in "${BUILD_DIST_ENVIRONMENT[@]}"; do
+            [ "$name" = "$keep" ] && { allowed=1; break; }
+        done
+        [ "$allowed" -eq 1 ] || return 1
+    done < <(compgen -e)
+    return 0
+}
+if ! environment_is_clean; then
+    kept=()
+    for name in "${BUILD_DIST_ENVIRONMENT[@]}"; do
+        [ -n "${!name+set}" ] && kept+=("$name=${!name}")
+    done
+    exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${kept[@]+"${kept[@]}"} "$BASH" "${BASH_SOURCE[0]}" "$@"
+fi
+environment_is_clean || { echo "error: the environment could not be reduced to the allow-list" >&2; exit 1; }
+
 # This script signs what every machine will trust; don't let the caller's
 # environment decide which codesign/xcodebuild/swift/security/curl it runs.
 # PATH is pinned to the system folders. TOOLCHAINS (an alternate Swift
@@ -83,6 +119,7 @@ DIST="$ROOT/dist"
 CLI_PKG="$ROOT/hkdfguard-cli"
 DYLIB_NAME="libhkdfguard.dylib"
 HEADER="$ROOT/HkdfGuardNativeMacOS/hkdfguard.h"
+EXPORTS="$ROOT/HkdfGuardNativeMacOS/libhkdfguard.exports"
 
 # Signing identity for every artifact below. Override with
 # HKDFGUARD_SIGN_IDENTITY=... (e.g. a "Developer ID Application" identity for
@@ -433,8 +470,15 @@ build_arch() {
         CODE_SIGN_STYLE=Manual \
         CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
         DEVELOPMENT_TEAM="$TEAM_ID" \
+        'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_RELEASE_BUILD' \
         build
     [ -f "$dylib_dir/$DYLIB_NAME" ] || fail "expected $dylib_dir/$DYLIB_NAME after the xcodebuild above"
+    # HKDFGUARD_RELEASE_BUILD makes the library refuse to compile alongside
+    # DEBUG, HKDFGUARD_FUZZING or HKDFGUARD_BENCH; this checks the result
+    # too, before anything is stripped: no test seam's symbol is in it.
+    if nm "$dylib_dir/$DYLIB_NAME" | grep -qE 'TestSeams|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'; then
+        fail "$dylib_dir/$DYLIB_NAME contains test seams; it was built with DEBUG or another test condition"
+    fi
 
     echo "==> Building hkdfguard for $arch (release)"
     # A dedicated --scratch-path: SwiftPM caches the evaluated manifest (and
@@ -475,6 +519,24 @@ build_arch() {
     # CLI keeps only what dyld needs. Both are signed afterwards, below.
     strip -S -x -no_code_signature_warning "$out/$DYLIB_NAME"
     strip -no_code_signature_warning "$out/hkdfguard"
+
+    echo "==> Checking $rid/$DYLIB_NAME's exports against $(basename "$EXPORTS")"
+    # Exactly the checked-in list (security review B6): a function made
+    # public by mistake, or an entry point dropped, stops the release here.
+    # Update the list with the change that adds or removes an export.
+    local expected_exports actual_exports
+    expected_exports="$(grep -v '^#' "$EXPORTS" | LC_ALL=C sort -u)"
+    actual_exports="$(nm -gUj "$out/$DYLIB_NAME" | LC_ALL=C sort -u)"
+    if [ "$expected_exports" != "$actual_exports" ]; then
+        echo "  expected (<) vs exported (>):" >&2
+        diff <(printf '%s\n' "$expected_exports") <(printf '%s\n' "$actual_exports") >&2 || true
+        fail "$rid/$DYLIB_NAME's exports differ from $EXPORTS"
+    fi
+    # And every C function the header declares is among them.
+    local declared
+    for declared in $(grep -oE '\bhkdfguard_[a-z0-9_]+\(' "$HEADER" | tr -d '(' | LC_ALL=C sort -u); do
+        grep -qx "_$declared" <<<"$actual_exports" || fail "hkdfguard.h declares $declared, which $rid/$DYLIB_NAME does not export"
+    done
 
     echo "==> Making $rid/hkdfguard self-contained"
     # As linked (see Package.swift), the CLI finds the dylib via an -rpath
@@ -560,7 +622,10 @@ build_app() {
     # with the production group, every production KEK on this Mac would be
     # usable through it. HKDFGUARD_APP_ENTITLEMENTS is the app target's own
     # build setting (the file its Release configuration signs with); no other
-    # target reads it.
+    # target reads it. Its project default is the test-only file, so that a
+    # Release build made any other way (Xcode's Profile action, a bare
+    # xcodebuild) is never debuggable with the production group; only this
+    # script names the production file.
     local expected_group="$TEAM_ID.$ACCESS_GROUP_SUFFIX"
     local entitlements_file="hkdfguard.entitlements"
     if [ "$APP_EXPORT" != "developer-id" ]; then
@@ -576,9 +641,11 @@ build_app() {
     # a protected signature of itself (see main.swift); a debugging export
     # is development-signed and stays advisory. The smoke test after
     # stapling proves the strict build starts.
-    local strict_conditions=()
+    # HKDFGUARD_RELEASE_BUILD always (see the library's
+    # HkdfGuardSessionTestSeams.swift): this archive is what ships.
+    local strict_conditions=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_RELEASE_BUILD')
     if [ "$APP_EXPORT" = "developer-id" ]; then
-        strict_conditions=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_STRICT_HARDENING')
+        strict_conditions=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_RELEASE_BUILD HKDFGUARD_STRICT_HARDENING')
     fi
 
     # Automatic signing lets xcodebuild create or download what it needs

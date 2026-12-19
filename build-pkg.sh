@@ -93,7 +93,12 @@ else
     IDENTITY="${HKDFGUARD_INSTALLER_IDENTITY:-}"
     identities="$(security find-identity -v)"
     if [ -z "$IDENTITY" ]; then
-        IDENTITY="$(grep -o "\"Developer ID Installer: [^\"]*($TEAM_ID)\"" <<<"$identities" | head -1 | tr -d '"')" || true
+        # Exactly one for this team, or stop -- never guess between two, as
+        # build-release.sh does for the Developer ID Application identity.
+        matches="$(grep -o "\"Developer ID Installer: [^\"]*($TEAM_ID)\"" <<<"$identities" | tr -d '"' | LC_ALL=C sort -u)" || true
+        count="$(printf '%s' "$matches" | grep -c . || true)"
+        [ "$count" -le 1 ] || fail "found $count \"Developer ID Installer\" identities for team $TEAM_ID; set HKDFGUARD_INSTALLER_IDENTITY to the one to use"
+        IDENTITY="$matches"
     fi
     [ -n "$IDENTITY" ] && grep -qF "\"$IDENTITY\"" <<<"$identities" || fail "$(cat <<EOF
 no "Developer ID Installer" certificate for team $TEAM_ID in your keychain.

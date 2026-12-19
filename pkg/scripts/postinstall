@@ -1,6 +1,13 @@
 #!/bin/sh
 # postinstall for com.hkdfguard.native. Runs as root after the payload is
-# in place. Its only job is the PATH symlink:
+# in place. It creates the default folder for key files,
+#
+#   /Library/Application Support/HkdfGuard/keys   root:wheel 0755
+#
+# (the library reads key files only from the policy's KeyFileRoots, by
+# default this folder), only if nothing is there: an existing one is left as
+# it is, as Linux's packages leave /var/lib/hkdfguard/keys. And it makes the
+# PATH symlink:
 #
 #   /usr/local/bin/hkdfguard
 #       -> /Library/Application Support/HkdfGuard/v1/hkdfguard
@@ -46,6 +53,15 @@ has_allow_acl() {
     printf '%s\n' "$acl_listing" | grep -qE '^ *[0-9]+: .* allow '
 }
 
+keys_dir="$volume/Library/Application Support/HkdfGuard/keys"
+if [ ! -e "$keys_dir" ] && [ ! -L "$keys_dir" ]; then
+    if mkdir -m 0755 "$keys_dir" && chown root:wheel "$keys_dir"; then
+        log "created $keys_dir (root:wheel 0755): make a folder per service in it for its key files"
+    else
+        log "could not create $keys_dir; create it, root:wheel 0755, before writing key files there"
+    fi
+fi
+
 if [ ! -x "$volume$cli" ]; then
     log "$volume$cli is missing; no PATH symlink"
     exit 0
@@ -62,10 +78,12 @@ for dir in "$volume/usr/local" "$bin_dir"; do
     fi
 done
 
-# Both folders, not just bin: whoever can write /usr/local can rename bin
+# Every folder from the volume down, not just bin: whoever can write
+# /usr/local (or /usr, or the volume's root) can rename the folder below
 # away and put their own bin/hkdfguard in its place, or swap it for a
-# symlink between the checks here and the ln below.
-for dir in "$volume/usr/local" "$bin_dir"; do
+# symlink between the checks here and the ln below. ("$volume" is "" for
+# the usual install on /, which is checked as "/".)
+for dir in "${volume:-/}" "$volume/usr" "$volume/usr/local" "$bin_dir"; do
     owner="$(stat -f '%u' "$dir")"
     mode="$(stat -f '%Lp' "$dir")"
     if [ "$owner" != 0 ] || [ $(( 0$mode & 022 )) -ne 0 ]; then

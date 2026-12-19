@@ -201,7 +201,7 @@ func normalizedService(from servicePtr: UnsafePointer<CChar>) -> String? {
 /// case that means "no key exists"; the other two failure cases mean the
 /// keychain would not or could not answer, and a key may well exist — the
 /// callers below must never treat those as a clean slate.
-private enum KEKLookup {
+enum KEKLookup {
     case found(Data)
     case notFound
     /// Locked keychain / no UI session, ACL denial, user declined the
@@ -212,24 +212,72 @@ private enum KEKLookup {
 
 private let keychainLog = Logger(subsystem: "com.hkdfguard", category: "keychain")
 
+/// What the legacy-mode search for more than one matching item found.
+enum KeychainDuplicateSearch: Equatable {
+    /// At most one item: the first-match read that follows is the answer.
+    case atMostOne
+    /// More than one keychain in the search list holds the item.
+    case several(Int)
+    /// The search could not be answered for want of access: a locked
+    /// keychain in the search list, say. A duplicate may be in it.
+    case accessDenied
+    case failed(OSStatus)
+}
+
+/// In legacy mode the search list spans more than one keychain (login and
+/// System, plus any the user added), so the same service can have an item
+/// in each, and a first-match lookup would quietly take whichever comes
+/// first. More than one is refused instead: nothing says which is the
+/// service's. (The data-protection keychain holds at most one item per
+/// service and account, and is not searched.)
+///
+/// The search fails closed (security review L4): only a successful answer
+/// of at most one item, or "no item", lets the read go ahead. A search
+/// that could not be answered -- a locked keychain, a denied ACL, any
+/// other error -- is the caller's failure, never a pass, since the
+/// keychain it could not search may hold a second item.
+func searchForDuplicateKeychainItems(
+    _ attributes: [String: Any],
+    copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+) -> KeychainDuplicateSearch {
+    var count = attributes
+    count[kSecMatchLimit as String] = kSecMatchLimitAll
+    count[kSecReturnPersistentRef as String] = true
+    var found: CFTypeRef?
+    switch copyMatching(count as CFDictionary, &found) {
+    case errSecSuccess:
+        guard let refs = found as? [Data] else { return .failed(errSecInternalError) }
+        return refs.count > 1 ? .several(refs.count) : .atMostOne
+    case errSecItemNotFound:
+        return .atMostOne
+    case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled, errSecMissingEntitlement:
+        return .accessDenied
+    case let status:
+        return .failed(status)
+    }
+}
+
 /// Looks up the persisted Secure Enclave key's opaque data representation
 /// in the keychain, under the caller-supplied service identifier.
-private func loadKEKDataRepresentation(service: String, mode: KeychainMode) -> KEKLookup {
-    // In legacy mode the search list spans more than one keychain (login
-    // and System, plus any the user added), so the same service can have a
-    // KEK item in each, and a first-match lookup would quietly take
-    // whichever comes first. More than one is refused instead: nothing
-    // says which is the service's KEK. (The data-protection keychain holds
-    // at most one item per service and account.)
+/// `copyMatching` is `SecItemCopyMatching` everywhere but in a test of what
+/// its answers are turned into.
+func loadKEKDataRepresentation(
+    service: String, mode: KeychainMode,
+    copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
+) -> KEKLookup {
     if case .legacy = mode {
-        var count = keychainItemAttributes(service: service, mode: mode)
-        count[kSecMatchLimit as String] = kSecMatchLimitAll
-        count[kSecReturnPersistentRef as String] = true
-        var found: CFTypeRef?
-        if SecItemCopyMatching(count as CFDictionary, &found) == errSecSuccess,
-           let refs = found as? [Data], refs.count > 1 {
-            keychainLog.error("\(service, privacy: .public): \(refs.count) keychains in the search list hold a KEK item for this service; refusing to choose one. Remove the stray ones (`security find-generic-password -s \(service, privacy: .public) -a \(hkdfguardKeychainAccount, privacy: .public)` shows each)")
+        switch searchForDuplicateKeychainItems(keychainItemAttributes(service: service, mode: mode), copyMatching: copyMatching) {
+        case .atMostOne:
+            break
+        case .several(let count):
+            keychainLog.error("\(service, privacy: .public): \(count) keychains in the search list hold a KEK item for this service; refusing to choose one. Remove the stray ones (`security find-generic-password -s \(service, privacy: .public) -a \(hkdfguardKeychainAccount, privacy: .public)` shows each)")
             return .failed(errSecDuplicateItem)
+        case .accessDenied:
+            keychainLog.error("\(service, privacy: .public): a keychain in the search list could not be searched for a second KEK item (locked, or access denied); refusing rather than taking the first match")
+            return .accessDenied
+        case .failed(let status):
+            keychainLog.error("\(service, privacy: .public): searching the keychains for a second KEK item failed (OSStatus \(status, privacy: .public)); refusing rather than taking the first match")
+            return .failed(status)
         }
     }
     var query = keychainItemAttributes(service: service, mode: mode)
@@ -237,7 +285,7 @@ private func loadKEKDataRepresentation(service: String, mode: KeychainMode) -> K
     query[kSecMatchLimit as String] = kSecMatchLimitOne
 
     var item: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    let status = copyMatching(query as CFDictionary, &item)
     switch status {
     case errSecSuccess:
         guard let data = takeKeychainSecret(item) else { return .failed(errSecInternalError) }

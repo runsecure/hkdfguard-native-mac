@@ -123,10 +123,42 @@ The results:
 
 - the run's **summary page**: a table per target with executions, corpus size, and whether there was a finding;
 - a **failed run** when a target has a finding or no longer builds;
-- for a finding, a **code scanning alert**: Security tab, tool `hkdfguard-fuzz`, filtered to the branch that was fuzzed. It says what failed and holds the input (base64, with the commands that replay it) and the end of the fuzzer's log (`fuzz/finding_sarif.py`).
+- for a finding, a **code scanning alert**: Security tab, tool `hkdfguard-fuzz`, filtered to the branch that was fuzzed. It says what failed and holds the input (base64, with the commands that replay it) and the end of the fuzzer's log (`fuzz/finding_sarif.py`);
+- and a **second copy**, the artifact `fuzz-finding-<target>-<run id>`, kept 90 days: the same SARIF and the raw inputs, encrypted (S/MIME, AES-256) so only the maintainer's key and the report job's key open it.
 
 A finding's input reproduces whatever it found.
-So in CI the log and summary say only *that* a target failed, no artifact is kept, and the alert, which only people with write access can read, is the only copy.
+So in CI the log and summary say only *that* a target failed, the only artifact is encrypted, and the alert is readable only by people with write access.
 An alert is never closed by a later night: replay its input against the fix, dismiss it by hand, and add the input to the target's seeds.
+
+The fuzz jobs run the fuzzed branch's code, so they hold no secret and no permission beyond reading the repository.
+A separate `report` job, which runs nothing from that branch, holds `security-events: write` and the key that decrypts a finding, and uploads each one to code scanning.
+
+### Where a finding goes: the two certificates
+
+A finding is encrypted to the two certificates in `.github/fuzz-findings/`, read from the workflow's own commit (the default branch), not from the branch being fuzzed.
+Until both are there and unexpired, every fuzz job fails before fuzzing, rather than lose a finding.
+Make them once, outside the repository:
+
+```sh
+# The maintainer's: the key stays with you (a password manager, say), never in GitHub.
+openssl req -x509 -newkey rsa:3072 -days 3650 -subj "/CN=hkdfguard fuzz findings: maintainer" \
+  -keyout fuzz-findings-maintainer.key -out maintainer.pem
+# The report job's: its key becomes the FUZZ_FINDINGS_CI_KEY secret, then is deleted here.
+openssl req -x509 -newkey rsa:3072 -days 3650 -nodes -subj "/CN=hkdfguard fuzz findings: CI" \
+  -keyout fuzz-findings-ci.key -out ci.pem
+```
+
+Commit `maintainer.pem` and `ci.pem` to `.github/fuzz-findings/` on the default branch.
+Create the environment `fuzz-report` (Settings → Environments), restricted to the default branch, and give it the secret `FUZZ_FINDINGS_CI_KEY` holding the whole of `fuzz-findings-ci.key`; then delete that file.
+
+To read the second copy, download the artifact from the run and:
+
+```sh
+openssl smime -decrypt -binary -inform DER -in finding.p7m \
+  -inkey fuzz-findings-maintainer.key -recip maintainer.pem -out finding.tar
+tar -xf finding.tar   # finding.sarif, finding.env, inputs/
+```
+
+Replace both certificates before they expire (ten years from when they were made).
 
 A scheduled workflow runs from the default branch's copy of the file and fuzzes `develop`.

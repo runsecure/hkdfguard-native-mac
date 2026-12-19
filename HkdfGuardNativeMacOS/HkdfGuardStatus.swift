@@ -169,6 +169,15 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
     /// The CLI's `wrap` writes owner-only, 0600, which always passes.
     case fileInsecure = -39
 
+    /// HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS: the key file's folder, reached
+    /// with every symlink in the path followed, is not at or beneath one of
+    /// the folders key files may be in -- the policy's `KeyFileRoots`, or by
+    /// default `/Library/Application Support/HkdfGuard/keys` (and, in
+    /// development mode, this user's `~/.hkdfguard`). The file was not
+    /// opened. The checks behind `fileInsecure` come first: a file someone
+    /// else could have replaced is that, wherever it is. As on Linux.
+    case fileOutsideRoots = -40
+
     // MARK: macOS-specific — each refines HKDFGUARD_ERR_PROVIDER_ERROR (-4).
 
     /// HKDFGUARD_ERR_MAC_ACCESS_CONTROL_CREATION_FAILED:
@@ -321,6 +330,7 @@ extension HKDFGuardStatus {
         case .fileUnprotectedKey: return "ERR_FILE_PLAINTEXT_KEY"
         case .fileMalformed: return "ERR_FILE_MALFORMED"
         case .fileInsecure: return "ERR_FILE_UNTRUSTED"
+        case .fileOutsideRoots: return "ERR_FILE_OUTSIDE_ROOTS"
         case .accessControlCreationFailed: return "ERR_MAC_ACCESS_CONTROL_CREATION_FAILED"
         case .keyGenerationFailed: return "ERR_MAC_KEY_GENERATION_FAILED"
         case .keychainWriteFailed: return "ERR_MAC_KEYCHAIN_WRITE_FAILED"

@@ -16,7 +16,8 @@ import os
 ///   0 = success, -1 = invalidInputLength, -2 = outputBufferTooSmall,
 ///   -32 = fileNotFound, -33 = fileAccessDenied,
 ///   -34 = fileIO, -35 = fileTooShort, -36 = fileTooLong,
-///   -37 = fileUnprotectedKey, -38 = fileMalformed, -39 = fileInsecure
+///   -37 = fileUnprotectedKey, -38 = fileMalformed, -39 = fileInsecure,
+///   -40 = fileOutsideRoots
 ///   (the shared HkdfGuard status table; see hkdfguard.h).
 ///
 /// `hkdfguard_open_file` never touches the keychain or the Secure Enclave,
@@ -25,6 +26,11 @@ import os
 /// (`wrapWriteOpenFileThenUnwrapRecoversOriginalDEK`) lives in that suite.
 @Suite
 struct HkdfGuardOpenFileTests {
+
+    /// Sets the calling thread's own working directory (nil: back to the
+    /// process's). In libSystem, but in no public header.
+    @_silgen_name("pthread_chdir_np")
+    private static func pthreadChdir(_ path: UnsafePointer<CChar>?) -> Int32
 
     private static let wrappedLength = 133 // 32 fingerprint + 1 suite + 32 salt + 12 nonce + 8 dek_created_at + 32 ct + 16 tag
 
@@ -393,7 +399,109 @@ struct HkdfGuardOpenFileTests {
                      "\(path) is no longer root-owned, owner-writable only, single-link")
         try #require(info.st_size > off_t(Self.wrappedLength), "\(path) is no longer larger than a payload")
 
-        #expect(Self.openFile(path).status == -36)
+        // Its folder is no key file root; made one here, the ownership
+        // check is what's tested.
+        let status = KeyFileRootsTestSeam.$only.withValue(["/System/Library/CoreServices"]) { Self.openFile(path).status }
+        #expect(status == -36)
+    }
+
+    // MARK: - Where key files may be (KeyFileRoots, as on Linux)
+
+    /// Only a file whose folder -- every link followed -- is a key file root
+    /// or beneath one is read; judged before the file is opened, after the
+    /// folder checks. Linux's `only_a_file_beneath_a_key_file_root_is_read`.
+    @Test func onlyAFileBeneathAKeyFileRootIsRead() throws {
+        let base = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let inside = base.appendingPathComponent("keys")
+        let sibling = base.appendingPathComponent("keys-old")
+        let outside = base.appendingPathComponent("elsewhere")
+        for dir in [inside, sibling, outside, inside.appendingPathComponent("orders")] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            chmod(dir.path, 0o700)
+        }
+        func put(_ folder: URL, _ name: String, _ bytes: [UInt8] = Self.structurallyValidPayload()) throws -> String {
+            let file = folder.appendingPathComponent(name)
+            try Self.write(bytes, to: file)
+            chmod(file.path, 0o600)
+            return file.path
+        }
+        func open(_ path: String) -> Int32 {
+            KeyFileRootsTestSeam.$only.withValue([inside.path]) { Self.openFile(path).status }
+        }
+
+        #expect(open(try put(inside, "a.key")) == 0)
+        #expect(open(try put(inside.appendingPathComponent("orders"), "a.key")) == 0, "any depth")
+        #expect(open(try put(outside, "a.key")) == -40)
+        #expect(open(try put(sibling, "a.key")) == -40, "a shared prefix is not a root")
+        #expect(open(inside.path) == -40, "the root itself")
+
+        // A link to a folder is judged by where it leads.
+        let outLink = inside.appendingPathComponent("leads-out")
+        try FileManager.default.createSymbolicLink(at: outLink, withDestinationURL: outside)
+        #expect(open(outLink.path + "/a.key") == -40, "a link in a root leading out of it")
+        let inLink = outside.appendingPathComponent("leads-in")
+        try FileManager.default.createSymbolicLink(at: inLink, withDestinationURL: inside)
+        #expect(open(inLink.path + "/a.key") == 0, "a link elsewhere leading into a root")
+        #expect(open(inside.path + "/orders/../../elsewhere/a.key") == -40, "`..` is followed before the roots are asked")
+
+        // Nothing outside the roots is opened, not even to see what it is:
+        // a 32-byte file is not a plaintext key, a folder not an I/O error,
+        // an unreadable file not access denied.
+        #expect(open(try put(outside, "dek.raw", [UInt8](repeating: 0x5A, count: 32))) == -40)
+        #expect(open(outside.path + "/orders-not-a-file") == -32)
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("sub"), withIntermediateDirectories: false)
+        #expect(open(outside.appendingPathComponent("sub").path) == -40)
+        if geteuid() != 0 {
+            let locked = try put(outside, "locked.key")
+            chmod(locked, 0o000)
+            #expect(open(locked) == -40)
+        }
+        // ...and the folder checks still come first: a root listed by
+        // mistake holds nothing someone else could have replaced.
+        chmod(inside.path, 0o777)
+        #expect(open(inside.path + "/a.key") == -39)
+        chmod(inside.path, 0o700)
+        chmod(outside.path, 0o777)
+        #expect(open(outside.path + "/a.key") == -39, "untrusted, wherever it is")
+        chmod(outside.path, 0o700)
+        // A missing file is missing, wherever it would have been.
+        #expect(open(outside.path + "/absent.key") == -32)
+
+        // A root that is missing allows nothing; nor does one reached
+        // through a link someone else could retarget.
+        let gone = KeyFileRootsTestSeam.$only.withValue([base.appendingPathComponent("gone").path]) {
+            Self.openFile(inside.path + "/a.key").status
+        }
+        #expect(gone == -40)
+    }
+
+    /// Without `KeyFileRoots`, and with no policy, the defaults apply, and
+    /// `~/.hkdfguard` of the effective user's home in development mode only.
+    @Test func theDefaultRootsDependOnTheMode() throws {
+        let home = try #require(effectiveUserHomeFolder())
+        let developerFolder = (home.hasSuffix("/") ? String(home.dropLast()) : home) + "/.hkdfguard"
+        #expect(keyFileRoots(under: .none) == ["/Library/Application Support/HkdfGuard/keys", developerFolder])
+        let policy = MachinePolicy(source: "p", securityAdminGroup: nil, deploymentAdminGroup: nil, machineServices: [:])
+        #expect(keyFileRoots(under: .loaded(policy)) == ["/Library/Application Support/HkdfGuard/keys"], "not ~/.hkdfguard")
+        var listed = policy
+        listed.keyFileRoots = ["/opt/keys"]
+        #expect(keyFileRoots(under: .loaded(listed)) == ["/opt/keys"], "listing roots replaces the defaults")
+        #expect(keyFileRoots(under: .invalid("x")) == nil)
+    }
+
+    /// hkdfguard_open_file records a file outside every root as event 2003,
+    /// naming it, as on Linux.
+    @Test func aFileOutsideTheRootsIsAudited() throws {
+        auditCapture.withLock { if $0 == nil { $0 = [] } }
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("stray-\(UUID().uuidString).key")
+        try Self.write(Self.structurallyValidPayload(), to: file)
+        let status = KeyFileRootsTestSeam.$only.withValue([dir.path + "/nowhere"]) { Self.openFile(file.path).status }
+        #expect(status == -40)
+        let record = auditCapture.withLock { ($0 ?? []).last { $0.contains(file.lastPathComponent) } }
+        #expect(record?.contains("event=2003 op=hkdfguard_open_file result=FILE_OUTSIDE_ROOTS(-40)") == true, "\(record ?? "(no record)")")
     }
 
     // MARK: - Folders above the file (as on Linux)
@@ -496,6 +604,82 @@ struct HkdfGuardOpenFileTests {
         #expect(Self.openFile(viaAlias).status == 0)
         try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: real.path)
         #expect(Self.openFile(viaAlias).status == -39, "the real folder is writable, whatever the path says")
+    }
+
+    /// Security review L2: a symlink in the folder part of the path is
+    /// followed only if nobody but this user or root can retarget it. A link
+    /// in a folder others can write -- `/opt/app/current` in a group-writable
+    /// `/opt/app`, say -- could be pointed at another genuine payload, an
+    /// older one included, by whoever can write there.
+    @Test func refusesAPathThroughASymlinkInAFolderOthersCanWrite() throws {
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = dir.appendingPathComponent("app", isDirectory: true)
+        let release = app.appendingPathComponent("releases", isDirectory: true)
+        try FileManager.default.createDirectory(at: release, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: release.path)
+        let file = release.appendingPathComponent("ingest.key")
+        try Self.write(Self.structurallyValidPayload(), to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        // Relative, as a deployment's `current` link usually is.
+        try FileManager.default.createSymbolicLink(atPath: app.appendingPathComponent("current").path, withDestinationPath: "releases")
+        let viaLink = app.appendingPathComponent("current/ingest.key").path
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.path)
+        #expect(Self.openFile(viaLink).status == 0, "a link in a folder only this user can write is followed")
+        #expect(Self.openFile(file.path).status == 0)
+
+        // The folder holding the link is group-writable; the folder the
+        // key is in (the link's target) is still trusted.
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: app.path)
+        let refused = Self.openFile(viaLink)
+        #expect(refused.status == -39, "the link's folder is writable by its group")
+        #expect(refused.zeroed)
+
+        // Sticky: others can't remove or replace this user's link.
+        try FileManager.default.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: app.path)
+        #expect(Self.openFile(viaLink).status == 0, "a sticky folder protects this user's link")
+
+        // A link whose ACL lets others delete it is refused even there.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.path)
+        let chmod = Process()
+        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmod.arguments = ["-h", "+a", "everyone allow delete", app.appendingPathComponent("current").path]
+        try chmod.run()
+        chmod.waitUntilExit()
+        try #require(chmod.terminationStatus == 0)
+        #expect(Self.openFile(viaLink).status == -39, "the link's ACL lets everyone delete it")
+    }
+
+    @Test func followsLinksInTrustedFoldersAsTheKernelWould() throws {
+        let dir = try Self.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let real = dir.appendingPathComponent("real", isDirectory: true)
+        let sub = real.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let file = real.appendingPathComponent("ingest.key")
+        try Self.write(Self.structurallyValidPayload(), to: file)
+        let fm = FileManager.default
+        // An absolute target, a chain of two links, ".." after a link (the
+        // target's parent, not the link's), and /tmp-style system links.
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("absolute").path, withDestinationPath: real.path)
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("chain").path, withDestinationPath: "absolute")
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("deep").path, withDestinationPath: "real/sub")
+        for path in ["absolute/ingest.key", "chain/ingest.key", "deep/../ingest.key", "./real/./ingest.key"] {
+            #expect(Self.openFile(dir.appendingPathComponent(path).path).status == 0, "\(path)")
+        }
+        // A loop is an error, not a hang.
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("loop").path, withDestinationPath: "loop")
+        #expect(Self.openFile(dir.appendingPathComponent("loop/ingest.key").path).status != 0)
+        // A dangling link is "not found", as before.
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("gone").path, withDestinationPath: "nowhere")
+        #expect(Self.openFile(dir.appendingPathComponent("gone/ingest.key").path).status == Self.openFile(dir.appendingPathComponent("nowhere/ingest.key").path).status)
+        // And a relative path from the current folder: this thread's own
+        // (pthread_chdir_np), so tests running alongside keep theirs.
+        try #require(Self.pthreadChdir(dir.path) == 0)
+        let relative = Self.openFile("chain/ingest.key").status
+        _ = Self.pthreadChdir(nil)
+        #expect(relative == 0)
     }
 
     @Test func checksEveryFolderEvenOneWhoseNameStartsWithACombiningMark() throws {

@@ -1,6 +1,6 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (macOS)
 
-**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15
+**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3, following the Linux spec)
 **Decision record:** [hkdfguard-native-linux ADR-0004](../../../hkdfguard-native-linux/docs/adr/0004-signed-ml-kem-dek-delivery.md)
 **Reference spec:** [hkdfguard-native-linux `docs/specs/dek-delivery-v1.md`](../../../hkdfguard-native-linux/docs/specs/dek-delivery-v1.md)
 **Applies to:** hkdfguard-native-mac.
@@ -299,9 +299,11 @@ and the Mac's clock when it was accepted. For a sender whose clock is right that
 latest `created_at` accepted. `entries` holds every accepted envelope whose `created_at`
 is not before the floor: those the floor does not refuse by itself.
 
-An envelope passes the replay check when both hold:
+An envelope passes the replay check when all three hold:
 
 - its `created_at` is at least `floor`;
+- its `created_at` is not earlier than the latest `created_at` in `entries` (equal is
+  allowed);
 - its `envelope_id` is not in `entries`.
 
 Otherwise it is refused as `ENVELOPE_REPLAYED`, as it is when accepting it would mean
@@ -309,6 +311,18 @@ more than 255 entries. Recording an accepted envelope replaces the file (a tempo
 file in the same folder, `F_FULLFSYNC`, `rename`, then a sync of the folder): the floor
 becomes the later of the old floor and `min(created_at, now)`, entries older than the
 new floor are dropped, and the envelope is added.
+
+Raising the floor only to `min(created_at, now)` keeps a sender whose clock runs ahead,
+within S, from shutting out envelopes sealed after it by a correct clock for longer than
+that lead: its own envelope stays in `entries`, and so is still never accepted twice,
+until the floor passes it. The second rule is what stops an older envelope, never
+delivered and dated between the floor and that envelope's `created_at`, from being
+accepted afterwards and replacing the newer DEK. Its cost is a bounded lockout: after an
+envelope dated up to S ahead, a correctly dated envelope is refused as
+`ENVELOPE_REPLAYED` until the Mac's clock passes the newer `created_at`, at most S
+seconds, and then accepted. The refusal's message names the time deliveries resume.
+Nothing in the state or its file format changes: the newest accepted envelope is always
+in `entries` until the floor passes it.
 
 A floor more than S ahead of the Mac's clock is not one a delivery on this Mac wrote.
 The state is then refused as `FILE_MALFORMED`, with a message saying to check the clock
@@ -920,10 +934,12 @@ There is no sealing to test byte for byte: macOS does not seal.
 - With the counting seams, a refusal at any of steps 1 to 7 makes **no** decapsulation
   and **no** use of the KEK.
 - Time: each of the three conditions at its boundary (`now + S`, `expires_at`, T).
-- Replay: the same envelope twice; an older envelope after a newer one; two envelopes of
-  the same second in both orders; the 256th envelope of one second; a sender whose clock
-  runs ahead; a floor ahead of the clock; a missing, a malformed and an untrusted state
-  file.
+- Replay: the same envelope twice; an older envelope after a newer one, including one
+  dated above the floor but before a fast-clock envelope accepted earlier; after an
+  envelope dated ahead of the clock, a correctly dated one refused until the clock passes
+  it and accepted after; two envelopes of the same second in both orders; the 256th
+  envelope of one second; a floor ahead of the clock; a missing, a malformed and an
+  untrusted state file.
 - An abandoned delivery leaves the envelope deliverable. A committed one makes it
   undeliverable.
 - A second delivery waits for the lock the first holds.

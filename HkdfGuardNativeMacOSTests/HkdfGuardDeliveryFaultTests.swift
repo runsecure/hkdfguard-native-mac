@@ -396,6 +396,68 @@ struct HkdfGuardDeliveryFaultTests {
         #expect(searches.next() == 2)
     }
 
+    /// Security review L4: the legacy-mode search for a second item fails
+    /// closed. Whatever it cannot answer -- a locked keychain in the search
+    /// list, an ACL, any error -- refuses, and the first-match read that
+    /// would follow is never made.
+    @Test func aSearchForASecondItemThatCannotBeAnsweredRefusesTheLookup() {
+        let service = "delivery.test.duplicate-search"
+        func isSearch(_ query: CFDictionary) -> Bool {
+            (query as NSDictionary)[kSecMatchLimit as String] as? String == kSecMatchLimitAll as String
+        }
+        // The search answers `search`; a read would find an item.
+        func answers(_ search: OSStatus, result: CFTypeRef? = nil) -> (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+            { query, out in
+                if isSearch(query) { out?.pointee = result; return search }
+                out?.pointee = Data([7, 7, 7]) as CFData
+                return errSecSuccess
+            }
+        }
+        func delivery(_ copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus) -> String {
+            switch KeychainDeliveryKeyStore(mode: .legacy).load(service: service, slot: .current, copyMatching: copyMatching) {
+            case .found: return "found"
+            case .notFound: return "notFound"
+            case .accessDenied: return "accessDenied"
+            case .failed: return "failed"
+            }
+        }
+        func kek(_ copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus) -> String {
+            switch loadKEKDataRepresentation(service: service, mode: .legacy, copyMatching: copyMatching) {
+            case .found: return "found"
+            case .notFound: return "notFound"
+            case .accessDenied: return "accessDenied"
+            case .failed(let status): return status == errSecDuplicateItem ? "duplicate" : "failed"
+            }
+        }
+        // At most one item: the read goes ahead.
+        #expect(delivery(answers(errSecItemNotFound)) == "found")
+        #expect(kek(answers(errSecItemNotFound)) == "found")
+        #expect(delivery(answers(errSecSuccess, result: [Data([1])] as CFArray)) == "found")
+        #expect(kek(answers(errSecSuccess, result: [Data([1])] as CFArray)) == "found")
+        // Two: refused.
+        #expect(delivery(answers(errSecSuccess, result: [Data([1]), Data([2])] as CFArray)) == "failed")
+        #expect(kek(answers(errSecSuccess, result: [Data([1]), Data([2])] as CFArray)) == "duplicate")
+        // Could not be searched: refused, as the read would be.
+        for denied in [errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled, errSecMissingEntitlement] {
+            #expect(delivery(answers(denied)) == "accessDenied", "\(denied)")
+            #expect(kek(answers(denied)) == "accessDenied", "\(denied)")
+        }
+        for other in [errSecParam, errSecIO, errSecNoSuchKeychain, errSecInternalError] {
+            #expect(delivery(answers(other)) == "failed", "\(other)")
+            #expect(kek(answers(other)) == "failed", "\(other)")
+        }
+        // "Success" with no list is not a count of one.
+        #expect(delivery(answers(errSecSuccess)) == "failed")
+        #expect(kek(answers(errSecSuccess)) == "failed")
+        // And a refused search never reaches the read.
+        let reads = CallCounter()
+        _ = loadKEKDataRepresentation(service: service, mode: .legacy) { query, _ in
+            if !isSearch(query) { _ = reads.next() }
+            return errSecInteractionNotAllowed
+        }
+        #expect(reads.next() == 1, "the item was read after the search was refused")
+    }
+
     /// Every keychain failure of `delivery-key create`, and what a key that
     /// cannot be made or stored correctly leaves behind: nothing.
     @available(macOS 26.0, *)

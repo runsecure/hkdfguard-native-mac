@@ -391,20 +391,40 @@ struct HkdfGuardCommandLineToolTests {
         try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
     }
 
-    /// A temp file path under the system temp directory, not yet created.
+    /// Where the CLI tests keep key files: a folder of this run's own in
+    /// `~/.hkdfguard`, which in development mode is a folder key files may
+    /// be in. The library reads a key file from nowhere else
+    /// (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS), and these tests run the Release
+    /// tool and library, which have no test seam to add the temporary
+    /// folder. The home is the user database's, as the library's is. Run
+    /// folders left by earlier runs more than a day old are removed.
+    static let keyFileTestFolder: URL = {
+        let home = getpwuid(geteuid()).map { String(cString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
+        let root = URL(fileURLWithPath: home).appendingPathComponent(".hkdfguard", isDirectory: true)
+        _ = mkdir(root.path, 0o700) // or it exists already
+        let stale = Date().addingTimeInterval(-86_400)
+        for entry in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        where entry.lastPathComponent.hasPrefix("cli-tests-") {
+            if let modified = try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified < stale {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
+        let run = root.appendingPathComponent("cli-tests-\(UUID().uuidString)", isDirectory: true)
+        _ = mkdir(run.path, 0o700)
+        return run
+    }()
+
+    /// A file path in `keyFileTestFolder`, not yet created.
     private static func makeTempFilePath() -> String {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("hkdfguard-cli-test-\(UUID().uuidString).bin")
-            .path
+        keyFileTestFolder.appendingPathComponent("hkdfguard-cli-test-\(UUID().uuidString).bin").path
     }
 
-    /// A new folder of the test's own, for tests that check what else `wrap`
-    /// leaves beside the key file: the shared temporary folder holds other,
-    /// concurrently running tests' files too.
+    /// A new folder of the test's own, in `keyFileTestFolder`, for tests that
+    /// check what else `wrap` leaves beside the key file: the shared folder
+    /// holds other, concurrently running tests' files too.
     private static func makeTempFolder() throws -> String {
-        let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hkdfguard-cli-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = keyFileTestFolder.appendingPathComponent("hkdfguard-cli-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         return folder.path
     }
 
@@ -1112,7 +1132,7 @@ struct HkdfGuardCommandLineToolTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: taken)) == Data("mine".utf8))
         let nowhere = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/missing/key.pub"])
         #expect(nowhere.exitCode == 1)
-        #expect(nowhere.stderr.contains("does not exist"), "\(nowhere.stderr)")
+        #expect(nowhere.stderr.contains("No such file or directory"), "\(nowhere.stderr)")
 
         guard #available(macOS 26.0, *) else {
             let result = try Self.runCLI(["delivery-key", "create", "-sn", service, "--public-key-out", folder + "/key.pub"])
@@ -1191,13 +1211,33 @@ struct HkdfGuardCommandLineToolTests {
     }
 
     @Test func cliDeliveryKeyRefusesAnOutputPathItCannotExamine() throws {
-        let folder = try Self.makeTempFolder()
+        // Not a key file: in the system's temporary folder, whose /var
+        // spelling is what this checks.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hkdfguard-cli-test-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let file = folder + "/file"
         try Data([1]).write(to: URL(fileURLWithPath: file))
         let result = try Self.runCLI(["delivery-key", "create", "-sn", "com.hkdfguard.tests.cli.delivery.notdir", "--public-key-out", file + "/key.pub"])
         #expect(result.exitCode == 1)
-        #expect(result.stderr.contains("--public-key-out: cannot examine \(file)/key.pub: Not a directory"), "\(result.stderr)")
+        // The folder is named as walked: /var/folders/... is /private/var/folders/...
+        #expect(result.stderr.contains("--public-key-out \(file)/key.pub: "), "\(result.stderr)")
+        #expect(result.stderr.contains("/private\(file.hasPrefix("/private/") ? String(file.dropFirst("/private".count)) : file) is not a folder"), "\(result.stderr)")
+    }
+
+    /// Security review C4: `--public-key-out` reaches its folder as `wrap`
+    /// does, with no symbolic link in it but macOS's own root-owned ones,
+    /// and creates the file within the folder it checked.
+    @Test func cliDeliveryKeyRefusesAnOutputPathThroughALink() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let real = folder + "/real"
+        try FileManager.default.createDirectory(atPath: real, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: folder + "/link", withDestinationPath: real)
+        let result = try Self.runCLI(["delivery-key", "create", "-sn", "com.hkdfguard.tests.cli.delivery.link", "--public-key-out", folder + "/link/key.pub"])
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("is a symbolic link; the path must be a real path"), "\(result.stderr)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: real).isEmpty, "nothing was written through the link")
     }
 
     @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
@@ -1347,7 +1387,7 @@ struct HkdfGuardCommandLineToolTests {
         defer { Self.deleteKEK(service: service) }
         try Self.provision(service: service)
 
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent("hkdfguard-dotdot-\(UUID().uuidString)")
+        let base = Self.keyFileTestFolder.appendingPathComponent("hkdfguard-dotdot-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: base) }
         let keys = base.appendingPathComponent("keys")
         let elsewhere = base.appendingPathComponent("elsewhere")
@@ -1362,6 +1402,31 @@ struct HkdfGuardCommandLineToolTests {
         #expect(result.exitCode == 0, "\(result.stderr)")
         #expect(FileManager.default.fileExists(atPath: keys.appendingPathComponent("wrapped.key").path), "written in the checked folder")
         #expect(!FileManager.default.fileExists(atPath: elsewhere.appendingPathComponent("wrapped.key").path), "nothing where the link leads")
+    }
+
+    /// A key file only where the library will read one (KeyFileRoots, as on
+    /// Linux): `wrap` refuses any other folder before the DEK is read or a
+    /// KEK looked up, so no KEK is needed; `decrypt` gets the library's
+    /// HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS.
+    @Test func cliKeyFilesAreOnlyWrittenAndReadInAKeyFileRoot() throws {
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("hkdfguard-outside-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let keyFilePath = outside.appendingPathComponent("out.key").path
+
+        let wrap = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", "com.hkdfguard.tests.cli.outside.roots", "--dek-stdin"],
+                                   stdin: Data("not read".utf8))
+        #expect(wrap.exitCode == 1)
+        #expect(wrap.stderr.contains("is not under a folder key files may be in") && wrap.stderr.contains("/.hkdfguard"), "\(wrap.stderr)")
+        #expect(wrap.stderr.contains("HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS"), "\(wrap.stderr)")
+        #expect(!FileManager.default.fileExists(atPath: keyFilePath), "nothing was written")
+
+        try Data(repeating: 0x41, count: 133).write(to: URL(fileURLWithPath: keyFilePath))
+        chmod(keyFilePath, 0o600)
+        let decrypt = try Self.runCLI(["decrypt", "-kf", keyFilePath, "-sn", "com.hkdfguard.tests.cli.outside.roots",
+                                       "-alg", "aesgcm256", "--purpose", "none", "-v", String(repeating: "A", count: 48)])
+        #expect(decrypt.exitCode == 1)
+        #expect(decrypt.stderr.contains("HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS"), "\(decrypt.stderr)")
     }
 
     @Test func cliForceRefusesAFileOverTheSizeCapAndLeavesItIntact() throws {
@@ -1897,7 +1962,7 @@ struct HkdfGuardCommandLineToolTests {
         defer { Self.deleteKEK(service: service) }
         try Self.provision(service: service)
 
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hkdfguard-acl-\(UUID().uuidString)")
+        let dir = Self.keyFileTestFolder.appendingPathComponent("hkdfguard-acl-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: dir) }
         try Self.addACE("group:everyone allow read,file_inherit", to: dir.path)
@@ -1980,6 +2045,36 @@ struct HkdfGuardCommandLineToolTests {
             #expect(result.exitCode == 1, "mode \(String(mode, radix: 8))")
             #expect(result.stderr.contains("permissions are too broad"), "mode \(String(mode, radix: 8)): \(result.stderr)")
         }
+    }
+
+    /// Security review C3: a `--dek-file` on a volume that ignores ownership
+    /// (a disk image a user attaches) is refused: every file there reports
+    /// whoever asks as its owner, so its owner and mode prove nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func cliDekFileRefusesAVolumeThatIgnoresOwnership() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let image = folder + "/t.dmg"
+        let mount = folder + "/mnt"
+        func hdiutil(_ args: [String]) throws -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            p.arguments = args + ["-quiet"]
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+        try #require(try hdiutil(["create", "-size", "2m", "-fs", "HFS+", "-volname", "hkgcli", image]) == 0)
+        try #require(try hdiutil(["attach", "-nobrowse", "-mountpoint", mount, image]) == 0)
+        defer { _ = try? hdiutil(["detach", mount, "-force"]) }
+        var fs = statfs()
+        try #require(statfs(mount, &fs) == 0 && fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0, "the image should mount noowners")
+
+        let dekFilePath = mount + "/dek.b64"
+        try Self.writeDekFile(Self.base64Stdin(Self.randomDEK()), to: dekFilePath, mode: 0o600)
+        let result = try Self.wrapWithDekFile(dekFilePath)
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("is on a volume that ignores ownership"), "stderr: \(result.stderr)")
     }
 
     @Test func cliDekFileAllowsRootOwnershipButStillChecksPermissions() throws {
@@ -3039,16 +3134,19 @@ struct HkdfGuardCommandLineToolTests {
         // A key file whose group this account is not in (wheel, from
         // /private/tmp), in a folder that now gives new files another group:
         // the new file can't be given the old one's group, so nothing is
-        // replaced.
+        // replaced. The folder is made in /private/tmp, where it gets wheel,
+        // then moved (keeping its group) into the folder key files may be in.
         var gids = [gid_t](repeating: 0, count: 64)
         let count = getgroups(Int32(gids.count), &gids)
         guard geteuid() != 0, !gids.prefix(max(0, Int(count))).contains(0) else { return }
         let service = "com.hkdfguard.tests.cli.rewrap.group"
         defer { Self.deleteKEK(service: service) }
         try Self.provision(service: service)
-        let folder = "/private/tmp/hkdfguard.rewrap.\(UUID().uuidString)"
-        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let made = "/private/tmp/hkdfguard.rewrap.\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: made, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let folder = Self.keyFileTestFolder.appendingPathComponent((made as NSString).lastPathComponent).path
+        defer { try? FileManager.default.removeItem(atPath: made); try? FileManager.default.removeItem(atPath: folder) }
+        try #require(rename(made, folder) == 0, "moving \(made) into \(folder): \(String(cString: strerror(errno)))")
         let keyFilePath = folder + "/wrapped.key"
         let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
         #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
@@ -3058,9 +3156,78 @@ struct HkdfGuardCommandLineToolTests {
         let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
         let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
         #expect(result.exitCode == 1, "\(result.stderr)")
-        #expect(result.stderr.contains("its owner (uid \(geteuid())) and group (gid 0) back"), "\(result.stderr)")
+        // Refused before the KEK is used (spec §17.6 step 2).
+        #expect(result.stderr.contains("its group is gid 0, which this account is not in"), "\(result.stderr)")
         #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+    }
+
+    // Spec §17.6 steps 4 and 6, with the Mac's rule for step 4: a key file is
+    // always under the service's one KEK, so a re-wrap always happens and
+    // --fingerprint only says which KEK that must be.
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapChecksTheFingerprintAndKeepsTheModeWithinOwnerAndGroupRead() throws {
+        let service = "com.hkdfguard.tests.cli.rewrap.fingerprint"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        let fingerprint = original.prefix(32).map { String(format: "%02x", $0) }.joined()
+
+        // Another KEK named: refused before the KEK is used, file untouched.
+        var before = stat()
+        #expect(stat(keyFilePath, &before) == 0)
+        let other = String(repeating: "0", count: 63) + "1"
+        let named = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service, "-fp", other])
+        #expect(named.exitCode == 1 && named.stderr.contains("not the --fingerprint given"), "\(named.stderr)")
+        var after = stat()
+        #expect(stat(keyFilePath, &after) == 0 && after.st_ino == before.st_ino)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
+
+        // Its own KEK named: re-wrapped, under the same KEK.
+        let matching = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service, "--fingerprint", fingerprint.uppercased()])
+        #expect(matching.exitCode == 0, "\(matching.stderr)")
+        #expect(matching.stdout.contains("old KEK \(fingerprint), new KEK \(fingerprint)"), "\(matching.stdout)")
+        let replaced = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        #expect(replaced != original && replaced.prefix(33) == original.prefix(33))
+
+        // The mode: owner read and write and group read kept, nothing added.
+        for (start, expected) in [(mode_t(0o400), mode_t(0o400)), (0o440, 0o440), (0o600, 0o600), (0o640, 0o640), (0o644, 0o640)] {
+            #expect(chmod(keyFilePath, start) == 0)
+            let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+            #expect(result.exitCode == 0, "\(String(start, radix: 8)): \(result.stderr)")
+            #expect(stat(keyFilePath, &after) == 0 && after.st_mode & 0o7777 == expected,
+                    "\(String(start, radix: 8)) became \(String(after.st_mode & 0o7777, radix: 8))")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"], "a temporary file was left behind")
+    }
+
+    // Spec §17.6 step 7: a failure after the re-wrap leaves the file as it
+    // was. (Its event 2005 is the library's; HkdfGuardSessionTests checks it.)
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliRewrapThatCannotPublishLeavesTheFile() throws {
+        guard geteuid() != 0 else { return } // root writes a read-only folder
+        let service = "com.hkdfguard.tests.cli.rewrap.publish"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer {
+            chmod(folder, 0o700)
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        let keyFilePath = folder + "/wrapped.key"
+        let wrapped = try Self.runCLI(["wrap", "-kf", keyFilePath, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        #expect(wrapped.exitCode == 0, "\(wrapped.stderr)")
+        let original = try Data(contentsOf: URL(fileURLWithPath: keyFilePath))
+        #expect(chmod(folder, 0o500) == 0) // still trusted; the temporary file can't be made
+        let result = try Self.runCLI(["rewrap", "-kf", keyFilePath, "-sn", service])
+        #expect(result.exitCode == 1, "\(result.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: keyFilePath)) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"])
     }
 
     // MARK: - Argument paths the tests above don't take
@@ -3091,6 +3258,9 @@ struct HkdfGuardCommandLineToolTests {
             (["rewrap", "-sn", service, "-kf", "a.key", "--dek-stdin"], "--dek-stdin is not valid for `rewrap`"),
             (["rewrap", "-sn", service, "-kf", "a.key", "-kf", "b.key"], "give --key-file-path at most once"),
             (["rewrap", "-sn", service, "-sn", service, "-kf", "a.key"], "give --service-name at most once"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-fp", String(repeating: "ab", count: 32), "--fingerprint", String(repeating: "ab", count: 32)], "give --fingerprint at most once"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-fp", "abcd"], "--fingerprint must be exactly 64 hex characters, got 4"),
+            (["rewrap", "-sn", service, "-kf", "a.key", "-fp", String(repeating: "zz", count: 32)], "--fingerprint"),
             (["rewrap", "-sn", service], "rewrap: missing required --key-file-path|-kf"),
             (["rewrap", "-kf", "a.key"], "rewrap: missing required --service-name|-sn"),
             (["rewrap", "-kf"], "-kf requires a value"),

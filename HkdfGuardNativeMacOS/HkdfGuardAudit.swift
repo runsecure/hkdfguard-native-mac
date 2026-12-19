@@ -293,6 +293,18 @@ func auditOperationFailed(_ op: AuditOp, service: String, code: Int32) {
     )
 }
 
+/// Event 2005 for a key file the command-line tool's `rewrap` re-wrapped
+/// but did not replace (spec §17.6 step 7): the file still holds its old
+/// payload, and no event 1016 names the new one, which exists nowhere.
+func auditRewrapNotReplaced(service: String, code: Int32, keyFile: [UInt8]) {
+    let result = HKDFGuardStatus(rawValue: code).map { "\($0.auditName)(\(code))" } ?? "\(code)"
+    auditEmit(
+        .error, .operationFailed,
+        fields: "op=\(AuditOp.rewrap.rawValue) result=\(result) service=\(auditQuote(Array(service.utf8)))",
+        message: "\(AuditOp.rewrap.rawValue) failed: the DEK was re-wrapped but the key file was not replaced; it still holds its old payload",
+        labelled: ("key_file", keyFile))
+}
+
 /// hkdfguard_open_file refused `path` as FILE_PLAINTEXT_KEY: it looks like
 /// an unwrapped DEK. Names the file; none of its contents are logged.
 func auditPlaintextKeyFile(path: [UInt8]) {
@@ -301,6 +313,18 @@ func auditPlaintextKeyFile(path: [UInt8]) {
         fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileUnprotectedKey.auditName)(\(HKDFGuardStatus.fileUnprotectedKey.rawValue)) path=\(auditQuote(path))",
         message: "the file looks like an unwrapped DEK (32 raw bytes, or its base64 or hex), so it may be a plaintext key written to disk by mistake; none of its contents were returned. Treat that key as exposed: find out how the file was written, remove it, and re-mint the DEK"
     )
+}
+
+/// hkdfguard_open_file refused `path` as FILE_OUTSIDE_ROOTS: it is not in
+/// a folder key files may be in. Event 2003, as on Linux: a caller steered
+/// at a file it shouldn't read. (Its other refusals of an untrusted or
+/// malformed file are not recorded by hkdfguard_open_file itself.)
+func auditKeyFileOutsideRoots(path: [UInt8]) {
+    auditEmit(
+        .warning, .integrityFailure,
+        fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileOutsideRoots.auditName)(\(HKDFGuardStatus.fileOutsideRoots.rawValue))",
+        message: "\(AuditOp.openFile.rawValue) refused a key file: it is not under a folder key files may be in (KeyFileRoots, or the defaults); it was not opened",
+        labelled: ("path", path))
 }
 
 // MARK: - Encrypt and decrypt sessions
@@ -369,6 +393,8 @@ func auditSessionKeyFileRefused(_ op: AuditOp, path: [UInt8], code: Int32) {
         return
     case .fileInsecure:
         meaning = "the key file, or a folder deciding what its path names, could have been replaced by someone other than its owner or root; it was not read"
+    case .fileOutsideRoots:
+        meaning = "the key file is not under a folder key files may be in (KeyFileRoots, or the defaults); it was not opened"
     case .fileMalformed, .fileTooShort, .fileTooLong:
         meaning = "the key file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)"
     default:
@@ -541,7 +567,7 @@ func auditDekAgeRefused(_ refused: DekAgeRefused, _ refusal: DekAgeRefusal, mean
 func auditDekRewrapped(service: String, old: Data, new: Data, keyFile: [UInt8]?) {
     auditEmit(
         .info, .dekRewrapped,
-        fields: "op=\(AuditOp.rewrap.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) old_payload_sha256=\(auditHex(SHA256.hash(data: old))) payload_sha256=\(auditHex(SHA256.hash(data: new))) old_kek_fingerprint=\(auditHex(old.prefix(hkdfguardFingerprintLength))) kek_fingerprint=\(auditHex(new.prefix(hkdfguardFingerprintLength))) provider=\(auditProvider)\(auditCreatedAt(new))",
+        fields: "op=\(AuditOp.rewrap.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) old_payload_sha256=\(auditHex(SHA256.hash(data: old))) payload_sha256=\(auditHex(SHA256.hash(data: new))) old_kek_fingerprint=\(auditHex(old.prefix(hkdfguardFingerprintLength))) kek_fingerprint=\(auditHex(new.prefix(hkdfguardFingerprintLength))) old_provider=\(auditProvider) provider=\(auditProvider)\(auditCreatedAt(new))",
         message: "DEK re-wrapped under the service's KEK: the same DEK under the same KEK, with the same creation time, in a new payload",
         labelled: keyFile.map { ("key_file", $0) })
 }

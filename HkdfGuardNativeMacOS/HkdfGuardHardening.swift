@@ -68,6 +68,12 @@ func codeSignatureWeaknesses() -> [String] {
     if status & csValid == 0 {
         weaknesses.append("its code signature is no longer valid in the running process")
     }
+    // A point-in-time read, but the Hardened Runtime makes it enough: the
+    // kernel gives a runtime-signed process CS_HARD and CS_KILL as well
+    // (0x100, 0x200; checked on macOS 27.3, security review 2026-12-18 V3,
+    // L6), so a process whose signature is invalidated later is killed
+    // rather than left running with an invalid signature. No separate check
+    // for those bits is needed.
     if status & csRuntime == 0 {
         weaknesses.append("it is not running with the Hardened Runtime (codesign --options runtime)")
     }

@@ -87,15 +87,20 @@ struct KeychainDeliveryKeyStore: DeliveryKeyStore {
         copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
     ) -> DeliveryKeyLookup {
         // As for a KEK: in legacy mode the search list spans more than one
-        // keychain, and more than one item is refused instead of chosen from.
+        // keychain, and more than one item is refused instead of chosen
+        // from; a search that could not be answered refuses too (L4).
         if case .legacy = mode {
-            var count = attributes(service, slot)
-            count[kSecMatchLimit as String] = kSecMatchLimitAll
-            count[kSecReturnPersistentRef as String] = true
-            var found: CFTypeRef?
-            if copyMatching(count as CFDictionary, &found) == errSecSuccess,
-               let refs = found as? [Data], refs.count > 1 {
-                machineLog.error("\(service, privacy: .public): \(refs.count) keychains in the search list hold a delivery key item (\(slot.account, privacy: .public)) for this service; refusing to choose one")
+            switch searchForDuplicateKeychainItems(attributes(service, slot), copyMatching: copyMatching) {
+            case .atMostOne:
+                break
+            case .several(let count):
+                machineLog.error("\(service, privacy: .public): \(count) keychains in the search list hold a delivery key item (\(slot.account, privacy: .public)) for this service; refusing to choose one")
+                return .failed
+            case .accessDenied:
+                machineLog.error("\(service, privacy: .public): a keychain in the search list could not be searched for a second delivery key item (\(slot.account, privacy: .public)); refusing rather than taking the first match")
+                return .accessDenied
+            case .failed(let status):
+                machineLog.error("\(service, privacy: .public): searching the keychains for a second delivery key item (\(slot.account, privacy: .public)) failed (OSStatus \(status, privacy: .public)); refusing rather than taking the first match")
                 return .failed
             }
         }

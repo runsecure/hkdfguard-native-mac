@@ -57,7 +57,8 @@
 //
 //   hkdfguard status --service-name|-sn <name>
 //
-//   hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+//   hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> \
+//       [--fingerprint|-fp <64 hex chars>]
 //
 //   hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
 //       --algorithm|-alg <aesgcm256|chachapoly> \
@@ -206,6 +207,14 @@ func hkdfguardRewrapReplaced(
     _ keyFile: UnsafePointer<CChar>?
 ) -> Int32
 
+// Event 2005 naming the key file, for a re-wrap whose file was not replaced.
+@_silgen_name("hkdfguard.rewrap.not_replaced")
+func hkdfguardRewrapNotReplaced(
+    _ service: UnsafePointer<CChar>?,
+    _ code: Int32,
+    _ keyFile: UnsafePointer<CChar>?
+) -> Int32
+
 // The library's wrap calls never create a KEK. `provision` is the only
 // command that calls hkdfguard_create_kek (see `provisionKEK` below);
 // hkdfguard_kek_exists also answers `retire` and `status`.
@@ -297,6 +306,8 @@ let programName = "hkdfguard"
 
 enum HKDFGuardStatus: Int32 {
     case success = 0                // OK
+    case fingerprintMismatch = -16  // ERR_KEK_FINGERPRINT_MISMATCH
+    case fileIO = -34               // ERR_FILE_IO
     case outputBufferTooSmall = -2  // ERR_BUFFER_TOO_SMALL
     case internalError = -6         // ERR_INTERNAL_ERROR
     case kekNotFound = -17          // ERR_KEK_NOT_FOUND
@@ -329,6 +340,7 @@ let statusDescriptions: [Int32: String] = [
     -37:  "the key file appears to hold an UNWRAPPED DEK -- treat it as exposed", // ERR_FILE_PLAINTEXT_KEY
     -38:  "the key file is not a well-formed wrapped DEK", // ERR_FILE_MALFORMED
     -39:  "the key file is a symbolic link, owned by another user, or writable by group or others", // ERR_FILE_UNTRUSTED
+    -40:  "the key file is not under a folder key files may be in (the policy's KeyFileRoots; by default /Library/Application Support/HkdfGuard/keys, and ~/.hkdfguard in development mode)", // ERR_FILE_OUTSIDE_ROOTS
     -96:  "failed to set up access control for a new key", // ERR_MAC_ACCESS_CONTROL_CREATION_FAILED
     -97:  "the Secure Enclave refused to generate a new key", // ERR_MAC_KEY_GENERATION_FAILED
     -98:  "failed to persist the newly generated key to the keychain", // ERR_MAC_KEYCHAIN_WRITE_FAILED
@@ -385,6 +397,7 @@ let statusNames: [Int32: String] = [
     -37:  "ERR_FILE_PLAINTEXT_KEY",
     -38:  "ERR_FILE_MALFORMED",
     -39:  "ERR_FILE_UNTRUSTED",
+    -40:  "ERR_FILE_OUTSIDE_ROOTS",
     -96:  "ERR_MAC_ACCESS_CONTROL_CREATION_FAILED",
     -97:  "ERR_MAC_KEY_GENERATION_FAILED",
     -98:  "ERR_MAC_KEYCHAIN_WRITE_FAILED",
@@ -488,6 +501,8 @@ enum RetireConfirmation {
 struct RewrapArgs {
     var keyFilePath: String
     var serviceName: String
+    /// The KEK the key file must be under (spec §17.6 step 4); nil: any.
+    var expectedFingerprint: [UInt8]? = nil
 }
 
 struct RetireArgs {
@@ -537,7 +552,7 @@ func printUsage() {
                                     [--fingerprint|-fp <hex>] [--force|-f]
           \(programName) retire --service-name|-sn <name> ( --fingerprint|-fp <hex> | --corrupt )
           \(programName) status --service-name|-sn <name>
-          \(programName) rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+          \(programName) rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <hex>]
           \(programName) delivery-key create --service-name|-sn <name> --public-key-out <path>
           \(programName) delivery-key rotate --service-name|-sn <name> --public-key-out <path>
           \(programName) delivery-key retire --service-name|-sn <name> --fingerprint|-fp <hex>
@@ -575,8 +590,11 @@ func printUsage() {
           rewrap     re-wrap the key file at <path> in place under <name>'s KEK: the same
                       DEK, with the same creation time, in a new payload. Not DEK
                       rotation, and on macOS not KEK rotation either: a service has one
-                      KEK. The file keeps its owner, group and mode, and is replaced
-                      atomically. User-scoped services only.
+                      KEK, and the file must already be under it (with --fingerprint,
+                      that KEK must be the one named). The file keeps its owner and
+                      group, its mode limited to 0640, and is replaced atomically; the
+                      caller must be root, or own it and be in its group. User-scoped
+                      services only.
           delivery-key  manage the key a pipeline seals DEK envelopes to: an ML-KEM-1024
                       key in the Secure Enclave, for a user-scoped service on macOS 26
                       or later. create makes it if there is none and writes its public
@@ -761,6 +779,7 @@ func parseStatus(_ arguments: [String]) throws -> Command {
 func parseRewrap(_ arguments: [String]) throws -> Command {
     var keyFilePath: String?
     var serviceName: String?
+    var fingerprint: [UInt8]?
     var iterator = arguments.makeIterator()
     while let arg = iterator.next() {
         switch arg {
@@ -771,8 +790,10 @@ func parseRewrap(_ arguments: [String]) throws -> Command {
         case "--key-file-path", "-kf":
             let value = try flagValue(arg, "--key-file-path", &iterator)
             try setOnce(&keyFilePath, "--key-file-path", value)
-        case "--dek-stdin", "--dek-file", "--dek-envelope-stdin", "--dek-envelope-file", "--force", "-f", "--group", "-g",
-             "--fingerprint", "-fp":
+        case "--fingerprint", "-fp":
+            let value = try flagValue(arg, "--fingerprint", &iterator)
+            try setOnce(&fingerprint, "--fingerprint", parseFingerprintHex(value))
+        case "--dek-stdin", "--dek-file", "--dek-envelope-stdin", "--dek-envelope-file", "--force", "-f", "--group", "-g":
             throw CLIError("\(arg) is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, keeping its owner, group and mode")
         default:
             throw CLIError("unrecognized argument for `rewrap`: \(arg)")
@@ -780,7 +801,7 @@ func parseRewrap(_ arguments: [String]) throws -> Command {
     }
     guard let keyFilePath else { throw CLIError("rewrap: missing required --key-file-path|-kf") }
     guard let serviceName else { throw CLIError("rewrap: missing required --service-name|-sn") }
-    return .rewrap(RewrapArgs(keyFilePath: keyFilePath, serviceName: serviceName))
+    return .rewrap(RewrapArgs(keyFilePath: keyFilePath, serviceName: serviceName, expectedFingerprint: fingerprint))
 }
 
 func parseRetire(_ arguments: [String]) throws -> Command {
@@ -1148,6 +1169,16 @@ func parseDecrypt(_ arguments: [String], rawArgumentOffset: Int) throws -> Comma
 }
 
 struct CLIError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+/// A failure of writeWrappedKeyFile *after* the new key file took the name:
+/// the file holds the new payload, and something after that (durability,
+/// the old contents' overwrite) failed. Callers treat the key as written --
+/// commit the envelope, write event 1016 -- and still report the failure
+/// (security review C2).
+struct PublishedWithWarning: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
 }
@@ -1798,6 +1829,10 @@ func openRealFolder(_ path: String, what: String) throws -> CheckedFolder {
                 let rootOnly = st.st_uid == 0 && fstat(dirFd, &parent) == 0 && parent.st_uid == 0
                     && parent.st_mode & (S_IWGRP | S_IWOTH) == 0
                     && !ownershipIgnored(dirFd) // there, everything looks root's to root
+                    // Nor an ACL on the link's folder letting anyone else
+                    // add or remove entries, the link included: judged as
+                    // rootControls judges folders, any allow entry refused.
+                    && !aclAllowsAnything(dirFd)
                 guard rootOnly else {
                     throw CLIError("\(what) \(path): the folder \(candidate) is a symbolic link; the path must be a real path with no links in it (macOS's own root-owned links, such as /tmp and /var, are accepted)")
                 }
@@ -1865,6 +1900,12 @@ func openDekFile(_ spelledPath: String) throws -> Int32 {
         // A FIFO would block the read indefinitely; a directory or device
         // makes no sense as a key source.
         throw CLIError("--dek-file \(path) is not a regular file")
+    }
+    // On a volume mounted with ownership ignored (disk images, removable
+    // media) every file reports whoever asks as its owner, so the owner and
+    // mode checks below would prove nothing (security review C3).
+    guard !ownershipIgnored(fd) else {
+        throw CLIError("--dek-file \(path) is on a volume that ignores ownership (a disk image or removable media, say), where its owner and mode prove nothing; copy it to a local folder first")
     }
     let euid = geteuid()
     guard st.st_uid == 0 || st.st_uid == euid else {
@@ -2598,7 +2639,7 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
         guard let replaced, replaced.payload == expected, fstat(replaced.fd, &st) == 0 else {
             throw CLIError("\(path) changed while it was being re-wrapped; nothing was written -- run the command again")
         }
-        keep = (st.st_uid, st.st_gid, st.st_mode & 0o040 != 0 ? keyFileGroupPermissions : keyFilePermissions)
+        keep = (st.st_uid, st.st_gid, rewrapPermissions(st.st_mode))
     }
 
     // Not derived from the key file's name, which may already be as long as
@@ -2677,7 +2718,7 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
     do {
         try flushFolder(folder)
     } catch {
-        throw CLIError("\(path) now holds the new wrapped key, but that could not be confirmed durable (\(error)); the replaced file's contents were not overwritten")
+        throw PublishedWithWarning("\(path) now holds the new wrapped key, but that could not be confirmed durable (\(error)); the replaced file's contents were not overwritten")
     }
 
     guard replaced.writable else {
@@ -2687,12 +2728,12 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
     // One that still has a name was linked or swapped in that instant, and
     // overwriting it would destroy a file that is still someone's.
     guard fstat(replaced.fd, &checked) == 0, checked.st_nlink == 0 else {
-        throw CLIError("\(path) now holds the new wrapped key, but the file it replaced was linked or moved elsewhere while being replaced, so its old contents were not overwritten")
+        throw PublishedWithWarning("\(path) now holds the new wrapped key, but the file it replaced was linked or moved elsewhere while being replaced, so its old contents were not overwritten")
     }
     do {
         try secureOverwrite(fd: replaced.fd, display: path)
     } catch {
-        throw CLIError("\(path) now holds the new wrapped key, but the old contents of the file it replaced could not be securely overwritten: \(error)")
+        throw PublishedWithWarning("\(path) now holds the new wrapped key, but the old contents of the file it replaced could not be securely overwritten: \(error)")
     }
 }
 
@@ -2799,6 +2840,71 @@ func refuseParentReferencesAsRoot(_ path: String) throws {
         return
     }
     throw CLIError("--key-file-path \(path) contains \"..\"; as root, give the path without it")
+}
+
+// The key file `wrap` or `rewrap` is about to write must be in one of the
+// folders key files may be in, at any depth -- the policy's KeyFileRoots,
+// by default /Library/Application Support/HkdfGuard/keys, and in
+// development mode ~/.hkdfguard as well (`keyFileRoots` in
+// hkdfguard_machine_policy's answer) -- since the library refuses to read
+// one anywhere else (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS), as on Linux. Asked
+// before the DEK is read or the Secure Enclave reached. As root it also
+// keeps a deployment admin whose sudoers rule allows `hkdfguard wrap` from
+// putting a 133-byte file into /etc/sudoers.d, /Library/LaunchDaemons or
+// the like (security review C1).
+//
+// Compared by identity (device and inode), walking up from the checked
+// folder's descriptor to "/", as refuseHkdfGuardOwnLocations does; each
+// root is opened as the key file's folder is (openRealFolder: no link in it
+// but root's own), so a root that is missing, or reached through a link
+// someone else controls, matches nothing.
+func requireKeyFileRoot(_ folder: CheckedFolder, display path: String, policy: CLIPolicy) throws {
+    let roots = policy.keyFileRoots
+    var identities: [(dev: dev_t, ino: ino_t)] = []
+    for root in roots {
+        // openRealFolder opens the folder a file path names: the root
+        // itself, with a placeholder file name that is never looked up.
+        guard let opened = try? openRealFolder(root + "/key", what: "KeyFileRoots") else { continue }
+        var st = stat()
+        if fstat(opened.fd, &st) == 0 {
+            identities.append((st.st_dev, st.st_ino))
+        }
+        opened.close()
+    }
+    let mkdirHint = policy.production
+        ? "or add its folder to the policy's KeyFileRoots"
+        : "creating the folder first if need be (mkdir -m 700 ~/.hkdfguard)"
+    let refusal = "\(path) is not under a folder key files may be in (\(roots.joined(separator: ", "))), so the library would refuse to read it (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS). Write it under one of those folders, \(mkdirHint). Nothing was written"
+    var current = dup(folder.fd)
+    guard current >= 0 else {
+        throw CLIError("failed to examine the folder of \(path): \(String(cString: strerror(errno)))")
+    }
+    defer { close(current) }
+    for _ in 0..<Int(MAXPATHLEN) {
+        var st = stat()
+        guard fstat(current, &st) == 0 else {
+            throw CLIError("failed to examine the folders above \(path): \(String(cString: strerror(errno)))")
+        }
+        if identities.contains(where: { $0.dev == st.st_dev && $0.ino == st.st_ino }) {
+            return
+        }
+        let parent = openat(current, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else {
+            throw CLIError("failed to examine the folders above \(path): \(String(cString: strerror(errno)))")
+        }
+        var parentInfo = stat()
+        guard fstat(parent, &parentInfo) == 0 else {
+            close(parent)
+            throw CLIError("failed to examine the folders above \(path): \(String(cString: strerror(errno)))")
+        }
+        if parentInfo.st_dev == st.st_dev && parentInfo.st_ino == st.st_ino {
+            close(parent)
+            throw CLIError(refusal) // reached "/" without meeting a root
+        }
+        close(current)
+        current = parent
+    }
+    throw CLIError(refusal)
 }
 
 // Where a wrapped key file is never written, whoever asks: the places that
@@ -2914,6 +3020,10 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     try refuseParentReferencesAsRoot(spelledArgs.keyFilePath)
     let keyFolder = try openRealFolder(spelledArgs.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
+    // hkdfguard's own folders first, so they are named as such even where
+    // a policy's KeyFileRoots would take them in; then the key file roots.
+    try refuseHkdfGuardOwnLocations(keyFolder, display: spelledArgs.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
+    try requireKeyFileRoot(keyFolder, display: spelledArgs.keyFilePath, policy: policy)
 
     // Fast, friendly pre-check: fail before ever touching the Secure
     // Enclave/Keychain if the output path obviously already exists,
@@ -2936,10 +3046,28 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         replacedFingerprint = existing.fingerprint
         close(existing.fd)
     }
+    // Root replacing a key file sealed to a KEK other than the one this wrap
+    // uses (or one that can't be read) is replacing some other service's
+    // key: a machine service's, say, with a user-scoped name on the command
+    // line. That takes the deployment role, as a machine-scoped wrap does,
+    // with --fingerprint or without, and before the DEK is read (security
+    // review 2026-12-18, M1). A machine-scoped wrap was checked above.
+    if geteuid() == 0, !machine, let replaced = replacedFingerprint {
+        let current = readKekFingerprint(service: args.serviceName.lowercased())
+        if current.status != HKDFGuardStatus.success.rawValue || current.fingerprint != replaced {
+            let ours = current.status == HKDFGuardStatus.success.rawValue
+                ? "service \"\(args.serviceName.lowercased())\"'s KEK \(hexString(current.fingerprint))"
+                : "a KEK of service \"\(args.serviceName.lowercased())\" (its KEK can't be read)"
+            do {
+                try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
+            } catch let refused as CLIError {
+                throw CLIError("\(args.keyFilePath) was wrapped under KEK \(hexString(replaced)), not \(ours): replacing it as root takes the deployment role -- \(refused.description); nothing was changed")
+            }
+        }
+    }
 
     // For a machine-scoped service the key file goes, by default, to the
     // runner group whose daemons unwrap it (below).
-    try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
 
     // Resolved before the DEK is read or the Secure Enclave is used, so a
     // bad --group fails fast and costs nothing. Without --group: owner-only
@@ -3006,16 +3134,29 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         throw CLIError("fingerprint mismatch for service \"\(args.serviceName)\": the KEK in the keychain is \(hexString(usedFingerprint)), but \(args.keyFilePath) was wrapped under \(hexString(replaced)); nothing was written -- the DEK was NOT committed to that key. If the service's KEK was deliberately replaced, pass --fingerprint with the new KEK's value as printed by provision")
     }
 
-    try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
+    // A failure after the new file took the name still leaves the key
+    // written: the envelope is committed all the same, and the failure
+    // reported after (security review C2).
+    var publishedWarning: PublishedWithWarning?
+    do {
+        try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
+    } catch let warning as PublishedWithWarning {
+        publishedWarning = warning
+    }
 
     // The key file is in place: record the envelope as delivered, so it is
     // refused if it arrives again.
+    var committed = false
     if let handle = pending {
         pending = nil
         let rc = hkdfguardDeliveryCommit(handle)
         guard rc == HKDFGuardStatus.success.rawValue else {
-            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
+            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath)\(publishedWarning.map { " (\($0))" } ?? ""), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
         }
+        committed = true
+    }
+    if let publishedWarning {
+        throw CLIError(committed ? "\(publishedWarning); the envelope was recorded as delivered" : publishedWarning.description)
     }
 
     // The Linux tool's wording for who can read it.
@@ -3061,12 +3202,24 @@ func runRewrap(_ args: RewrapArgs) throws {
     let keyFolder = try openRealFolder(args.keyFilePath, what: "--key-file-path")
     defer { keyFolder.close() }
     try refuseHkdfGuardOwnLocations(keyFolder, display: args.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
+    try requireKeyFileRoot(keyFolder, display: args.keyFilePath, policy: policy)
     guard let existing = try openReplaceableKeyFile(keyFolder, display: args.keyFilePath) else {
         throw CLIError("\(args.keyFilePath): ERR_FILE_NOT_FOUND: \(describeStatus(-32))")
     }
+    var info = stat()
+    let statted = fstat(existing.fd, &info) == 0
     close(existing.fd)
+    guard statted else {
+        throw CLIError("failed to stat \(args.keyFilePath): \(String(cString: strerror(errno)))")
+    }
 
-    // 2. The key file, with every check hkdfguard_open_file makes.
+    // 2. The new file must be able to keep the old one's owner and group,
+    // checked before the KEK is used (spec §17.6 step 2).
+    if let refusal = rewrapOwnershipRefusal(owner: info.st_uid, group: info.st_gid) {
+        throw CLIError("\(args.keyFilePath): \(refusal); nothing was changed")
+    }
+
+    // 3. The key file, with every check hkdfguard_open_file makes.
     var old = [UInt8](repeating: 0, count: wrappedPayloadLength)
     var oldLen = Int32(old.count)
     let rc = hkdfguard_open_file(args.keyFilePath, &old, &oldLen)
@@ -3074,20 +3227,85 @@ func runRewrap(_ args: RewrapArgs) throws {
         throw CLIError("\(args.keyFilePath): \(statusNames[rc] ?? "status \(rc)"): \(describeStatus(rc))")
     }
 
-    // 3. The re-wrap, in the library.
+    // 4. Fingerprints, before the KEK is used (spec §17.6 step 4). On the
+    // Mac a service has one KEK and a re-wrap keeps it, so the file must
+    // already be under it: --fingerprint only says which KEK that must be.
+    // A file under another KEK could not be unwrapped at all.
+    let current = readKekFingerprint(service: service)
+    guard current.status == HKDFGuardStatus.success.rawValue else {
+        throw CLIError("service \"\(service)\": \(statusNames[current.status] ?? "status \(current.status)"): \(describeStatus(current.status)); nothing was changed")
+    }
+    let inFile = Array(old.prefix(fingerprintLength))
+    if let expected = args.expectedFingerprint, expected != current.fingerprint {
+        throw CLIError("service \"\(service)\"'s KEK is \(hexString(current.fingerprint)), not the --fingerprint given (\(hexString(expected))); nothing was changed")
+    }
+    guard inFile == current.fingerprint else {
+        throw CLIError("\(args.keyFilePath): ERR_KEK_FINGERPRINT_MISMATCH: it is under KEK \(hexString(inFile)), not service \"\(service)\"'s KEK \(hexString(current.fingerprint)); a re-wrap keeps the KEK, so this file can't be re-wrapped under this service -- nothing was changed")
+    }
+
+    // 5. The re-wrap, in the library, without event 1016 yet; then the new
+    // payload must be under the KEK read in step 4.
     var new = [UInt8](repeating: 0, count: wrappedPayloadLength)
     let wrapped = hkdfguardRewrapKeyFile(service, old, oldLen, &new)
     guard wrapped == HKDFGuardStatus.success.rawValue else {
         throw CLIError("\(args.keyFilePath): \(statusNames[wrapped] ?? "status \(wrapped)"): \(describeStatus(wrapped))")
     }
+    guard Array(new.prefix(fingerprintLength)) == current.fingerprint else {
+        _ = hkdfguardRewrapNotReplaced(service, HKDFGuardStatus.fingerprintMismatch.rawValue, args.keyFilePath)
+        throw CLIError("\(args.keyFilePath): ERR_KEK_FINGERPRINT_MISMATCH: service \"\(service)\"'s KEK changed while the file was being re-wrapped; nothing was written -- check the service, then run the command again")
+    }
 
-    // 4. Replaced atomically, only if it still holds what was read, with
-    // its owner, group and mode; its old contents are then overwritten.
-    try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: new, force: true, group: nil, replacing: old)
+    // 6. Replaced atomically, only if it still holds what was read, with
+    // its owner and group, and its mode restricted to 0640 (owner read
+    // always set); its old contents are then overwritten. 7. Event 1016
+    // only once the file is replaced, 2005 naming it otherwise.
+    do {
+        try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: new, force: true, group: nil, replacing: old)
+    } catch let warning as PublishedWithWarning {
+        // Replaced, then something after failed: still a replacement (C2).
+        _ = hkdfguardRewrapReplaced(service, old, new, args.keyFilePath)
+        throw CLIError(warning.description)
+    } catch {
+        _ = hkdfguardRewrapNotReplaced(service, HKDFGuardStatus.fileIO.rawValue, args.keyFilePath)
+        throw error
+    }
     _ = hkdfguardRewrapReplaced(service, old, new, args.keyFilePath)
 
-    // 5. One line.
-    print("re-wrapped \(args.keyFilePath) (service \"\(service)\"): old KEK \(hexString(Array(old.prefix(fingerprintLength)))), new KEK \(hexString(Array(new.prefix(fingerprintLength)))), dek_created_at \(rfc3339UTC(payloadCreatedAt(new)))")
+    // 8. One line.
+    print("re-wrapped \(args.keyFilePath) (service \"\(service)\"): old KEK \(hexString(inFile)), new KEK \(hexString(Array(new.prefix(fingerprintLength)))), dek_created_at \(rfc3339UTC(payloadCreatedAt(new)))")
+}
+
+/// A re-wrapped key file keeps its permission bits restricted to owner read
+/// and write and group read, with owner read always set (spec §17.6 step 6):
+/// 0400 stays 0400 and 0440 stays 0440; others' bits and group write are
+/// dropped, never added.
+func rewrapPermissions(_ mode: mode_t) -> mode_t {
+    (mode & 0o640) | 0o400
+}
+
+/// Why the caller can't give a re-wrapped file the old one's owner and group
+/// (spec §17.6 step 2), or nil: root can; anyone else must own the file and
+/// be in its group (the effective group or a supplementary one).
+func rewrapOwnershipRefusal(owner: uid_t, group: gid_t, euid: uid_t = geteuid(), egid: gid_t = getegid(),
+                            groups: [gid_t] = supplementaryGroups()) -> String? {
+    if euid == 0 {
+        return nil
+    }
+    guard owner == euid else {
+        return "it is owned by uid \(owner), and only that account or root can re-wrap it and keep its owner"
+    }
+    guard group == egid || groups.contains(group) else {
+        return "its group is gid \(group), which this account is not in; a member of that group who owns the file, or root, must re-wrap it"
+    }
+    return nil
+}
+
+func supplementaryGroups() -> [gid_t] {
+    let count = getgroups(0, nil)
+    guard count > 0 else { return [] }
+    var groups = [gid_t](repeating: 0, count: Int(count))
+    let got = getgroups(count, &groups)
+    return got > 0 ? Array(groups.prefix(Int(got))) : []
 }
 
 // Where dek_created_at sits in a payload (hkdfguard.h, "Buffer contract"):
@@ -3462,8 +3680,6 @@ func runDecrypt(_ args: DecryptArgs) throws {
         rendered.bytes[plaintext.count] = 0x0A
         renderedLength = plaintext.count + 1
     }
-    // A closed pipe is a failed write (EPIPE, exit 1), not a silent SIGPIPE.
-    signal(SIGPIPE, SIG_IGN)
     try writeAll(
         fd: STDOUT_FILENO,
         bytes: UnsafeBufferPointer(rebasing: rendered.bytes.bindMemory(to: UInt8.self)[0..<renderedLength]),
@@ -3488,12 +3704,20 @@ func runOrExit(_ body: () throws -> Void) -> Never {
 // A write past RLIMIT_FSIZE fails with EFBIG instead of killing the process,
 // so writeWrappedKeyFile still removes the temporary file it created.
 signal(SIGXFSZ, SIG_IGN)
+// A closed pipe -- stdout to a `head` that has exited, a system job's DEK
+// channel whose reader died -- is a failed write (EPIPE, exit 1) that the
+// caller reports and cleans up after, never a silent SIGPIPE death
+// (security review C7).
+signal(SIGPIPE, SIG_IGN)
 
-// As root, before any library function is called: this executable and the
-// libhkdfguard it loaded must be root's and writable by root alone, whatever
-// the command. Otherwise whoever can write either file -- a build tree the
-// executable's rpath still points into, say -- runs their code as root the
-// next time an administrator uses `sudo hkdfguard`. (The system job checks
+// As root, before any library function is called: this executable, the
+// libhkdfguard it loaded and every other non-system image must be root's and
+// writable by root alone, whatever the command. Otherwise whoever can write
+// one -- a build tree the executable's rpath still points into, say -- has
+// their code used as root the next time an administrator runs `sudo
+// hkdfguard`. This runs after dyld loaded those images, so their
+// initializers have already run: it refuses to go on with them, it does
+// not keep them from loading (see rootOwnedSelf). (The system job checks
 // the same again before it hands the executable to launchd.)
 if geteuid() == 0 {
     do {
