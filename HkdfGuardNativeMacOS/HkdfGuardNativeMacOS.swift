@@ -316,11 +316,18 @@ let setupMinDelay: Duration = .milliseconds(1_000)
 /// in production) uses `setupMinDelay`. The test suites that make setup
 /// calls set it to zero so their many calls don't each cost a second;
 /// the tests of the floor itself set it explicitly. Internal, so only
-/// `@testable import` can reach it -- never part of the C ABI.
+/// `@testable import` can reach it -- and compiled out of Release builds.
+#if DEBUG || HKDFGUARD_FUZZING
 let setupMinDelayOverrideForTests = OSAllocatedUnfairLock<Duration?>(initialState: nil)
+#endif
 
 func effectiveSetupMinDelay() -> Duration {
-    setupMinDelayOverrideForTests.withLock { $0 } ?? setupMinDelay
+    #if DEBUG || HKDFGUARD_FUZZING
+    if let forced = setupMinDelayOverrideForTests.withLock({ $0 }) {
+        return forced
+    }
+    #endif
+    return setupMinDelay
 }
 
 /// Serializes every setup call, so that together with the floor their

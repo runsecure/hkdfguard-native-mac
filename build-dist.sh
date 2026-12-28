@@ -476,7 +476,7 @@ build_arch() {
     # HKDFGUARD_RELEASE_BUILD makes the library refuse to compile alongside
     # DEBUG, HKDFGUARD_FUZZING or HKDFGUARD_BENCH; this checks the result
     # too, before anything is stripped: no test seam's symbol is in it.
-    if nm "$dylib_dir/$DYLIB_NAME" | grep -qE 'TestSeams|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'; then
+    if nm "$dylib_dir/$DYLIB_NAME" | grep -qE 'TestSeam|TestOverrides|ForTests|auditCapture|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'; then
         fail "$dylib_dir/$DYLIB_NAME contains test seams; it was built with DEBUG or another test condition"
     fi
 

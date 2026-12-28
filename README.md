@@ -805,7 +805,8 @@ What keeps a cached key honest, all set in the
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `-114` and event 2010). The count is per key and algorithm, shared by every
-session with that DEK and kept across idle evictions; decryption never uses
+session with that DEK. Once it reaches 2^16 it is kept until the process
+ends; a lower count ends with the key's last session. Decryption never uses
 it. It is not counted across processes or machines, and it starts again
 at every restart and in every forked child: it bounds one process's use
 of a DEK, not the DEK's. Across a fleet, or over a DEK's life, nothing

@@ -480,8 +480,9 @@ int hkdfguard_harden_process(void);
 //         hkdfguard_harden_process_with_flags(HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE);
 //         #endif
 //     Steps 1 and 2 are still applied when it fails. On Linux the flag is
-//     accepted and adds nothing (PR_SET_DUMPABLE already guarantees it), so
-//     a cross-platform caller can pass it everywhere.
+//     accepted too (PR_SET_DUMPABLE already guarantees it there; the flag
+//     adds a check that no debugger is attached), so a cross-platform caller
+//     can pass it everywhere.
 #define HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE 0x1u
 
 // hkdfguard_harden_process, with `flags` -- a bitwise OR of HKDFGUARD_HARDEN_*
@@ -936,8 +937,9 @@ int hkdfguard_open_file(
 // (HKDFGUARD_ERR_PAYLOAD_EXPIRED, then HKDFGUARD_ERR_KEY_ROTATION_REQUIRED;
 // see above); the key's encryption budget
 // (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31 encryptions
-// per key and algorithm per process, kept across idle evictions; rotate the
-// DEK to reset it. It starts again in every new process and forked child,
+// per key and algorithm per process. A count that has reached 2^16 is kept
+// until the process ends; a lower one ends with the key's last session.
+// Rotate the DEK to reset it. It starts again in every new process and forked child,
 // so it does not bound a DEK's total use across processes, machines or
 // time: PayloadEncryptMaxAgeSeconds (off by default) is that bound. An RNG
 // or cipher failure is HKDFGUARD_ERR_CRYPTO_ERROR.

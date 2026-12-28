@@ -226,7 +226,7 @@ func currentDeliveryPolicy() -> DeliveryPolicy? {
 /// `MachineScopeTestOverrides.withoutMLKEM` makes a newer Mac answer as an
 /// older one does.
 func deliverySupportedHere() -> Bool {
-    guard !MachineScopeTestOverrides.withoutMLKEM, #available(macOS 26.0, *) else {
+    guard !actsWithoutMLKEM(), #available(macOS 26.0, *) else {
         return false
     }
     return true
@@ -378,15 +378,27 @@ enum PolicyLoad: Equatable {
 
 /// Test-only overrides of where the policy and the machine KEKs come
 /// from, and of whether this Mac has ML-KEM. `nil` and `false` (the
-/// defaults, and always in production) use the real ones. Task-local, so a test's override applies to its own calls only,
+/// defaults) use the real ones. Task-local, so a test's override applies to its own calls only,
 /// never to a suite running alongside it; internal, so only `@testable
-/// import` can reach them -- never part of the C ABI.
+/// import` can reach them -- and compiled out of Release builds.
+#if DEBUG || HKDFGUARD_FUZZING
 enum MachineScopeTestOverrides {
     @TaskLocal static var policy: PolicyLoad?
     @TaskLocal static var keyFolder: String?
     /// `true` acts as a macOS before 26 does: the Secure Enclave neither
     /// creates nor loads ML-KEM keys. Lets a macOS 26 Mac test that path.
     @TaskLocal static var withoutMLKEM = false
+}
+#endif
+
+/// Whether a test is making this Mac act as one before macOS 26. Always
+/// false in Release builds.
+func actsWithoutMLKEM() -> Bool {
+    #if DEBUG || HKDFGUARD_FUZZING
+    return MachineScopeTestOverrides.withoutMLKEM
+    #else
+    return false
+    #endif
 }
 
 private struct PolicyError: Error {
@@ -757,9 +769,11 @@ func currentMachinePolicy() -> PolicyLoad {
     if let snapshot = PolicySnapshot.current {
         return snapshot
     }
+    #if DEBUG || HKDFGUARD_FUZZING
     if let forced = MachineScopeTestOverrides.policy {
         return forced
     }
+    #endif
     let load = loadPolicyFile(atPath: managedPolicyFilePath) ?? loadPolicyFile(atPath: localPolicyFilePath) ?? .none
     return applyProductionMarker(load, markerPath: productionMarkerFilePath, asRoot: geteuid() == 0)
 }

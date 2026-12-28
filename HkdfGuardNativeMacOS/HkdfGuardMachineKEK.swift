@@ -198,7 +198,12 @@ enum MachineKeyRead {
 }
 
 func machineKeyFolder() -> String {
-    MachineScopeTestOverrides.keyFolder ?? machineKeyFolderPath
+    #if DEBUG || HKDFGUARD_FUZZING
+    if let forced = MachineScopeTestOverrides.keyFolder {
+        return forced
+    }
+    #endif
+    return machineKeyFolderPath
 }
 
 /// Reads a machine KEK file. It must be root's, writable by root alone,

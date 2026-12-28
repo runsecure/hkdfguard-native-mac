@@ -116,9 +116,11 @@ private let auditLog = Logger(subsystem: "com.hkdfguard", category: "audit")
 
 /// When non-nil, every record is also appended here, prefixed with its
 /// severity (`[info] `, `[warning] `, `[error] `) -- for the tests, which
-/// filter by their own service names or paths (they run in parallel). Nil,
-/// and so free, in normal use.
+/// filter by their own service names or paths (they run in parallel).
+/// Compiled out of Release builds.
+#if DEBUG || HKDFGUARD_FUZZING
 let auditCapture = OSAllocatedUnfairLock<[String]?>(initialState: nil)
+#endif
 
 let auditProvider = "SECURE_ENCLAVE"
 
@@ -182,7 +184,9 @@ func auditEmit(_ severity: AuditSeverity, _ event: AuditEvent, fields: String, m
     let session = AuditSessionContext.identity.map { " session_euid=\($0.euid) session_egid=\($0.egid)" } ?? ""
     let line = "event=\(event.rawValue) \(fields) uid=\(getuid()) euid=\(geteuid())\(session) pid=\(getpid()) exe=\(auditExecutable)\(fileField) msg=\(auditQuote(Array(message.utf8)))"
     auditLog.log(level: severity.logType, "\(line, privacy: .public)")
+    #if DEBUG || HKDFGUARD_FUZZING
     auditCapture.withLock { $0?.append("[\(severity)] " + line) }
+    #endif
 }
 
 /// ` cwd=` and the working directory a relative path was resolved against,

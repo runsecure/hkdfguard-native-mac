@@ -517,7 +517,7 @@ func reconstructStoredKEK(
     case .mlkem1024(let blob, let encapsulated, let classicalBlob):
         // Before macOS 26 the enclave has no ML-KEM: the KEK is very likely
         // fine, and must never be reported as corrupt (and so deleted).
-        guard !MachineScopeTestOverrides.withoutMLKEM, #available(macOS 26.0, *) else {
+        guard !actsWithoutMLKEM(), #available(macOS 26.0, *) else {
             return .enclaveRefused
         }
         if let kem = reconstructMLKEM1024KEK(blob: blob, encapsulated: encapsulated, classicalBlob: classicalBlob) {
@@ -649,7 +649,7 @@ func createMLKEMKEK(
     accessControl access: SecAccessControl,
     service: String
 ) -> (status: Int32, created: (kek: KEMKEK, stored: StoredKEK)?) {
-    if !MachineScopeTestOverrides.withoutMLKEM, #available(macOS 26.0, *),
+    if !actsWithoutMLKEM(), #available(macOS 26.0, *),
        let created = newMLKEM1024KEK(accessControl: access) {
         return (HKDFGuardStatus.success.rawValue, created)
     }
