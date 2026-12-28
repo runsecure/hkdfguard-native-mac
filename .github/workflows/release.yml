@@ -104,6 +104,15 @@ jobs:
           git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" \
             verify-tag "$GITHUB_REF_NAME" \
             || { echo "::error::$GITHUB_REF_NAME is not signed by a key in main's .github/release-signers"; exit 1; }
+          # verify-tag checks whatever tag object the ref points at, so bind
+          # it to this release: its "tag" header must name this tag, and it
+          # must resolve to the commit being built. Otherwise a new ref to an
+          # old release's signed tag object would pass and ship old code.
+          named="$(git cat-file tag "refs/tags/$GITHUB_REF_NAME" | sed -n '/^$/q; s/^tag //p')"
+          [ "$named" = "$GITHUB_REF_NAME" ] \
+            || { echo "::error::$GITHUB_REF_NAME points at the signed tag object for '$named', not for $GITHUB_REF_NAME"; exit 1; }
+          [ "$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$GITHUB_SHA" ] \
+            || { echo "::error::$GITHUB_REF_NAME does not resolve to the commit being built ($GITHUB_SHA)"; exit 1; }
 
       # For a manual run as well as a tag: whatever this job signs and
       # notarizes installs like a release, so it is only ever built from main.

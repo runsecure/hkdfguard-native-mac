@@ -2489,7 +2489,9 @@ be changed or replaced.
 Release tags must be **signed** by a key in `.github/release-signers` on
 `main` (git's `allowed_signers` format). The workflow reads that file from
 `main`, not from the tag's commit, and refuses a tag that is unsigned,
-lightweight, or signed by any other key. To sign with an SSH key, once:
+lightweight, or signed by any other key. The signed tag must also name the
+tag that was pushed and point at the commit being built, so an older
+release's signed tag can't be reused. To sign with an SSH key, once:
 
 ```sh
 git config gpg.format ssh
