@@ -2837,7 +2837,7 @@ package first, and install only if every check passes:
 
 ```sh
 set -e
-VERSION=v0.9.4
+VERSION=v0.9.5
 TEAM_ID=MFW3T8R8J3                        # the Team that signs this project's releases
 EXPECTED=<the SHA-256 from the release notes>
 PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
