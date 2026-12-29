@@ -1582,7 +1582,7 @@ rules, and neither implies the other.
 Upgrade the library and CLI to 0.9.4 on every Mac **before** installing a
 profile with these settings: an older library treats them as unknown
 settings, and an unknown setting makes the policy invalid. For
-`DeliveryRequireSignedSecrets` the version is the first after 0.9.5.
+`DeliveryRequireSignedSecrets` the version is 0.9.5.
 
 What the settings do not do:
 

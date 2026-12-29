@@ -1,6 +1,6 @@
 # Specification: sealed secret delivery, version 1 (macOS)
 
-**Status:** Implemented after 0.9.5, unreleased · **Date:** 2026-12-28
+**Status:** Implemented in 0.9.5 · **Date:** 2026-12-28
 **Decision record:** [hkdfguard-native-linux ADR-0008](../../../hkdfguard-native-linux/docs/adr/0008-sealed-secrets.md)
 **Reference spec:** [hkdfguard-native-linux `docs/specs/secret-delivery-v1.md`](../../../hkdfguard-native-linux/docs/specs/secret-delivery-v1.md)
 **Builds on:** [dek-delivery-v1](dek-delivery-v1.md), this repository's, written "DD" below
