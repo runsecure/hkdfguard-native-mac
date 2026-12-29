@@ -55,6 +55,7 @@ jobs:
         run: |
           scripts/tests/release-tag.test.sh
           scripts/tests/release-scripts.test.sh
+          scripts/tests/build-checks.test.sh
           scripts/release-version.sh
 
   test:
