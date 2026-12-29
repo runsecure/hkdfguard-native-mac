@@ -86,6 +86,8 @@ jobs:
           - session_states
           - aead_format
           - envelope
+          - sealed_secret
+          - wrap_secret
           - delivery_key_file
           - delivery_state_file
     steps:
