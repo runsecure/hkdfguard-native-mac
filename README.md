@@ -279,6 +279,13 @@ int hkdfguard_unwrap_dek(const char* service, const uint8_t* wrapped, int wrappe
                          uint8_t* out, int* out_len);
 int hkdfguard_generate_and_wrap_dek(const char* service, uint8_t* out, int* out_len);
 int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len); // reads a 133-byte payload file
+int hkdfguard_wrap_secret(const char* service, const char* secret_name,
+                          const uint8_t* secret, int secret_len,
+                          uint8_t* out, int* out_len);    // see "Wrapping a secret"
+int hkdfguard_unwrap_secret(const char* service, const char* secret_name,
+                            const uint8_t* wrapped, int wrapped_len,
+                            uint8_t* out, int* out_len);
+int hkdfguard_open_secret_file(const char* path, uint8_t* out, int* out_len); // reads a 359-byte wrapped secret
 int hkdfguard_harden_process(void);                           // opt-in; see below
 int hkdfguard_harden_process_with_flags(unsigned int flags);
 int hkdfguard_machine_policy(uint8_t* out, int* out_len); // macOS-only: the policy in effect, as JSON
@@ -302,7 +309,7 @@ int hkdfguard_rewrap_dek(const char* service, const uint8_t* payload, int payloa
 
 `*out_len` is the buffer capacity on entry and, on return, either the bytes
 written or — on `outputBufferTooSmall` — the required size (133 for wrap,
-32 for unwrap). Both wrap and unwrap check the capacity, and unwrap checks
+32 for unwrap; 359 and 256 for a secret). Both wrap and unwrap check the capacity, and unwrap checks
 `wrapped_len == 133`, **before** touching the keychain or the enclave, so a
 sizing call costs nothing and a DEK is never decrypted for a caller who
 cannot receive it. If `hkdfguard_unwrap_dek` or `hkdfguard_open_file` fails
@@ -373,8 +380,8 @@ Console.app shows the same records live.
 | ID | Level | When |
 |---|---|---|
 | 1000 | default | A KEK was created (not merely found). |
-| 1002 | default | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`). |
-| 1003 | default | A DEK was unwrapped. |
+| 1002 | default | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`), or a secret (`hkdfguard_wrap_secret`, with its name as `secret`). |
+| 1003 | default | A DEK, or a secret, was unwrapped. |
 | 1004 | error | A KEK was retired by the CLI's `retire` (written by the CLI, category `audit`); names its fingerprint, scope and the admin behind `sudo`. A corrupt item or file retired with `--corrupt` has no fingerprint: its record carries `kek_fingerprint=none corrupt=1`. |
 | 2000 | error | `KEK_ACCESS_DENIED`. |
 | 2002 | fault | `KEK_INVALID`. |
@@ -394,8 +401,9 @@ Console.app shows the same records live.
 | 1013 | default | A delivery key was created (`delivery-key create`): `delivery_key_id`, `kek_fingerprint`, keychain mode. See [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope). |
 | 1014 | error | A delivery key was rotated or retired: `action`, `delivery_key_id`, and for a rotation `previous`. |
 | 1015 | default | A DEK was wrapped from an envelope (`op=wrap_envelope`, `delivery=envelope`): `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, and 1002's `kek_fingerprint` and `payload_sha256`. Written once the key file is in place. |
-| 2012 | error or fault | An envelope was refused: `reason` is one of the [reason codes](#status-codes) `-128` to `-137`, with the envelope's fields when it parsed. `fault` for an unpinned signer, a signature that does not verify, a replay, or a DEK that fails authentication; `error` for the rest. |
-| 2013 | error | The CLI refused a plaintext DEK for a service the policy's `DeliveryRequireSigned` covers. The DEK was not read. |
+| 1017 | default | A secret was wrapped from a sealed one (`op=protect_envelope`): 1015's fields, and the name as `secret`. |
+| 2012 | error or fault | An envelope or sealed secret was refused: `reason` is one of the [reason codes](#status-codes) `-128` to `-137` or `-139`, with its fields when it parsed. `fault` for an unpinned signer, a signature that does not verify, a replay, or a DEK that fails authentication; `error` for the rest. |
+| 2013 | error | The CLI refused a plaintext DEK for a service the policy's `DeliveryRequireSigned` covers, or a plaintext secret (`secret` names it) for one its `DeliveryRequireSignedSecrets` covers. It was not read. |
 | 2011 | error | `hkdfguard_decrypt` authentication failures: the first in a session, then at most once a minute per session, `failures` counting those since the last record. |
 | 1016 | default | A DEK was re-wrapped (`op=hkdfguard_rewrap_dek`; see [DEK age and re-wrapping](#dek-age-and-re-wrapping)): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and `key_file` when the CLI's `rewrap` did it, written once the file is replaced. On the Mac `old_provider` always equals `provider` (`SECURE_ENCLAVE`), since a re-wrap never changes provider, so the record is never at the warning level the shared spec gives a re-wrap across providers. |
 | 2014 | error | A payload was refused, or an open session ended, by a DEK age limit: `dek_created_at`, `limit` (`encrypt` or `max`), `future=true` for a payload dated ahead, and `key_file` or `payload_sha256`. Once per payload and limit per process. |
@@ -593,7 +601,7 @@ reach `out` only on success; on any failure the whole declared capacity of
 The numbering is the shared HkdfGuard status table, the same on every
 platform; `hkdfguard.h` defines each as an `HKDFGUARD_*` constant. The source
 of record is `hkdfguard-native-linux/include/hkdfguard.h`. Codes not listed
-here are defined there but never returned on macOS. `-128` to `-138` are
+here are defined there but never returned on macOS. `-128` to `-139` are
 not returned by any function of the C ABI: they are the reason codes the
 CLI prints, and the audit trail records, for
 [envelope delivery](#delivering-a-dek-in-an-envelope).
@@ -641,15 +649,39 @@ CLI prints, and the audit trail records, for
 | `-120` | `ERR_PAYLOAD_EXPIRED` | `payloadExpired` | the DEK is older than the policy's `PayloadMaxAgeSeconds`, or, while an age limit is set, dated more than 300 seconds ahead of this Mac's clock; it can't be used at all. From unwrap, rewrap and every encrypt and decrypt |
 | `-128` | `ERR_DELIVERY_UNSUPPORTED` | `deliveryUnsupported` | CLI reason code. This macOS can't open envelopes (before 26), or the service is machine-scoped |
 | `-129` | `ERR_DELIVERY_KEY_NOT_FOUND` | `deliveryKeyNotFound` | CLI reason code. The service has no delivery key (or, for `delivery-key retire`, not that previous key) |
-| `-130` | `ERR_ENVELOPE_MALFORMED` | `envelopeMalformed` | CLI reason code. Not an envelope this version understands |
+| `-130` | `ERR_ENVELOPE_MALFORMED` | `envelopeMalformed` | CLI reason code. Not an envelope, or not a sealed secret, this version understands |
 | `-131` | `ERR_ENVELOPE_WRONG_SERVICE` | `envelopeWrongService` | CLI reason code. Sealed for another service |
 | `-132` | `ERR_ENVELOPE_WRONG_DELIVERY_KEY` | `envelopeWrongDeliveryKey` | CLI reason code. Sealed to a key that is not this service's current or previous delivery key |
 | `-133` | `ERR_ENVELOPE_SIGNER_UNTRUSTED` | `envelopeSignerUntrusted` | CLI reason code. The signer is not pinned for this service in `DeliveryPinnedSigners` |
 | `-134` | `ERR_ENVELOPE_SIGNATURE_INVALID` | `envelopeSignatureInvalid` | CLI reason code. The ML-DSA-87 signature does not verify |
-| `-135` | `ERR_ENVELOPE_EXPIRED` | `envelopeExpired` | CLI reason code. Expired, dated further ahead than `DeliveryClockSkewSeconds`, or a lifetime longer than `DeliveryMaxEnvelopeLifetimeSeconds` |
+| `-135` | `ERR_ENVELOPE_EXPIRED` | `envelopeExpired` | CLI reason code. Expired, dated further ahead than `DeliveryClockSkewSeconds`, or older than `DeliveryMaxEnvelopeLifetimeSeconds` |
 | `-136` | `ERR_ENVELOPE_REPLAYED` | `envelopeReplayed` | CLI reason code. Already delivered, or older than one that was |
 | `-137` | `ERR_ENVELOPE_AUTH_FAILED` | `envelopeAuthFailed` | CLI reason code. The DEK failed AES-GCM authentication after decapsulation |
-| `-138` | `ERR_SIGNED_DELIVERY_REQUIRED` | `signedDeliveryRequired` | CLI reason code. A plaintext DEK was refused by `DeliveryRequireSigned` |
+| `-138` | `ERR_SIGNED_DELIVERY_REQUIRED` | `signedDeliveryRequired` | CLI reason code. A plaintext DEK was refused by `DeliveryRequireSigned`, or a plaintext secret by `DeliveryRequireSignedSecrets` |
+| `-139` | `ERR_ENVELOPE_WRONG_SECRET` | `envelopeWrongSecret` | CLI reason code. Sealed under another secret name |
+
+## Wrapping a secret
+
+A password a program needs before it has a DEK, such as a certificate's or a
+vault's, can be wrapped under the service's KEK directly.
+`hkdfguard_wrap_secret` takes 1 to 256 bytes and a **secret name** (1 to 64
+lowercase letters, digits, `.`, `_` and `-`), and `hkdfguard_unwrap_secret`
+gives the secret back for the same service and the same name only:
+
+```c
+uint8_t wrapped[HKDFGUARD_SECRET_WRAPPED_MAX_LEN], secret[HKDFGUARD_SECRET_MAX_LEN];
+int wrapped_len = sizeof wrapped, secret_len = sizeof secret;
+int rc = hkdfguard_open_secret_file(path, wrapped, &wrapped_len);
+if (rc == HKDFGUARD_OK)
+    rc = hkdfguard_unwrap_secret("com.example.orders", "vault.password",
+                                 wrapped, wrapped_len, secret, &secret_len);
+/* use secret[0 .. secret_len), then zero it */
+```
+
+A wrapped secret is always 359 bytes, whatever the secret's length. It is not
+a wrapped DEK: neither kind opens as the other, and a DEK's age limits don't
+apply to it. The CLI's `protect` makes one, from a plaintext secret or from
+[one a pipeline sealed](#delivering-a-secret-sealed).
 
 ## Encrypt and decrypt
 
@@ -1503,7 +1535,8 @@ it, the Mac is in production mode (see
 
 ### Envelope delivery in the policy
 
-Four settings govern [envelope delivery](#delivering-a-dek-in-an-envelope).
+Five settings govern [envelope delivery](#delivering-a-dek-in-an-envelope)
+and [sealed secrets](#delivering-a-secret-sealed).
 They are the Linux policy's `[delivery]` table, with the same defaults and
 ranges, and they apply to user-scoped services only.
 
@@ -1511,7 +1544,8 @@ ranges, and they apply to user-scoped services only.
 |---|---|---|---|
 | `DeliveryPinnedSigners` | dictionary: service name → array of 1 to 16 fingerprints (64 hex characters) | none | The ML-DSA-87 keys that may sign envelopes for a service. `hkdfguard delivery-signer fingerprint --service-name` prints the entry. A service with no entry accepts no envelope |
 | `DeliveryRequireSigned` | boolean, or array of service names | `false` | The services for which `hkdfguard wrap` refuses `--dek-stdin` and `--dek-file`. `true` is every service |
-| `DeliveryMaxEnvelopeLifetimeSeconds` | integer, 60 to 86400 | 3600 | The longest `expires_at - created_at` accepted |
+| `DeliveryRequireSignedSecrets` | boolean, or array of service names | `false` | The same for `hkdfguard protect`: the services for which it refuses `--secret-stdin` and `--secret-file` |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | integer, 60 to 86400 | 3600 | The age, from `created_at`, at which an envelope or sealed secret is refused, even if its sender allowed longer. A longer lifetime is no reason to refuse by itself |
 | `DeliveryClockSkewSeconds` | integer, 0 to 3600 | 300 | How far ahead of this Mac's clock an envelope's `created_at` may be |
 
 ```xml
@@ -1532,11 +1566,13 @@ could then receive no DEK); when it is set on a Mac before macOS 26, which
 can't open an envelope; and when either setting names a machine-scoped
 service, or `DeliveryRequireSigned` is `true` while `MachineServices` lists
 any (they can't receive envelopes). Pinning signers alone is valid on any
-macOS.
+macOS. `DeliveryRequireSignedSecrets` follows `DeliveryRequireSigned`'s
+rules, and neither implies the other.
 
 Upgrade the library and CLI to 0.9.4 on every Mac **before** installing a
 profile with these settings: an older library treats them as unknown
-settings, and an unknown setting makes the policy invalid.
+settings, and an unknown setting makes the policy invalid. For
+`DeliveryRequireSignedSecrets` the version is the first after 0.9.5.
 
 What the settings do not do:
 
@@ -1736,7 +1772,7 @@ keychain item itself, since the library deliberately exports no delete;
 `delivery-key` and `delivery-signer` are for
 [delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope);
 `rewrap` re-wraps a key file in place (see [DEK age and re-wrapping](#dek-age-and-re-wrapping)).
-Eight commands:
+Nine commands:
 
 ```
 hkdfguard provision --service-name|-sn <name>
@@ -1748,6 +1784,12 @@ hkdfguard wrap --key-file-path|-kf <path> \
                              ( --dek-stdin | --dek-file <path> |
                                --dek-envelope-stdin | --dek-envelope-file <path> ) \
                              [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
+
+hkdfguard protect --service-name|-sn <name> --secret-name|-sid <name> \
+                  ( --secret-stdin | --secret-file <path> |
+                    --secret-envelope-stdin | --secret-envelope-file <path> ) \
+                  ( --key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout ) \
+                  [--fingerprint|-fp <64 hex chars>] [--base64]
 
 hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]
 
@@ -1772,6 +1814,13 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
   and its **fingerprint** (see [KEK suites](#kek-suites)) — record it. On "already provisioned", compare it with the
   recorded value: a mismatch means the KEK under that name is not the one
   you provisioned.
+- **`protect`** is `wrap` for a [secret](#wrapping-a-secret), bound to
+  `--secret-name`. It makes every check `wrap` makes, and `--force` replaces
+  only a wrapped secret. One trailing newline of the input is ignored; give a
+  secret that is binary, or that ends in a newline, as `--base64`. `--stdout`
+  prints the payload as one line of base64 for you to store, and everything
+  else on standard error. Machine-scoped services take a plaintext secret,
+  with the deployment role, as `wrap` takes a plaintext DEK.
 - **`status`** reports the keychain mode, the suite the policy provisions,
   whether a KEK exists for `<name>` (`present`, `absent`, or `corrupt`), and
   its fingerprint and suite -- flagging a P-256 KEK the policy's
@@ -2005,12 +2054,12 @@ hkdfguard retire -sn com.example.ingest -fp <fingerprint printed by provision>
 carried it to this Mac (a CI variable, an SSH session, a file on the way)
 saw it. An **envelope** carries it encrypted to a key only this Mac's Secure
 Enclave holds, signed by a key the policy names, valid for minutes and
-accepted once. The format is the one the Linux and Windows tools use
+accepted once. The format is the one the Linux and Windows tools read
 (`docs/specs/dek-delivery-v1.md`): ML-KEM-1024, AES-256-GCM, ML-DSA-87.
 
 It is for **user-scoped services on macOS 26 or later**. A Mac opens
 envelopes and does not make them: a pipeline seals and signs with the Linux
-or Windows `hkdfguard`, and `seal-dek`, `signer-key` and `attach-signature`
+`hkdfguard`, and `seal-dek`, `signer-key` and `attach-signature`
 are refused here.
 
 ```
@@ -2021,7 +2070,7 @@ hkdfguard delivery-key show   --service-name|-sn <name> ( --public-key-out <path
 hkdfguard delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
 ```
 
-Once, on the pipeline's side (Linux or Windows), make the signer key and
+Once, on the pipeline's side (Linux), make the signer key and
 keep its private half where only the pipeline can use it:
 
 ```sh
@@ -2043,7 +2092,7 @@ hkdfguard delivery-signer fingerprint --public-key signer.pub -sn com.example.or
 For each delivery, the pipeline seals to that key and the Mac wraps:
 
 ```sh
-# Pipeline (Linux or Windows):
+# Pipeline (Linux):
 printf '%s' "$DEK_B64" | hkdfguard seal-dek --service-name com.example.orders \
     --to orders.ek --to-fingerprint <fingerprint from delivery-key create> \
     --expires-in 15m --dek-stdin --sign-key signer.key --out dek.envelope
@@ -2056,8 +2105,8 @@ hkdfguard wrap -kf ~/.hkdfguard/orders/orders.key -sn com.example.orders \
 `wrap` checks the envelope in a fixed order and stops at the first failure,
 naming it by reason code (exit 1, nothing written): well-formed; sealed for
 this service; sealed to this service's current or previous delivery key;
-signed by a pinned signer; the signature verifies; within its lifetime; not
-delivered before. Only then is the Secure Enclave asked to open it and the
+signed by a pinned signer; the signature verifies; neither past its sender's
+expiry nor older than the policy allows; not delivered before. Only then is the Secure Enclave asked to open it and the
 DEK wrapped under the KEK. The DEK is decrypted inside the library, into a
 locked page with guard pages either side, and is never in the CLI's own
 memory, on its command line or in a file. `--fingerprint`, `--group` and
@@ -2111,6 +2160,35 @@ What to know before relying on it:
 - **CryptoKit's own copies can't be wiped.** The shared secret, the derived
   key and the cipher's key schedule live in CryptoKit's memory until it
   releases them. The DEK's own page is wiped before the call returns.
+
+### Delivering a secret sealed
+
+A secret for `protect` can arrive the same way, sealed to the same delivery
+key and signed by the same pinned signers (`docs/specs/secret-delivery-v1.md`):
+
+```sh
+# Pipeline (Linux); hosts.toml names each host's delivery key and its fingerprint:
+printf '%s' "$CERT_PASSWORD" | hkdfguard-pipeline seal-secret \
+    --service-name com.example.orders --secret-name ssl.certificate \
+    --hosts hosts.toml --expires-in 15m --value-stdin --sign-key signer.key --out sealed
+
+# Mac:
+hkdfguard protect -sn com.example.orders -sid ssl.certificate \
+    --secret-envelope-file ssl.certificate.sealed \
+    -kf ~/.hkdfguard/orders/ssl.certificate.key -fp <KEK fingerprint from provision>
+```
+
+Everything above holds for it, with these differences:
+
+- It is sealed for one service **and one secret name**, and is refused under
+  any other (`ERR_ENVELOPE_WRONG_SECRET`).
+- **Each secret has its own order.** An older version of a secret is refused
+  after a newer one, but different secrets, and the DEK, can arrive in any
+  order.
+- `DeliveryRequireSignedSecrets`, not `DeliveryRequireSigned`, makes it the
+  only way for a service.
+- A DEK's envelope given to `protect`, or a sealed secret given to `wrap`, is
+  refused with the command that takes it.
 
 ### Decrypting a value
 
@@ -2185,8 +2263,9 @@ All library targets build from the same Swift sources in
 | `HkdfGuardMachineKEK.swift` | Machine-scoped KEKs: the system context, the KEK file, runner groups |
 | `HkdfGuardAudit.swift` | The audit trail |
 | `HkdfGuardHardening.swift` | `hkdfguard_harden_process` |
-| `HkdfGuardKeyFile.swift` | `hkdfguard_open_file` and the file and folder trust checks |
+| `HkdfGuardKeyFile.swift` | `hkdfguard_open_file`, `hkdfguard_open_secret_file` and the file and folder trust checks |
 | `HkdfGuardAead.swift` | `hkdfguard_encrypt` and `hkdfguard_decrypt`, their wrapped-key forms and `hkdfguard_wrapped_key_release`, in the spec's order of checks |
+| `HkdfGuardSecret.swift` | `hkdfguard_wrap_secret` and `hkdfguard_unwrap_secret`, secret names and the padded block |
 | `HkdfGuardDekAge.swift` | `dek_created_at` and the wall clock, the DEK age limits, `hkdfguard_rewrap_dek`, and the Swift-only entry points the CLI's `rewrap` calls (not part of the C ABI) |
 | `HkdfGuardDelivery.swift` | Envelope delivery: delivery keys, the envelope checks in the spec's order, and the Swift-only entry points the CLI calls (not part of the C ABI) |
 | `HkdfGuardDeliveryFormat.swift` | The envelope, stored delivery key and replay state formats |
@@ -3241,6 +3320,12 @@ Thirteen Swift Testing suites. The four largest:
   needs a policy that pins a signer, and the policy is root's: that
   walk-through is run by hand, as in
   [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope).
+- **Secrets** (`HkdfGuardSecretTests.swift`): wrapped secrets of every edge
+  length, their binding to name, service and kind, and the two file
+  functions; then sealed secrets (`docs/specs/secret-delivery-v1.md`) against
+  the Linux repository's vectors, with the refusal order, the replay state of
+  each secret, the policy setting and the audit records. The CLI suite covers
+  `protect` with plaintext secrets and with input that is not a sealed one.
 
 Smaller suites cover the audit records (`HkdfGuardAuditTests`), process
 hardening (`HkdfGuardHardenProcessTests`), the setup gate
@@ -3351,7 +3436,7 @@ codes, audit events and policy settings. It differs where macOS does:
 - **User scope only.** Linux delivers to machine services; here a
   machine-scoped service named in a delivery setting invalidates the policy.
 - **No sealing commands.** `seal-dek`, `signer-key` and `attach-signature`
-  are Linux's and Windows's; a Mac receives.
+  are not here, nor is `hkdfguard-pipeline`; a Mac receives.
 - **Fixed locations, one lock.** The state folder is under the user's
   Library folder, with one lock per user where Linux has two.
 - **No build feature.** Delivery is always compiled in, and needs macOS 26

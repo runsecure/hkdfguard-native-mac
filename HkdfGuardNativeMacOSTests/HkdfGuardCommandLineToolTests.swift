@@ -1043,7 +1043,7 @@ struct HkdfGuardCommandLineToolTests {
             let result = try Self.runCLI([command, "--service-name", "com.hkdfguard.tests.cli.delivery.seal"])
             #expect(result.exitCode == 2, "\(command)")
             #expect(result.stderr.contains("`\(command)` is not available on macOS"), "\(command): \(result.stderr)")
-            #expect(result.stderr.contains("with the Linux hkdfguard tool"), "\(command): \(result.stderr)")
+            #expect(result.stderr.contains("seal and sign them on Linux"), "\(command): \(result.stderr)")
         }
     }
 

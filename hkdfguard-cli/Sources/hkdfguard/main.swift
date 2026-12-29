@@ -666,7 +666,7 @@ func printUsage() {
                       previous key, by its fingerprint; show writes the public half
                       again. Each prints the key's fingerprint -- pin it in the
                       pipeline. This Mac opens envelopes and does not make them: seal
-                      with the Linux or Windows tool.
+                      with the Linux tools.
           delivery-signer fingerprint  print the fingerprint of an ML-DSA-87 signer's
                       public key (2592 raw bytes, or its DER SubjectPublicKeyInfo); with
                       --service-name, the entry for the policy's DeliveryPinnedSigners.
@@ -832,7 +832,7 @@ func parseArgs(_ arguments: [String]) throws -> Command {
         return try parseDeliverySigner(rest)
     case "seal-dek", "seal-secret", "signer-key", "attach-signature":
         // The Linux tool's commands for making an envelope or sealed secret.
-        throw CLIError("`\(command)` is not available on macOS: a Mac opens DEK envelopes and sealed secrets and does not make them; seal and sign them with the Linux hkdfguard tool")
+        throw CLIError("`\(command)` is not available on macOS: a Mac opens DEK envelopes and sealed secrets and does not make them; seal and sign them on Linux, with hkdfguard or hkdfguard-pipeline")
     case "decrypt":
         // argv[0] and the subcommand precede `rest`.
         return try parseDecrypt(rest, rawArgumentOffset: 2)

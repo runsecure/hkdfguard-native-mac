@@ -168,11 +168,11 @@ func parseKeyFileRoots(_ raw: Any?) throws -> [String]? {
 
 /// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6,
 /// docs/specs/secret-delivery-v1.md §6): who may sign a DEK envelope or a
-/// sealed secret for a service, how old one may be, and for which services
-/// the command-line tool refuses a plaintext DEK or a plaintext secret. The same settings,
-/// defaults and ranges as Linux's `[delivery]` table. Only user-scoped
-/// services appear here: a machine-scoped one named in either setting makes
-/// the policy invalid.
+/// sealed secret for a service, how old one may be, and for which services the
+/// command-line tool refuses a plaintext DEK or a plaintext secret. The same
+/// settings, defaults and ranges as Linux's `[delivery]` table. Only
+/// user-scoped services appear here: a machine-scoped one named in either
+/// setting makes the policy invalid.
 struct DeliveryPolicy: Equatable {
     /// T, `DeliveryMaxEnvelopeLifetimeSeconds`: the age, since its
     /// `created_at`, from which an envelope or sealed secret is refused
@@ -229,10 +229,10 @@ func currentDeliveryPolicy() -> DeliveryPolicy? {
     }
 }
 
-/// Whether this Mac can open DEK envelopes and sealed secrets: macOS 26 or later, where
-/// CryptoKit has ML-KEM-1024, ML-DSA-87 and Secure Enclave ML-KEM keys.
-/// `MachineScopeTestOverrides.withoutMLKEM` makes a newer Mac answer as an
-/// older one does.
+/// Whether this Mac can open DEK envelopes and sealed secrets: macOS 26 or
+/// later, where CryptoKit has ML-KEM-1024, ML-DSA-87 and Secure Enclave ML-KEM
+/// keys. `MachineScopeTestOverrides.withoutMLKEM` makes a newer Mac answer as
+/// an older one does.
 func deliverySupportedHere() -> Bool {
     guard !actsWithoutMLKEM(), #available(macOS 26.0, *) else {
         return false

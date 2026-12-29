@@ -340,10 +340,11 @@ func auditPlaintextKeyFile(path: [UInt8]) {
     )
 }
 
-/// `op` -- hkdfguard_open_file or hkdfguard_open_secret_file -- refused `path` as FILE_OUTSIDE_ROOTS: it is not in
-/// a folder key files may be in. Event 2003, as on Linux: a caller steered
-/// at a file it shouldn't read. (Its other refusals of an untrusted or
-/// malformed file are not recorded by hkdfguard_open_file itself.)
+/// `op` -- hkdfguard_open_file or hkdfguard_open_secret_file -- refused `path`
+/// as FILE_OUTSIDE_ROOTS: it is not in a folder key files may be in. Event
+/// 2003, as on Linux: a caller steered at a file it shouldn't read. (Its other
+/// refusals of an untrusted or malformed file are not recorded by
+/// hkdfguard_open_file itself.)
 func auditKeyFileOutsideRoots(_ op: AuditOp, path: [UInt8]) {
     auditEmit(
         .warning, .integrityFailure,

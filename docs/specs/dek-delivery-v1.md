@@ -1,6 +1,6 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (macOS)
 
-**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3, following the Linux spec)
+**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3), and 2026-12-28 (the time rule, §7.1 step 6), both following the Linux spec
 **Decision record:** [hkdfguard-native-linux ADR-0004](../../../hkdfguard-native-linux/docs/adr/0004-signed-ml-kem-dek-delivery.md)
 **Reference spec:** [hkdfguard-native-linux `docs/specs/dek-delivery-v1.md`](../../../hkdfguard-native-linux/docs/specs/dek-delivery-v1.md)
 **Applies to:** hkdfguard-native-mac.
@@ -22,8 +22,8 @@ signed with an ML-DSA-87 key the policy pins. The Mac checks the signature befor
 the Secure Enclave, decrypts inside the library, and wraps the DEK exactly as it does
 today.
 
-A Mac **opens** envelopes. It does not make them: pipelines seal on Linux or Windows
-servers, with those platforms' `hkdfguard seal-dek`.
+A Mac **opens** envelopes. It does not make them: pipelines seal on Linux
+servers, with that platform's `hkdfguard seal-dek` or `hkdfguard-pipeline`.
 
 In scope:
 
@@ -45,7 +45,8 @@ Out of scope for v1:
   plaintext delivery, and an envelope for one is refused (§7.4);
 - **sealing.** `seal-dek`, `signer-key create` and `attach-signature` do not exist on
   macOS (§8);
-- delivering anything but a 32-byte DEK;
+- delivering anything but a 32-byte DEK. (Secrets have their own format:
+  [secret-delivery-v1](secret-delivery-v1.md).)
 - hybrid suites, and attestation of the delivery key;
 - macOS before 26, where the operating system has no ML-KEM or ML-DSA (§7.4).
 
@@ -97,8 +98,8 @@ The ADR left each platform's route and storage to its own spec.
 | Signer fingerprint | `SHA-256(signer public key)`, as 64 hex characters. |
 | Pinned | Listed for a service in the policy's `DeliveryPinnedSigners` (§6). |
 | Scope | Where a service's KEK lives: *machine* when the policy lists the service in `MachineServices`, *user* otherwise. |
-| Pipeline | Whatever generates the DEK and seals it, on a Linux or Windows server. |
-| T | The policy's `DeliveryMaxEnvelopeLifetimeSeconds`. |
+| Pipeline | Whatever generates the DEK and seals it, on a Linux server. |
+| T | The policy's `DeliveryMaxEnvelopeLifetimeSeconds`: the greatest age the Mac accepts. |
 | S | The policy's `DeliveryClockSkewSeconds`. |
 
 ---
@@ -339,7 +340,7 @@ What this does and does not stop:
 - The state is per service, not per key file.
 - The user, and any process running as the user, can delete or rewrite the state.
   Restoring the file from a backup has the same effect. The protection then falls back
-  to the envelope's own expiry: only an envelope that has not yet expired can be
+  to the time rule (§7.1 step 6): only an envelope that still passes it can be
   replayed, one hour at most by default.
 
 ### 5.4 Locking
@@ -405,7 +406,7 @@ rule, and the production-mode marker applies as it does to any policy.
 
 | Key | Linux's | Type | Default | Allowed | Meaning |
 |---|---|---|---|---|---|
-| `DeliveryMaxEnvelopeLifetimeSeconds` | `max_envelope_lifetime_seconds` | integer | 3600 | 60 to 86400 | T: the longest `expires_at − created_at` accepted. One setting for the Mac. |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `max_envelope_lifetime_seconds` | integer | 3600 | 60 to 86400 | T: the greatest age accepted, counted from `created_at`. It applies as well as the envelope's own `expires_at`. One setting for the Mac. |
 | `DeliveryClockSkewSeconds` | `clock_skew_seconds` | integer | 300 | 0 to 3600 | S: how far in the future `created_at` may be |
 | `DeliveryRequireSigned` | `require_signed_delivery` | boolean, or array of strings | absent (nobody) | `true`, `false`, or service names | the services for which `wrap` refuses a plaintext DEK |
 | `DeliveryPinnedSigners` | `[delivery.pinned_signers]` | dictionary: service name → array of strings | empty | per service: 1 to 16 signer fingerprints, each 64 hex characters, either case | who may sign envelopes for the service |
@@ -483,7 +484,7 @@ these steps. The first failure ends the call with the reason shown and one audit
 | 3 | **Delivery key.** Take the lock (§5.4). The service has a delivery key, and `delivery_key_id` is the ID of its current or previous one. | `DELIVERY_KEY_NOT_FOUND`, `ENVELOPE_WRONG_DELIVERY_KEY` |
 | 4 | **Signer.** `SHA-256(signer_pubkey)` is pinned for this service. | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | **Signature.** It verifies over `M` (§4.3). | `ENVELOPE_SIGNATURE_INVALID` |
-| 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `expires_at − created_at ≤ T`. | `ENVELOPE_EXPIRED` |
+| 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `now < created_at + T`. | `ENVELOPE_EXPIRED` |
 | 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor ahead of the clock |
 | 8 | **Decrypt.** Load the delivery key, check it against `ek` (§5.2), decapsulate in the Secure Enclave, derive `K`, decrypt the DEK. | `ENVELOPE_AUTH_FAILED`, or the key's own code (§5.2) |
 | 9 | **Wrap.** Seal the DEK under the service's KEK with the code `hkdfguard_wrap_dek` uses, policy checks included. | the wrap's own code |
@@ -500,8 +501,8 @@ Rules:
   envelope decapsulated.
 - A delivery key or state that exists but is untrusted or malformed is `FILE_UNTRUSTED`
   or `FILE_MALFORMED`, never "not found".
-- The time message says which of the three failed: not yet valid, expired, or a lifetime
-  longer than the policy allows.
+- The time message says which of the three failed: not yet valid, past the sender's expiry,
+  or older than the policy allows. A lifetime longer than T is not refused for that alone.
 - ML-KEM rejects implicitly, so a damaged `kem_ciphertext` under a valid signature
   surfaces as `ENVELOPE_AUTH_FAILED`, never as a wrong DEK.
 - If step 10 fails, including a fingerprint mismatch, or the process dies before step
@@ -601,8 +602,8 @@ is written to standard output.
 
 Flags, formats, output and exit codes of the commands below are the Linux tool's.
 `seal-dek`, `signer-key create` and `attach-signature` are not macOS commands: each is
-refused as an unknown subcommand, with a message saying that envelopes are sealed with
-the Linux or Windows tool.
+refused as an unknown subcommand, with a message saying that envelopes are sealed on
+Linux.
 
 ### 8.1 Which commands need what
 
@@ -810,11 +811,12 @@ platform.
 | -132 | `ENVELOPE_WRONG_DELIVERY_KEY` | sealed to a key that is not this service's current or previous one |
 | -133 | `ENVELOPE_SIGNER_UNTRUSTED` | the signer is not pinned for this service |
 | -134 | `ENVELOPE_SIGNATURE_INVALID` | the signature does not verify |
-| -135 | `ENVELOPE_EXPIRED` | expired, not yet valid, or a lifetime longer than the policy allows |
+| -135 | `ENVELOPE_EXPIRED` | not yet valid, past the sender's expiry, or older than the policy allows |
 | -136 | `ENVELOPE_REPLAYED` | already accepted, or older than one already accepted |
 | -137 | `ENVELOPE_AUTH_FAILED` | the DEK failed AES-GCM authentication after decapsulation |
 | -138 | `SIGNED_DELIVERY_REQUIRED` | a plaintext DEK was refused by `DeliveryRequireSigned` |
-| -139 to -143 | reserved | |
+| -139 | `ENVELOPE_WRONG_SECRET` | assigned by [secret-delivery-v1](secret-delivery-v1.md) §10 |
+| -140 to -143 | reserved | |
 
 - `hkdfguard.h` gains the matching `#define HKDFGUARD_ERR_*` lines, each commented "CLI
   reason code: no function returns it", and the band is added to the comment that lists
@@ -933,7 +935,9 @@ There is no sealing to test byte for byte: macOS does not seal.
 - An envelope wrong in two ways is refused for the earlier step.
 - With the counting seams, a refusal at any of steps 1 to 7 makes **no** decapsulation
   and **no** use of the KEK.
-- Time: each of the three conditions at its boundary (`now + S`, `expires_at`, T).
+- Time: each of the three conditions at its boundary (`now + S`, `expires_at`,
+  `created_at + T`). A lifetime longer than T is accepted while the envelope is younger
+  than T.
 - Replay: the same envelope twice; an older envelope after a newer one, including one
   dated above the floor but before a fast-clock envelope accepted earlier; after an
   envelope dated ahead of the clock, a correctly dated one refused until the clock passes
@@ -1027,7 +1031,7 @@ the same steps through the entry points.
 - `README.md`:
   - a "Delivering a DEK in an envelope" section under "Command-line tool", with the
     walk-through for a user-scoped service: the Mac's commands, and the pipeline's on
-    Linux or Windows;
+    Linux;
   - "Envelope delivery in the policy" under "Production mode", with the order "upgrade
     the library, then the profile";
   - the status-code, audit and reveal-path tables;
@@ -1081,7 +1085,7 @@ Decided by the maintainers for macOS (2026-12-15):
 2. **User-scoped services only** (§5.1, §7.4). The applications that use these keys run
    as a logged-in user, and a machine-scoped KEK can only be used by a LaunchDaemon.
    Machine scope can be added later without changing the envelope.
-3. **No sealing on macOS** (§8). Pipelines seal on Linux or Windows servers.
+3. **No sealing on macOS** (§8). Pipelines seal on Linux servers.
 4. **No stack of the library's own for the cryptographic calls** (§7.2). The copies
    CryptoKit keeps are accepted and documented.
 

@@ -630,9 +630,9 @@ func openDeliveryStateFolder(timeout: Double = deliveryLockTimeoutSeconds) -> Re
 
 // MARK: - The page a delivered DEK is held in (spec §7.2)
 
-/// One anonymous mapping for one delivery's DEK or secret, with the session slab's
-/// protections: locked into RAM, absent from a forked child, a guard page on
-/// each side, and wiped before it is unlocked and unmapped. Locking is
+/// One anonymous mapping for one delivery's DEK or secret, with the session
+/// slab's protections: locked into RAM, absent from a forked child, a guard
+/// page on each side, and wiped before it is unlocked and unmapped. Locking is
 /// required here whatever `SessionRequireLockedMemory` says: this page lives
 /// for one call.
 final class DeliveryDekPage {

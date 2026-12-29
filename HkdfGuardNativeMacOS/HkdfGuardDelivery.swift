@@ -402,9 +402,10 @@ func deliveryKeyShow(service: String, previous: Bool) -> Result<[UInt8], Deliver
     }
 }
 
-/// Removes everything delivery keeps for a service: both delivery keys and
-/// the replay state of its DEKs and of each of its secrets. For `hkdfguard retire`, after the KEK is gone. The
-/// first failure is returned, and the rest is still attempted.
+/// Removes everything delivery keeps for a service: both delivery keys and the
+/// replay state of its DEKs and of each of its secrets. For `hkdfguard
+/// retire`, after the KEK is gone. The first failure is returned, and the rest
+/// is still attempted.
 func deliveryRemoveService(service: String) -> DeliveryFailure? {
     var first: DeliveryFailure?
     let store = currentDeliveryKeyStore()
@@ -459,8 +460,8 @@ func deliveryPlaintextRefusal(service: String, secretName: String? = nil) -> Del
 // MARK: - Opening an envelope (spec §7.1)
 
 /// An envelope whose DEK, or a sealed secret whose secret, has been wrapped
-/// and whose key file is not written yet. It holds the delivery lock: committing it records the envelope, and
-/// letting it go records nothing.
+/// and whose key file is not written yet. It holds the delivery lock:
+/// committing it records the envelope, and letting it go records nothing.
 final class PendingDelivery: @unchecked Sendable {
     // @unchecked: immutable once made; the folder it holds is only ever released.
     let service: String
@@ -731,8 +732,7 @@ private func decryptEnvelopeContent(_ envelope: DeliveryEnvelope, key: LoadedDel
 
 /// Step 11: the key file is written, so the envelope is recorded -- from now
 /// on it is refused as a replay -- and event 1015, or 1017 for a sealed
-/// secret, is written. The lock is
-/// released when `pending` goes.
+/// secret, is written. The lock is released when `pending` goes.
 func deliveryCommit(_ pending: PendingDelivery) -> DeliveryFailure? {
     let envelope = pending.envelope
     let recorded = pending.state.recording(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: deliveryNow())
