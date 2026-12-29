@@ -166,21 +166,25 @@ func parseKeyFileRoots(_ raw: Any?) throws -> [String]? {
     return roots
 }
 
-/// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6): who may sign
-/// a DEK envelope for a service, how old one may be, and for which services
-/// the command-line tool refuses a plaintext DEK. The same settings,
+/// The `Delivery*` settings (docs/specs/dek-delivery-v1.md §6,
+/// docs/specs/secret-delivery-v1.md §6): who may sign a DEK envelope or a
+/// sealed secret for a service, how old one may be, and for which services
+/// the command-line tool refuses a plaintext DEK or a plaintext secret. The same settings,
 /// defaults and ranges as Linux's `[delivery]` table. Only user-scoped
 /// services appear here: a machine-scoped one named in either setting makes
 /// the policy invalid.
 struct DeliveryPolicy: Equatable {
-    /// T, `DeliveryMaxEnvelopeLifetimeSeconds`: the longest
-    /// `expires_at - created_at` accepted, 60-86400.
+    /// T, `DeliveryMaxEnvelopeLifetimeSeconds`: the age, since its
+    /// `created_at`, from which an envelope or sealed secret is refused
+    /// whatever its own expiry, 60-86400.
     var maxEnvelopeLifetimeSeconds: UInt32 = 3_600
     /// S, `DeliveryClockSkewSeconds`: how far in the future `created_at`
     /// may be, 0-3600.
     var clockSkewSeconds: UInt32 = 300
     /// `DeliveryRequireSigned`.
     var requireSigned: RequireSigned = .nobody
+    /// `DeliveryRequireSignedSecrets`: as `requireSigned`, for `protect`.
+    var requireSignedSecrets: RequireSigned = .nobody
     /// `DeliveryPinnedSigners`: normalized service name -> the SHA-256
     /// fingerprints (32 bytes each) of the ML-DSA-87 keys that may sign its
     /// envelopes.
@@ -190,20 +194,24 @@ struct DeliveryPolicy: Equatable {
         case nobody
         case everyService
         case services(Set<String>)
+
+        func covers(_ service: String) -> Bool {
+            switch self {
+            case .nobody: return false
+            case .everyService: return true
+            case .services(let names): return names.contains(service)
+            }
+        }
     }
 
     static let lifetimeRange: ClosedRange<UInt32> = 60...86_400
     static let skewRange: ClosedRange<UInt32> = 0...3_600
     static let maxSignersPerService = 16
 
-    /// Whether the command-line tool must refuse a plaintext DEK for
-    /// `service` (normalized).
-    func requiresSigned(_ service: String) -> Bool {
-        switch requireSigned {
-        case .nobody: return false
-        case .everyService: return true
-        case .services(let names): return names.contains(service)
-        }
+    /// Whether the command-line tool must refuse a plaintext DEK, or a
+    /// plaintext secret, for `service` (normalized).
+    func requiresSigned(_ service: String, _ kind: DeliveryKind = .dek) -> Bool {
+        (kind == .dek ? requireSigned : requireSignedSecrets).covers(service)
     }
 }
 
@@ -221,7 +229,7 @@ func currentDeliveryPolicy() -> DeliveryPolicy? {
     }
 }
 
-/// Whether this Mac can open DEK envelopes: macOS 26 or later, where
+/// Whether this Mac can open DEK envelopes and sealed secrets: macOS 26 or later, where
 /// CryptoKit has ML-KEM-1024, ML-DSA-87 and Secure Enclave ML-KEM keys.
 /// `MachineScopeTestOverrides.withoutMLKEM` makes a newer Mac answer as an
 /// older one does.
@@ -446,7 +454,7 @@ func parseMachinePolicy(_ values: [String: Any], source: String) -> PolicyLoad {
             "SessionMaxSessions", "SessionRequireLockedMemory", "SessionMaxWrappedSessions",
             "PayloadEncryptMaxAgeSeconds", "PayloadMaxAgeSeconds",
             "DeliveryMaxEnvelopeLifetimeSeconds", "DeliveryClockSkewSeconds", "DeliveryRequireSigned",
-            "DeliveryPinnedSigners", "KeyFileRoots",
+            "DeliveryRequireSignedSecrets", "DeliveryPinnedSigners", "KeyFileRoots",
         ]
         if let unknown = Set(values.keys).subtracting(known).sorted().first {
             throw PolicyError(reason: "unknown setting \"\(unknown)\"")
@@ -659,44 +667,60 @@ private func parseDeliveryPolicy(_ values: [String: Any], machineServices: Set<S
         }
     }
 
-    if let raw = values["DeliveryRequireSigned"] {
-        if CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let flag = raw as? Bool {
-            if flag {
-                guard !delivery.pinnedSigners.isEmpty else {
-                    throw PolicyError(reason: "DeliveryRequireSigned true needs DeliveryPinnedSigners: with no signer pinned, no service could receive a DEK at all")
-                }
-                guard machineServices.isEmpty else {
-                    throw PolicyError(reason: "DeliveryRequireSigned true would cover the machine-scoped services (MachineServices), which can't receive an envelope: list the user-scoped services by name instead")
-                }
-                delivery.requireSigned = .everyService
-            }
-        } else if let list = raw as? [Any], let names = list as? [String] {
-            var services = Set<String>()
-            for name in names {
-                guard let service = normalizedPolicyService(name) else {
-                    throw PolicyError(reason: "DeliveryRequireSigned: \"\(name)\" is not a valid service name")
-                }
-                guard services.insert(service).inserted else {
-                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\" twice (service names are case-insensitive)")
-                }
-                guard !machineServices.contains(service) else {
-                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\", a machine-scoped service (MachineServices): envelope delivery is for user-scoped services only")
-                }
-                guard delivery.pinnedSigners[service] != nil else {
-                    throw PolicyError(reason: "DeliveryRequireSigned names \"\(service)\", which has no entry in DeliveryPinnedSigners: it could receive no DEK at all")
-                }
-            }
-            if !services.isEmpty {
-                delivery.requireSigned = .services(services)
-            }
-        } else {
-            throw PolicyError(reason: "DeliveryRequireSigned must be a boolean or an array of service names")
-        }
-    }
-    if delivery.requireSigned != .nobody, !deliverySupportedHere() {
-        throw PolicyError(reason: "DeliveryRequireSigned is set, but this macOS cannot open DEK envelopes: that needs macOS 26 or later")
-    }
+    delivery.requireSigned = try parseRequireSigned(
+        values, "DeliveryRequireSigned", receives: "DEK", pinned: delivery.pinnedSigners, machineServices: machineServices)
+    delivery.requireSignedSecrets = try parseRequireSigned(
+        values, "DeliveryRequireSignedSecrets", receives: "secret", pinned: delivery.pinnedSigners, machineServices: machineServices)
     return delivery
+}
+
+/// `DeliveryRequireSigned` or `DeliveryRequireSignedSecrets`: a boolean for
+/// every service, or an array of service names. A service it covers must be
+/// able to receive what it asks for: with a signer pinned, user-scoped, and
+/// on a macOS that opens envelopes. `receives` is what it could not receive.
+private func parseRequireSigned(
+    _ values: [String: Any], _ setting: String, receives content: String, pinned: [String: [Data]], machineServices: Set<String>
+) throws -> DeliveryPolicy.RequireSigned {
+    guard let raw = values[setting] else {
+        return .nobody
+    }
+    var required = DeliveryPolicy.RequireSigned.nobody
+    if CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let flag = raw as? Bool {
+        if flag {
+            guard !pinned.isEmpty else {
+                throw PolicyError(reason: "\(setting) true needs DeliveryPinnedSigners: with no signer pinned, no service could receive a \(content) at all")
+            }
+            guard machineServices.isEmpty else {
+                throw PolicyError(reason: "\(setting) true would cover the machine-scoped services (MachineServices), which can't receive an envelope: list the user-scoped services by name instead")
+            }
+            required = .everyService
+        }
+    } else if let list = raw as? [Any], let names = list as? [String] {
+        var services = Set<String>()
+        for name in names {
+            guard let service = normalizedPolicyService(name) else {
+                throw PolicyError(reason: "\(setting): \"\(name)\" is not a valid service name")
+            }
+            guard services.insert(service).inserted else {
+                throw PolicyError(reason: "\(setting) names \"\(service)\" twice (service names are case-insensitive)")
+            }
+            guard !machineServices.contains(service) else {
+                throw PolicyError(reason: "\(setting) names \"\(service)\", a machine-scoped service (MachineServices): envelope delivery is for user-scoped services only")
+            }
+            guard pinned[service] != nil else {
+                throw PolicyError(reason: "\(setting) names \"\(service)\", which has no entry in DeliveryPinnedSigners: it could receive no \(content) at all")
+            }
+        }
+        if !services.isEmpty {
+            required = .services(services)
+        }
+    } else {
+        throw PolicyError(reason: "\(setting) must be a boolean or an array of service names")
+    }
+    guard required == .nobody || deliverySupportedHere() else {
+        throw PolicyError(reason: "\(setting) is set, but this macOS cannot open DEK envelopes: that needs macOS 26 or later")
+    }
+    return required
 }
 
 /// Reads all of `fd`, refusing more than `limit` bytes. nil on a read

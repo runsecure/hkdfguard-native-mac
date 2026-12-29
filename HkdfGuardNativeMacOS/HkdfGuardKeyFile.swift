@@ -382,6 +382,16 @@ func aclGrantsOthersAChange(fd: Int32, isFolder: Bool, rootOnly: Bool = false) -
     return false
 }
 
+/// What a key file is read as: a DEK's payload or a secret's.
+enum WrappedFileKind {
+    case dek
+    case secret
+
+    /// The one length its files have.
+    var length: Int { self == .dek ? hkdfguardWrappedLength : secretWrappedLength }
+    var op: AuditOp { self == .dek ? .openFile : .openSecretFile }
+}
+
 /// Reads at most `buffer.count` bytes of the regular file at `path` into
 /// `buffer`, returning how many were read. A file whose size already
 /// exceeds a wrapped payload is rejected from `fstat` alone, before any
@@ -391,6 +401,7 @@ func aclGrantsOthersAChange(fd: Int32, isFolder: Bool, rootOnly: Bool = false) -
 private func readWrappedFile(
     path: UnsafePointer<CChar>,
     length: Int, // the path's length, already bounded by openFileCore
+    kind: WrappedFileKind,
     into buffer: inout [UInt8],
     fileID: inout KeyFileID
 ) -> (status: HKDFGuardStatus, count: Int) {
@@ -492,11 +503,12 @@ private func readWrappedFile(
     }
     // Exactly a DEK's size: a plaintext key, refused from its size alone,
     // never read into this process -- as on Linux (key_file.rs). A 32-byte
-    // file rewritten mid-call is still caught on its contents below.
-    guard info.st_size != off_t(hkdfguardDekLength) else {
+    // file rewritten mid-call is still caught on its contents below. A
+    // secret has no form to recognise.
+    guard kind != .dek || info.st_size != off_t(hkdfguardDekLength) else {
         return (.fileUnprotectedKey, 0)
     }
-    guard info.st_size <= off_t(hkdfguardWrappedLength) else {
+    guard info.st_size <= off_t(kind.length) else {
         return (.fileTooLong, 0)
     }
 
@@ -662,8 +674,30 @@ public func hkdfguard_open_file(
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
+    openFile(.dek, pathPtr: pathPtr, outPtr: outPtr, outLen: outLen)
+}
+
+/// `hkdfguard_open_file` for a file holding a secret's payload, as
+/// `hkdfguard protect --key-file-path` writes: the same checks, with a
+/// secret payload's one size (359) and no plaintext-key detection. A secret
+/// saved unwrapped, or a wrapped DEK, is `fileTooShort`.
+@_cdecl("hkdfguard_open_secret_file")
+public func hkdfguard_open_secret_file(
+    pathPtr: UnsafePointer<CChar>?,
+    outPtr: UnsafeMutablePointer<UInt8>?,
+    outLen: UnsafeMutablePointer<Int32>?
+) -> Int32 {
+    openFile(.secret, pathPtr: pathPtr, outPtr: outPtr, outLen: outLen)
+}
+
+private func openFile(
+    _ kind: WrappedFileKind,
+    pathPtr: UnsafePointer<CChar>?,
+    outPtr: UnsafeMutablePointer<UInt8>?,
+    outLen: UnsafeMutablePointer<Int32>?
+) -> Int32 {
     let status = zeroingOutOnFailure(outPtr, outLen) {
-        openFileCore(pathPtr: pathPtr, outPtr: outPtr, outLen: outLen)
+        openFileCore(kind, pathPtr: pathPtr, outPtr: outPtr, outLen: outLen)
     }
     if status == HKDFGuardStatus.fileUnprotectedKey.rawValue || status == HKDFGuardStatus.fileOutsideRoots.rawValue, let pathPtr {
         let length = strnlen(pathPtr, Int(PATH_MAX))
@@ -671,20 +705,21 @@ public func hkdfguard_open_file(
         if status == HKDFGuardStatus.fileUnprotectedKey.rawValue {
             auditPlaintextKeyFile(path: path)
         } else {
-            auditKeyFileOutsideRoots(path: path)
+            auditKeyFileOutsideRoots(kind.op, path: path)
         }
     }
     return status
 }
 
 private func openFileCore(
+    _ kind: WrappedFileKind,
     pathPtr: UnsafePointer<CChar>?,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
     // Argument checks, before the file is
     // opened. As on Linux (and as wrap and unwrap do), `*out_len` is written
-    // only on success (133) and on buffer-too-small (the size to retry
+    // only on success (the payload's length) and on buffer-too-small (the size to retry
     // with); every other failure leaves it as the caller set it.
     guard let outLen else {
         return HKDFGuardStatus.invalidInputLength.rawValue
@@ -706,8 +741,8 @@ private func openFileCore(
     }
     // Too small for a payload -- including the 0 of a size probe, which may
     // pass a NULL `out`: answered without opening the file.
-    guard Int(capacity) >= hkdfguardWrappedLength else {
-        outLen.pointee = Int32(hkdfguardWrappedLength)
+    guard Int(capacity) >= kind.length else {
+        outLen.pointee = Int32(kind.length)
         return HKDFGuardStatus.outputBufferTooSmall.rawValue
     }
     guard let outPtr else {
@@ -717,23 +752,23 @@ private func openFileCore(
     // One byte more than a payload, so a file that grew past the fstat
     // check is still seen as too long without reading the rest of it. Zeroed
     // on every exit: a rejected file may have been a plaintext key.
-    var buffer = [UInt8](repeating: 0, count: hkdfguardWrappedLength + 1)
+    var buffer = [UInt8](repeating: 0, count: kind.length + 1)
     defer { secureZero(&buffer) }
 
     var fileID = KeyFileID(device: 0, inode: 0)
-    let (readStatus, count) = readWrappedFile(path: pathPtr, length: pathLength, into: &buffer, fileID: &fileID)
+    let (readStatus, count) = readWrappedFile(path: pathPtr, length: pathLength, kind: kind, into: &buffer, fileID: &fileID)
     guard readStatus == .success else {
         return readStatus.rawValue
     }
-    let checked = checkWrappedFileContents(buffer, count: count)
+    let checked = checkWrappedFileContents(buffer, count: count, kind: kind)
     guard checked == .success else {
         return checked.rawValue
     }
 
-    guard copyOut(buffer, to: outPtr, count: hkdfguardWrappedLength) else {
+    guard copyOut(buffer, to: outPtr, count: kind.length) else {
         return HKDFGuardStatus.unexpectedOutputLength.rawValue
     }
-    outLen.pointee = Int32(hkdfguardWrappedLength)
+    outLen.pointee = Int32(kind.length)
     return HKDFGuardStatus.success.rawValue
 }
 
@@ -753,11 +788,11 @@ func readKeyFileForSession(path: UnsafePointer<CChar>, length: Int) -> (status: 
     var buffer = [UInt8](repeating: 0, count: hkdfguardWrappedLength + 1)
     defer { secureZero(&buffer) }
     var fileID = KeyFileID(device: 0, inode: 0)
-    let (readStatus, count) = readWrappedFile(path: path, length: length, into: &buffer, fileID: &fileID)
+    let (readStatus, count) = readWrappedFile(path: path, length: length, kind: .dek, into: &buffer, fileID: &fileID)
     guard readStatus == .success else {
         return (readStatus, nil, fileID)
     }
-    let checked = checkWrappedFileContents(buffer, count: count)
+    let checked = checkWrappedFileContents(buffer, count: count, kind: .dek)
     guard checked == .success else {
         return (checked, nil, fileID)
     }
@@ -767,14 +802,14 @@ func readKeyFileForSession(path: UnsafePointer<CChar>, length: Int) -> (status: 
 /// `hkdfguard_open_file`'s checks on the `count` bytes read into `buffer`:
 /// the payload's exact length (and, short of it, whether the bytes look like
 /// a plaintext DEK), then its structure.
-private func checkWrappedFileContents(_ buffer: [UInt8], count: Int) -> HKDFGuardStatus {
-    guard count <= hkdfguardWrappedLength else {
+private func checkWrappedFileContents(_ buffer: [UInt8], count: Int, kind: WrappedFileKind) -> HKDFGuardStatus {
+    guard count <= kind.length else {
         return .fileTooLong
     }
-    guard count == hkdfguardWrappedLength, buffer.count >= hkdfguardWrappedLength else {
+    guard count == kind.length, buffer.count >= kind.length else {
         // A plaintext DEK is always shorter than a payload; naming it
         // matters more than "too short", because the key is now exposed.
-        return looksLikePlaintextDek(buffer[0..<count]) ? .fileUnprotectedKey : .fileTooShort
+        return kind == .dek && looksLikePlaintextDek(buffer[0..<count]) ? .fileUnprotectedKey : .fileTooShort
     }
 
     // Structural checks only -- authenticity is the AEAD's job at unwrap.

@@ -381,9 +381,20 @@ func rootOwnedSelf() throws -> String {
 enum SystemJobOperation: String {
     case provision
     case wrap
+    case protect
     /// `retire --corrupt`: judges the machine KEK file's content where its
     /// key can be loaded. Changes nothing.
     case inspectKek
+
+    /// How many bytes go to the job through its FIFO: the DEK, or a secret's
+    /// block. nil: none.
+    var keyMaterialLength: Int? {
+        switch self {
+        case .wrap: return dekLen
+        case .protect: return secretBlockLength
+        case .provision, .inspectKek: return nil
+        }
+    }
 }
 
 struct SystemJobResult {
@@ -472,8 +483,9 @@ private func xmlEscaped(_ text: String) -> String {
 
 /// Runs `operation` for `service` in the system context: a one-off
 /// LaunchDaemon job running this executable, removed as soon as it has
-/// answered. For `wrap`, `dek` goes to it through a FIFO.
-func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeRawBufferPointer? = nil) throws -> SystemJobResult {
+/// answered. For `wrap`, `dek` goes to it through a FIFO; for `protect`, it is
+/// the block of the secret named `secretName`.
+func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeRawBufferPointer? = nil, secretName: String? = nil) throws -> SystemJobResult {
     let executable = try rootOwnedSelf()
 
     // Ctrl-C or a TERM while the job runs would end this process before the
@@ -509,12 +521,13 @@ func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeR
         try? FileManager.default.removeItem(atPath: folder)
     }
 
-    let request: [String: Any] = ["operation": operation.rawValue, "service": service]
+    var request: [String: Any] = ["operation": operation.rawValue, "service": service]
+    request["secretName"] = secretName
     let requestData = try PropertyListSerialization.data(fromPropertyList: request, format: .xml, options: 0)
     guard FileManager.default.createFile(atPath: "\(folder)/request.plist", contents: requestData, attributes: [.posixPermissions: 0o600]) else {
         throw CLIError("can't write the system job's request")
     }
-    if operation == .wrap {
+    if operation.keyMaterialLength != nil {
         guard mkfifo("\(folder)/dek.fifo", 0o600) == 0 else {
             throw CLIError("can't create the system job's DEK channel: \(String(cString: strerror(errno)))")
         }
@@ -625,29 +638,37 @@ func runSystemJobSide(folder: String) throws {
         throw CLIError("__system-job: no readable request")
     }
 
-    var result: [String: Any]
-    switch operation {
-    case .provision:
-        result = ["status": Int(service.withCString { hkdfguard_create_kek($0) })]
-    case .wrap:
-        // The library's own status goes back to the CLI, which explains it.
-        result = try withDekFromFifo("\(folder)/dek.fifo", timeout: systemJobTimeout, abandon: {
+    // A wrap in the job: the library's own status goes back to the CLI, which
+    // explains it.
+    func wrapFromFifo(_ wrap: (UnsafeRawBufferPointer, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<Int32>?) -> Int32) throws -> [String: Any] {
+        try withDekFromFifo("\(folder)/dek.fifo", count: operation.keyMaterialLength ?? 0, timeout: systemJobTimeout, abandon: {
             // The CLI never sent the DEK, so it died or gave up: nobody will
             // read an answer, and this folder would only be left behind.
             try? FileManager.default.removeItem(atPath: folder)
-        }) { dek -> [String: Any] in
+        }) { material -> [String: Any] in
             var out = [UInt8](repeating: 0, count: initialWrappedCapacity)
             var length = Int32(out.count)
-            let status = service.withCString { servicePtr in
-                out.withUnsafeMutableBufferPointer { buffer in
-                    hkdfguard_wrap_dek(servicePtr, dek.bindMemory(to: UInt8.self).baseAddress, Int32(dek.count), buffer.baseAddress, &length)
-                }
-            }
+            let status = out.withUnsafeMutableBufferPointer { wrap(material, $0.baseAddress, &length) }
             guard status == HKDFGuardStatus.success.rawValue else {
                 return ["status": Int(status)]
             }
             return ["status": 0, "payload": Data(out.prefix(Int(length)))]
         }
+    }
+
+    var result: [String: Any]
+    switch operation {
+    case .provision:
+        result = ["status": Int(service.withCString { hkdfguard_create_kek($0) })]
+    case .wrap:
+        result = try wrapFromFifo { dek, out, length in
+            service.withCString { hkdfguard_wrap_dek($0, dek.bindMemory(to: UInt8.self).baseAddress, Int32(dek.count), out, length) }
+        }
+    case .protect:
+        guard let secretName = request["secretName"] as? String else {
+            throw CLIError("__system-job: no readable request")
+        }
+        result = try wrapFromFifo { callWrapSecret(service: service, name: secretName, block: $0, $1, $2) }
     case .inspectKek:
         // The verdict, and the digest of the bytes it is about: the CLI
         // deletes only a file that still holds exactly those.
@@ -666,10 +687,10 @@ func runSystemJobSide(folder: String) throws {
     }
 }
 
-/// Reads the 32-byte DEK from the FIFO into a locked, zeroed-after buffer,
+/// Reads the DEK, or a secret's block -- exactly `count` bytes -- from the FIFO into a locked, zeroed-after buffer,
 /// waiting at most `timeout` for the CLI to send it. If the CLI died before
 /// sending, the job runs `abandon` and fails instead of blocking for ever.
-func withDekFromFifo<T>(_ path: String, timeout: TimeInterval, abandon: () -> Void = {},
+func withDekFromFifo<T>(_ path: String, count expected: Int, timeout: TimeInterval, abandon: () -> Void = {},
                         _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
     let pageSize = Int(getpagesize())
     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: pageSize, alignment: pageSize)
@@ -695,23 +716,23 @@ func withDekFromFifo<T>(_ path: String, timeout: TimeInterval, abandon: () -> Vo
     defer { close(fd) }
     let deadline = Date().addingTimeInterval(timeout)
     var filled = 0
-    while filled < dekLen {
+    while filled < expected {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { break }
         var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         let ready = poll(&pollFd, 1, Int32(min(remaining * 1000, Double(Int32.max))))
         if ready < 0 && errno == EINTR { continue }
         if ready <= 0 { break }
-        let count = read(fd, base + filled, dekLen - filled)
+        let count = read(fd, base + filled, expected - filled)
         if count < 0 && errno == EINTR { continue }
         if count <= 0 { break }
         filled += count
     }
-    guard filled == dekLen else {
+    guard filled == expected else {
         abandon()
-        throw CLIError("__system-job: the DEK channel delivered \(filled) bytes, not \(dekLen), within \(Int(timeout)) s")
+        throw CLIError("__system-job: the DEK channel delivered \(filled) bytes, not \(expected), within \(Int(timeout)) s")
     }
-    return try body(UnsafeRawBufferPointer(start: base, count: dekLen))
+    return try body(UnsafeRawBufferPointer(start: base, count: expected))
 }
 
 // MARK: - Retiring a machine KEK

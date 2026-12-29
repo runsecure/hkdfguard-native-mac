@@ -5,14 +5,17 @@
 //       takes the DEK from an envelope a pipeline sealed to this Mac's
 //       delivery key and signed with a key the policy pins, in place of a
 //       plaintext DEK.
+//   protect --secret-envelope-stdin | --secret-envelope-file <path>
+//       the same for a secret sealed under a secret name
+//       (docs/specs/secret-delivery-v1.md).
 //   delivery-key create | rotate | retire | show
 //       manages a service's delivery key: an ML-KEM-1024 key in the Secure
 //       Enclave, whose public half the pipeline seals to.
 //   delivery-signer fingerprint
 //       prints a signer's fingerprint, or the policy entry that pins it.
 //
-// A Mac opens envelopes and does not make them: pipelines seal with the
-// Linux or Windows tool. Envelope delivery is for user-scoped services.
+// A Mac opens envelopes and sealed secrets and does not make them: pipelines
+// seal with the Linux tool. Envelope delivery is for user-scoped services.
 //
 // The envelope is checked, opened and its DEK wrapped inside the library:
 // this tool hands it the envelope and receives the wrapped payload, and the
@@ -30,6 +33,9 @@ import Foundation
 
 @_silgen_name("hkdfguard.delivery.plaintext_allowed")
 func hkdfguardDeliveryPlaintextAllowed(_ service: UnsafePointer<CChar>?) -> Int32
+
+@_silgen_name("hkdfguard.delivery.plaintext_secret_allowed")
+func hkdfguardDeliveryPlaintextSecretAllowed(_ service: UnsafePointer<CChar>?, _ secretName: UnsafePointer<CChar>?) -> Int32
 
 @_silgen_name("hkdfguard.delivery.key_create")
 func hkdfguardDeliveryKeyCreate(
@@ -63,6 +69,14 @@ func hkdfguardDeliveryWrapEnvelope(
     _ outPayloadLength: UnsafeMutablePointer<Int32>?, _ outHandle: UnsafeMutablePointer<Int64>?
 ) -> Int32
 
+@_silgen_name("hkdfguard.delivery.wrap_sealed_secret")
+func hkdfguardDeliveryWrapSealedSecret(
+    _ service: UnsafePointer<CChar>?, _ secretName: UnsafePointer<CChar>?,
+    _ sealed: UnsafePointer<UInt8>?, _ sealedLength: Int32,
+    _ outPayload: UnsafeMutablePointer<UInt8>?, _ payloadCapacity: Int32,
+    _ outPayloadLength: UnsafeMutablePointer<Int32>?, _ outHandle: UnsafeMutablePointer<Int64>?
+) -> Int32
+
 @_silgen_name("hkdfguard.delivery.commit")
 func hkdfguardDeliveryCommit(_ handle: Int64) -> Int32
 
@@ -79,6 +93,9 @@ let signerPublicKeyLength = 2592     // ML-DSA-87
 // One byte more than the longest envelope (8919 + a 128-byte service name),
 // so an over-long input is seen to be one without reading the rest of it.
 let maxEnvelopeReadLength = 9048
+// The same for a sealed secret (9146 + a 128-byte service name + a 64-byte
+// secret name).
+let maxSealedSecretReadLength = 9339
 
 // The DER SubjectPublicKeyInfo prefix for id-ml-dsa-87; the key follows it.
 let mldsa87SubjectPublicKeyInfoPrefix: [UInt8] = [
@@ -275,47 +292,60 @@ func openPublicInputFile(_ path: String, flag: String) throws -> Int32 {
     return fd
 }
 
-// The envelope, as raw bytes: not base64, and no trailing newline stripped.
-// The library decides whether it is one.
-func readEnvelope(_ source: EnvelopeSource) throws -> [UInt8] {
+// The envelope or sealed secret, as raw bytes: not base64, and no trailing
+// newline stripped. The library decides whether it is one.
+func readEnvelope(_ source: EnvelopeSource, _ item: WrapItem) throws -> [UInt8] {
+    let flag = source.flag(item)
+    let limit = item.isSecret ? maxSealedSecretReadLength : maxEnvelopeReadLength
     switch source {
     case .stdin:
         guard isatty(STDIN_FILENO) != 1 else {
-            throw CLIError("\(source.flag): refusing to read an envelope from an interactive terminal: it is binary; pipe it in, or use --dek-envelope-file <path>")
+            throw CLIError("\(flag): refusing to read \(item.isSecret ? "a sealed secret" : "an envelope") from an interactive terminal: it is binary; pipe it in, or use \(item.flagPrefix)-envelope-file <path>")
         }
-        return try readBounded(fd: STDIN_FILENO, limit: maxEnvelopeReadLength, flag: source.flag, what: "standard input")
+        return try readBounded(fd: STDIN_FILENO, limit: limit, flag: flag, what: "standard input")
     case .file(let path):
-        let fd = try openPublicInputFile(path, flag: source.flag)
+        let fd = try openPublicInputFile(path, flag: flag)
         defer { close(fd) }
-        return try readBounded(fd: fd, limit: maxEnvelopeReadLength, flag: source.flag, what: path)
+        return try readBounded(fd: fd, limit: limit, flag: flag, what: path)
     }
 }
 
 // MARK: - wrap
 
 // Refuses a plaintext DEK for a service the policy's DeliveryRequireSigned
-// covers -- before the DEK is read, and before the key file's path is looked
+// covers, or a plaintext secret for one its DeliveryRequireSignedSecrets
+// does -- before it is read, and before the key file's path is looked
 // at. The library decides, and audits the refusal (event 2013).
-func refusePlaintextIfSignedDeliveryIsRequired(service: String) throws {
-    let rc = service.withCString { hkdfguardDeliveryPlaintextAllowed($0) }
+func refusePlaintextIfSignedDeliveryIsRequired(service: String, item: WrapItem) throws {
+    let rc = service.withCString { servicePtr in
+        item.secretName?.withCString { hkdfguardDeliveryPlaintextSecretAllowed(servicePtr, $0) }
+            ?? hkdfguardDeliveryPlaintextAllowed(servicePtr)
+    }
     guard rc == HKDFGuardStatus.success.rawValue else {
         throw deliveryError(rc)
     }
 }
 
-// Has the library check the envelope, open it and wrap its DEK (steps 0 to 9
-// of section 7.1). Returns the wrapped payload and the handle of the pending
+// Has the library check the envelope or sealed secret, open it and wrap what
+// it holds (steps 0 to 9 of section 7.1). Returns the wrapped payload and the handle of the pending
 // delivery, which holds the delivery lock until it is committed or abandoned.
-func wrapEnvelope(service: String, envelope: [UInt8]) throws -> (payload: [UInt8], handle: Int64) {
-    var payload = [UInt8](repeating: 0, count: wrappedPayloadLength)
+func wrapEnvelope(service: String, item: WrapItem, envelope: [UInt8]) throws -> (payload: [UInt8], handle: Int64) {
+    var payload = [UInt8](repeating: 0, count: item.payloadLength)
     var payloadLength: Int32 = 0
     var handle: Int64 = 0
     let rc = service.withCString { servicePtr in
         envelope.withUnsafeBufferPointer { envelopeBytes in
             payload.withUnsafeMutableBufferPointer { out in
-                hkdfguardDeliveryWrapEnvelope(
-                    servicePtr, envelopeBytes.baseAddress, Int32(envelopeBytes.count),
-                    out.baseAddress, Int32(out.count), &payloadLength, &handle)
+                guard let secretName = item.secretName else {
+                    return hkdfguardDeliveryWrapEnvelope(
+                        servicePtr, envelopeBytes.baseAddress, Int32(envelopeBytes.count),
+                        out.baseAddress, Int32(out.count), &payloadLength, &handle)
+                }
+                return secretName.withCString {
+                    hkdfguardDeliveryWrapSealedSecret(
+                        servicePtr, $0, envelopeBytes.baseAddress, Int32(envelopeBytes.count),
+                        out.baseAddress, Int32(out.count), &payloadLength, &handle)
+                }
             }
         }
     }

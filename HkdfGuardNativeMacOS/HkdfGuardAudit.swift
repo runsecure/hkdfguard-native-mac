@@ -52,6 +52,9 @@ enum AuditOp: String {
     case unwrap = "hkdfguard_unwrap_dek"
     case rewrap = "hkdfguard_rewrap_dek"
     case openFile = "hkdfguard_open_file"
+    case wrapSecret = "hkdfguard_wrap_secret"
+    case unwrapSecret = "hkdfguard_unwrap_secret"
+    case openSecretFile = "hkdfguard_open_secret_file"
     case encrypt = "hkdfguard_encrypt"
     case decrypt = "hkdfguard_decrypt"
     case encryptWrapped = "hkdfguard_encrypt_wrapped"
@@ -65,6 +68,9 @@ enum AuditOp: String {
     case deliveryKeyRotate = "delivery_key_rotate"
     case deliveryKeyRetire = "delivery_key_retire"
     case wrapPlaintextRefused = "wrap_plaintext_refused"
+    // Sealed secrets (docs/specs/secret-delivery-v1.md §11).
+    case protectEnvelope = "protect_envelope"
+    case protectPlaintextRefused = "protect_plaintext_refused"
 }
 
 /// Event IDs: the Windows build's, number for number, as on Linux.
@@ -97,6 +103,8 @@ enum AuditEvent: Int {
     case plaintextDeliveryRefused = 2013
     // DEK age and re-wrapping (docs/specs/aead-sessions-v1.md §17.7).
     case dekRewrapped = 1016
+    // A sealed secret (docs/specs/secret-delivery-v1.md §11).
+    case secretWrappedFromEnvelope = 1017
     case dekAgeLimit = 2014
 }
 
@@ -241,6 +249,19 @@ func auditDekOperation(_ op: AuditOp, service: String, payload: UnsafeBufferPoin
     )
 }
 
+/// A secret was wrapped (`wrapSecret`) or unwrapped (`unwrapSecret`): the DEK
+/// events' IDs and fields, plus the secret's name, which is public. Never the
+/// secret.
+func auditSecretOperation(_ op: AuditOp, service: String, name: String, payload: Data) {
+    let unwrap = op == .unwrapSecret
+    let created = unwrap ? "" : auditCreatedAt(payload)
+    auditEmit(
+        .info, unwrap ? .dekUnwrapped : .dekWrapped,
+        fields: "op=\(op.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) secret=\(auditQuote(Array(name.utf8))) provider=\(auditProvider) kek_fingerprint=\(auditHex(payload.prefix(hkdfguardFingerprintLength))) payload_sha256=\(auditHex(SHA256.hash(data: payload)))\(created)",
+        message: unwrap ? "secret unwrapped" : "secret wrapped"
+    )
+}
+
 /// ` dek_created_at=<seconds>` for a payload, or nothing if it isn't one.
 func auditCreatedAt<Bytes: Collection>(_ payload: Bytes) -> String where Bytes.Element == UInt8 {
     payloadDekCreatedAt(payload).map { " dek_created_at=\($0)" } ?? ""
@@ -263,25 +284,25 @@ func auditOperationFailed(_ op: AuditOp, service: String, code: Int32) {
     case .decryptionFailed, .fingerprintMismatch, .payloadMalformed, .unsupportedCiphersuite:
         // Payload verdicts: an unwrap's, or a session's reveal (which runs
         // the same checks on a key file's payload).
-        guard [.unwrap, .rewrap, .encrypt, .decrypt, .encryptWrapped, .decryptWrapped, .sessionRefresh].contains(op) else { return }
+        guard [.unwrap, .unwrapSecret, .rewrap, .encrypt, .decrypt, .encryptWrapped, .decryptWrapped, .sessionRefresh].contains(op) else { return }
         switch status {
         case .decryptionFailed: meaning = "the payload failed authentication: tampered with, or presented for the wrong service"
         case .fingerprintMismatch: meaning = "the payload was not wrapped under this service's current KEK"
         case .unsupportedCiphersuite: meaning = "the payload's format version is not one this build understands (corrupted, tampered with, or from a newer version)"
-        default: meaning = "the payload is not a valid wrapped DEK (truncated, corrupted, or tampered with)"
+        default: meaning = "the payload is not a valid wrapped \(op == .unwrapSecret ? "secret" : "DEK") (truncated, corrupted, or tampered with)"
         }
         (event, severity) = (.integrityFailure, .warning)
     case .enclaveUnavailable, .encryptionFailed, .unexpectedOutputLength,
          .accessControlCreationFailed, .keyGenerationFailed, .keychainWriteFailed, .kekVerificationFailed, .keychainReadFailed:
         (event, severity, meaning) = (.operationFailed, .error, "the key provider or a cryptographic operation failed")
     case .memoryProtectionFailed:
-        (event, severity, meaning) = (.operationFailed, .error, op == .wrapEnvelope
-            ? "the memory that holds the DEK could not be mapped or locked into RAM"
+        (event, severity, meaning) = (.operationFailed, .error, op == .wrapEnvelope || op == .protectEnvelope
+            ? "the memory that holds the \(op == .wrapEnvelope ? "DEK" : "secret") could not be mapped or locked into RAM"
             : "the session's key memory could not be mapped or locked into RAM, and the policy requires it")
     case .fileMalformed, .fileInsecure, .fileIO:
         // Only the delivery operations report these here: the service's
         // delivery key or replay state (dek-delivery-v1 §11).
-        guard op == .wrapEnvelope || op == .deliveryKeyCreate || op == .deliveryKeyRotate || op == .deliveryKeyRetire else { return }
+        guard [.wrapEnvelope, .protectEnvelope, .deliveryKeyCreate, .deliveryKeyRotate, .deliveryKeyRetire].contains(op) else { return }
         if status == .fileIO {
             (event, severity, meaning) = (.operationFailed, .error, "the delivery lock or replay state could not be read or written")
         } else {
@@ -319,15 +340,15 @@ func auditPlaintextKeyFile(path: [UInt8]) {
     )
 }
 
-/// hkdfguard_open_file refused `path` as FILE_OUTSIDE_ROOTS: it is not in
+/// `op` -- hkdfguard_open_file or hkdfguard_open_secret_file -- refused `path` as FILE_OUTSIDE_ROOTS: it is not in
 /// a folder key files may be in. Event 2003, as on Linux: a caller steered
 /// at a file it shouldn't read. (Its other refusals of an untrusted or
 /// malformed file are not recorded by hkdfguard_open_file itself.)
-func auditKeyFileOutsideRoots(path: [UInt8]) {
+func auditKeyFileOutsideRoots(_ op: AuditOp, path: [UInt8]) {
     auditEmit(
         .warning, .integrityFailure,
-        fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileOutsideRoots.auditName)(\(HKDFGuardStatus.fileOutsideRoots.rawValue))",
-        message: "\(AuditOp.openFile.rawValue) refused a key file: it is not under a folder key files may be in (KeyFileRoots, or the defaults); it was not opened",
+        fields: "op=\(op.rawValue) result=\(HKDFGuardStatus.fileOutsideRoots.auditName)(\(HKDFGuardStatus.fileOutsideRoots.rawValue))",
+        message: "\(op.rawValue) refused a key file: it is not under a folder key files may be in (KeyFileRoots, or the defaults); it was not opened",
         labelled: ("path", path))
 }
 
@@ -653,53 +674,69 @@ private func auditEnvelopeFields(_ envelope: DeliveryEnvelope) -> String {
     "envelope_id=\(auditHex(envelope.envelopeID)) signer=\(auditHex(envelope.signerFingerprint)) delivery_key_id=\(auditHex(envelope.deliveryKeyID)) created_at=\(envelope.createdAt) expires_at=\(envelope.expiresAt)"
 }
 
-/// A DEK was wrapped from an envelope, and the envelope recorded: the
-/// envelope's public fields, and the payload's as event 1002 has them.
+/// A DEK was wrapped from an envelope (event 1015), or a secret from a sealed
+/// one (event 1017), and that recorded: its public fields, and the payload's
+/// as event 1002 has them.
 func auditEnvelopeWrapped(service: String, envelope: DeliveryEnvelope, payload: Data) {
     let fingerprint = payload.count >= hkdfguardFingerprintLength
         ? auditHex(payload.prefix(hkdfguardFingerprintLength)) : "(unavailable)"
+    let kind = envelope.kind
+    let secret = envelope.secretName.map { " secret=\(auditQuote(Array($0.utf8)))" } ?? ""
     auditEmit(
-        .info, .dekWrappedFromEnvelope,
-        fields: "op=\(AuditOp.wrapEnvelope.rawValue) result=OK service=\(auditQuote(Array(service.utf8))) delivery=envelope \(auditEnvelopeFields(envelope)) provider=\(auditProvider) kek_fingerprint=\(fingerprint) payload_sha256=\(auditHex(SHA256.hash(data: payload)))\(auditCreatedAt(payload))",
-        message: "DEK wrapped from an envelope"
+        .info, kind == .dek ? .dekWrappedFromEnvelope : .secretWrappedFromEnvelope,
+        fields: "op=\(kind.op.rawValue) result=OK service=\(auditQuote(Array(service.utf8)))\(secret) delivery=envelope \(auditEnvelopeFields(envelope)) provider=\(auditProvider) kek_fingerprint=\(fingerprint) payload_sha256=\(auditHex(SHA256.hash(data: payload)))\(auditCreatedAt(payload))",
+        message: kind == .dek ? "DEK wrapped from an envelope" : "secret wrapped from a sealed secret"
     )
 }
 
-/// An envelope for `service` was refused for `reason`, one of the envelope
-/// reason codes. `envelope` is what parsed, if it did -- its signer's
-/// fingerprint is recorded even when that signer is not pinned, so an attempt
-/// by an unknown signer is visible.
-func auditEnvelopeRefused(service: String, reason: HKDFGuardStatus, envelope: DeliveryEnvelope?) {
+/// An envelope for `service` -- or, with `secretName`, a sealed secret for it
+/// under that name -- was refused for `reason`, one of the envelope reason
+/// codes. `envelope` is what parsed, if it did -- its signer's fingerprint is
+/// recorded even when that signer is not pinned, so an attempt by an unknown
+/// signer is visible.
+func auditEnvelopeRefused(service: String, secretName: String? = nil, reason: HKDFGuardStatus, envelope: DeliveryEnvelope?) {
+    let kind: DeliveryKind = secretName == nil ? .dek : .secret
     let severity: AuditSeverity
     let meaning: String
     switch reason {
     case .envelopeSignerUntrusted: (severity, meaning) = (.error, "its signer is not pinned for this service in the policy")
     case .envelopeSignatureInvalid: (severity, meaning) = (.error, "its signature does not verify")
     case .envelopeReplayed: (severity, meaning) = (.error, "it was accepted before, or is older than one that was")
-    case .envelopeAuthFailed: (severity, meaning) = (.error, "its DEK failed authentication after decapsulation")
-    case .envelopeMalformed: (severity, meaning) = (.warning, "it is not an envelope this version understands")
+    case .envelopeAuthFailed: (severity, meaning) = (.error, "its \(kind.content) failed authentication after decapsulation")
+    case .envelopeMalformed: (severity, meaning) = (.warning, "it is not one this version understands")
     case .envelopeWrongService: (severity, meaning) = (.warning, "it was sealed for another service")
+    case .envelopeWrongSecret: (severity, meaning) = (.warning, "it was sealed under another secret name")
     case .envelopeWrongDeliveryKey: (severity, meaning) = (.warning, "it was sealed to a key that is not this service's current or previous delivery key")
-    case .envelopeExpired: (severity, meaning) = (.warning, "it has expired, is not yet valid, or lives longer than the policy allows")
+    case .envelopeExpired: (severity, meaning) = (.warning, "it has expired, is not yet valid, or is older than the policy allows")
     case .deliveryKeyNotFound: (severity, meaning) = (.warning, "the service has no delivery key on this Mac")
     case .deliveryUnsupported: (severity, meaning) = (.warning, "this Mac, or this service's scope, cannot receive envelopes")
     default: (severity, meaning) = (.warning, "it could not be accepted")
     }
-    let fields = envelope.map { " envelope_service=\(auditQuote(Array($0.service.utf8))) \(auditEnvelopeFields($0))" } ?? ""
+    let asked = secretName.map { " secret=\(auditQuote(Array($0.utf8)))" } ?? ""
+    let fields = envelope.map { parsed -> String in
+        let sealedUnder = parsed.secretName.map { " envelope_secret=\(auditQuote(Array($0.utf8)))" } ?? ""
+        return " envelope_service=\(auditQuote(Array(parsed.service.utf8)))\(sealedUnder) \(auditEnvelopeFields(parsed))"
+    } ?? ""
     auditEmit(
         severity, .envelopeRefused,
-        fields: "op=\(AuditOp.wrapEnvelope.rawValue) result=\(reason.auditName)(\(reason.rawValue)) service=\(auditQuote(Array(service.utf8))) reason=\(reason.auditName)\(fields)",
-        message: "envelope refused: \(meaning); nothing was unwrapped or written"
+        fields: "op=\(kind.op.rawValue) result=\(reason.auditName)(\(reason.rawValue)) service=\(auditQuote(Array(service.utf8)))\(asked) reason=\(reason.auditName)\(fields)",
+        message: "\(kind.noun) refused: \(meaning); nothing was unwrapped or written"
     )
 }
 
-/// The command-line tool was given a plaintext DEK for a service the
-/// policy's `DeliveryRequireSigned` covers, and refused it before reading it.
-func auditPlaintextDeliveryRefused(service: String) {
+/// The command-line tool was given a plaintext DEK for a service the policy's
+/// `DeliveryRequireSigned` covers -- or, with `secretName`, a plaintext secret
+/// for one its `DeliveryRequireSignedSecrets` covers -- and refused it before
+/// reading it.
+func auditPlaintextDeliveryRefused(service: String, secretName: String? = nil) {
     let status = HKDFGuardStatus.signedDeliveryRequired
+    let op: AuditOp = secretName == nil ? .wrapPlaintextRefused : .protectPlaintextRefused
+    let secret = secretName.map { " secret=\(auditQuote(Array($0.utf8)))" } ?? ""
     auditEmit(
         .warning, .plaintextDeliveryRefused,
-        fields: "op=\(AuditOp.wrapPlaintextRefused.rawValue) result=\(status.auditName)(\(status.rawValue)) service=\(auditQuote(Array(service.utf8)))",
-        message: "plaintext DEK delivery refused: the policy's DeliveryRequireSigned covers this service; the DEK was not read"
+        fields: "op=\(op.rawValue) result=\(status.auditName)(\(status.rawValue)) service=\(auditQuote(Array(service.utf8)))\(secret)",
+        message: secretName == nil
+            ? "plaintext DEK delivery refused: the policy's DeliveryRequireSigned covers this service; the DEK was not read"
+            : "plaintext secret refused: the policy's DeliveryRequireSignedSecrets covers this service; the secret was not read"
     )
 }

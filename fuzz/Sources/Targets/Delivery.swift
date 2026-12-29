@@ -121,7 +121,7 @@ private func checkEnvelopeParse(_ bytes: [UInt8]) {
     let encoded = encodeDeliveryEnvelope(
         service: envelope.service, deliveryKeyID: envelope.deliveryKeyID, signerPublicKey: envelope.signerPublicKey,
         envelopeID: envelope.envelopeID, createdAt: envelope.createdAt, expiresAt: envelope.expiresAt,
-        kemCiphertext: envelope.kemCiphertext, nonce: envelope.nonce, encryptedDek: envelope.encryptedDek,
+        kemCiphertext: envelope.kemCiphertext, nonce: envelope.nonce, encryptedDek: envelope.encryptedContent,
         signature: envelope.signature)
     check(encoded == bytes, "an envelope re-encodes to other bytes: the format has two spellings")
     check(envelope.header.count + deliveryNonceLength == envelope.associatedData.count
@@ -188,7 +188,7 @@ let envelopeTarget = FuzzTarget(name: "envelope", run: { data in
         guard let bytes = encodeDeliveryEnvelope(
             service: input.bool() ? genuine.service : service, deliveryKeyID: keyID, signerPublicKey: genuine.signerPublicKey,
             envelopeID: envelopeID, createdAt: createdAt, expiresAt: expiresAt, kemCiphertext: genuine.kemCiphertext,
-            nonce: genuine.nonce, encryptedDek: genuine.encryptedDek, signature: genuine.signature) else { return }
+            nonce: genuine.nonce, encryptedDek: genuine.encryptedContent, signature: genuine.signature) else { return }
         checkEnvelopeParse(bytes)
         deliverInWorld(world, bytes)
 

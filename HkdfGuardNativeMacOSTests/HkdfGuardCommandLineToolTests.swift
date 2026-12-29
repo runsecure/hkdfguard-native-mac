@@ -1039,11 +1039,11 @@ struct HkdfGuardCommandLineToolTests {
     }
 
     @Test func cliRefusesTheSealingCommandsOfTheOtherPlatforms() throws {
-        for command in ["seal-dek", "signer-key", "attach-signature"] {
+        for command in ["seal-dek", "seal-secret", "signer-key", "attach-signature"] {
             let result = try Self.runCLI([command, "--service-name", "com.hkdfguard.tests.cli.delivery.seal"])
             #expect(result.exitCode == 2, "\(command)")
             #expect(result.stderr.contains("`\(command)` is not available on macOS"), "\(command): \(result.stderr)")
-            #expect(result.stderr.contains("Linux or Windows"), "\(command): \(result.stderr)")
+            #expect(result.stderr.contains("with the Linux hkdfguard tool"), "\(command): \(result.stderr)")
         }
     }
 
@@ -2206,7 +2206,7 @@ struct HkdfGuardCommandLineToolTests {
     @Test func cliRejectsMissingCommand() throws {
         let result = try Self.runCLI([])
         #expect(result.exitCode == 2)
-        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"), "\(result.stderr)")
+        #expect(result.stderr.contains("missing subcommand: expected `provision`, `wrap`, `protect`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"), "\(result.stderr)")
     }
 
     @Test func cliRejectsUnknownCommand() throws {
@@ -3230,10 +3230,170 @@ struct HkdfGuardCommandLineToolTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["wrapped.key"])
     }
 
+    // MARK: - protect (docs/specs/secret-delivery-v1.md section 8)
+
+    @Test func cliProtectUsageErrorsExitTwo() throws {
+        let base = ["protect", "-sn", "com.hkdfguard.tests.cli.protect.usage", "-sid", "vault.password"]
+        let service = Array(base[0...2])
+        let cases: [(args: [String], message: String)] = [
+            (["protect", "-sid", "a", "--secret-stdin", "--stdout"], "protect: missing required --service-name|-sn"),
+            (service + ["--secret-stdin", "--stdout"], "protect: missing required --secret-name|-sid"),
+            (base + ["--stdout"], "protect: missing required --secret-stdin or --secret-file <path>"),
+            (base + ["--secret-stdin"], "protect: missing required --key-file-path|-kf <path> or --stdout"),
+            (base + ["--secret-stdin", "--stdout", "-kf", "a.key"], "protect: give exactly one of --key-file-path or --stdout"),
+            (base + ["--secret-stdin", "--stdout", "--force"], "protect: --force and --group apply only to --key-file-path"),
+            (base + ["--secret-stdin", "--stdout", "-g", "staff"], "protect: --force and --group apply only to --key-file-path"),
+            (base + ["--secret-stdin", "--secret-file", "a", "--stdout"], "give exactly one of --secret-stdin or --secret-file\n"),
+            (base + ["--secret-stdin", "--secret-envelope-stdin", "--stdout"],
+             "give exactly one of --secret-stdin, --secret-file, --secret-envelope-stdin or --secret-envelope-file"),
+            (base + ["--secret-envelope-stdin", "--base64", "--stdout"], "protect: --base64 applies only to --secret-stdin and --secret-file"),
+            (base + ["--dek-stdin", "--stdout"], "--dek-stdin is not valid for `protect`; give the secret with --secret-stdin or --secret-file"),
+            (base + ["--secret", "hunter2", "--stdout"], "unrecognized argument for `protect`: --secret"),
+            (base + ["-sid", "b", "--secret-stdin", "--stdout"], "give --secret-name at most once"),
+            (base + ["--secret-stdin", "--stdout", "--stdout"], "give --stdout at most once"),
+            (base + ["--secret-stdin", "--stdout", "--base64", "--base64"], "give --base64 at most once"),
+        ]
+        for (args, message) in cases {
+            let result = try Self.runCLI(args)
+            #expect(result.exitCode == 2, "\(args): exit \(result.exitCode)")
+            #expect(result.stderr.contains(message), "\(args): \(result.stderr)")
+            #expect(result.stdout.isEmpty, "\(args)")
+        }
+    }
+
+    @Test func cliProtectRefusesASecretNameThatIsNotOneBeforeReadingTheSecret() throws {
+        for (name, message) in [("Vault.Password", "may contain only lowercase"), ("a b", "may contain only lowercase"),
+                                ("a/b", "may contain only lowercase"), (String(repeating: "a", count: 65), "must be 1 to 64 bytes, got 65")] {
+            let result = try Self.runCLI(["protect", "-sn", "com.hkdfguard.tests.cli.protect.name", "-sid", name, "--secret-stdin", "--stdout"], stdin: Data())
+            #expect(result.exitCode == 1, "\(name)")
+            #expect(result.stderr.contains(message), "\(name): \(result.stderr)")
+            #expect(!result.stderr.contains("input is empty"), "\(name): the secret was read")
+        }
+    }
+
+    /// Everything about the input is checked before the library is asked, and
+    /// no message holds any of it.
+    @Test func cliProtectRefusesInputThatIsNotASecretAndNeverEchoesIt() throws {
+        let base = ["protect", "-sn", "com.hkdfguard.tests.cli.protect.input", "-sid", "vault.password", "--secret-stdin", "--stdout"]
+        let long = String(repeating: "q", count: 257)
+        let cases: [(input: Data, extra: [String], message: String)] = [
+            (Data(), [], "the secret input is empty"),
+            (Data("\n".utf8), [], "the secret input is empty"),
+            (Data([0xEF, 0xBB, 0xBF]), [], "the secret input is empty"),
+            (Data([0xFF, 0xFE, 0x71, 0x00]), [], "the secret input is UTF-16 encoded"),
+            (Data(long.utf8), [], "the secret must be 1 to 256 bytes, got 257"),
+            (Data(String(repeating: "q", count: 5000).utf8), [], "is longer than 349 bytes"),
+            (Data("qqqqq!".utf8), ["--base64"], "the secret input is not valid base64"),
+            (Data((Data(long.utf8).base64EncodedString()).utf8), ["--base64"], "the secret must be 1 to 256 bytes, got 257"),
+        ]
+        for (input, extra, message) in cases {
+            let result = try Self.runCLI(base + extra, stdin: input)
+            #expect(result.exitCode == 1, "\(message): \(result.stderr)")
+            #expect(result.stderr.contains(message), "\(message): \(result.stderr)")
+            #expect(!result.stderr.contains("qq"), "\(message): the input was echoed")
+            #expect(result.stdout.isEmpty)
+        }
+        // One that is a secret gets as far as the missing KEK.
+        for (input, extra) in [("hunter2", []), ("hunter2\r\n", []), (String(repeating: "q", count: 256) + "\n", []),
+                               (Data([0, 1, 2, 10]).base64EncodedString() + "\n", ["--base64"])] as [(String, [String])] {
+            let result = try Self.runCLI(base + extra, stdin: Data(input.utf8))
+            #expect(result.exitCode == 1)
+            #expect(result.stderr.contains("provision"), "\(result.stderr)")
+            #expect(result.stdout.isEmpty)
+        }
+    }
+
+    @Test func cliProtectRefusesASealedSecretThatIsNotOne() throws {
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let expected: String
+        if #available(macOS 26.0, *) { expected = "(ERR_ENVELOPE_MALFORMED, -130)" } else { expected = "(ERR_DELIVERY_UNSUPPORTED, -128)" }
+        for bytes in [Data("not a sealed secret".utf8), Data(), Data(repeating: 0x48, count: 20_000)] {
+            let result = try Self.runCLI(
+                ["protect", "-sn", "com.hkdfguard.tests.cli.protect.malformed", "-sid", "a", "-kf", folder + "/secret.key", "--secret-envelope-stdin"], stdin: bytes)
+            #expect(result.exitCode == 1)
+            #expect(result.stderr.contains(expected), "\(result.stderr)")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
+        }
+    }
+
+    /// Neither command replaces the other's file.
+    @Test func cliForceReplacesOnlyItsOwnKindOfWrappedFile() throws {
+        func payload(_ count: Int) -> Data {
+            var bytes = Data(repeating: 0xAB, count: count)
+            bytes[32] = 0x02
+            return bytes
+        }
+        let service = "com.hkdfguard.tests.cli.protect.force"
+        for (args, contents, message) in [
+            (["wrap", "-sn", service, "--dek-stdin"], payload(359), "is not a wrapped key (it is 359 bytes; a wrapped key is 133)"),
+            (["protect", "-sn", service, "-sid", "a", "--secret-stdin"], payload(133), "is not a wrapped secret (it is 133 bytes; a wrapped secret is 359)"),
+        ] {
+            let path = Self.makeTempFilePath()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            try contents.write(to: URL(fileURLWithPath: path))
+            let result = try Self.runCLI(args + ["-kf", path, "--force"], stdin: Self.base64Stdin(Self.randomDEK()))
+            #expect(result.exitCode == 1)
+            #expect(result.stderr.contains(message), "\(result.stderr)")
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == contents)
+        }
+    }
+
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliProtectWritesAFileOrPrintsBase64AndKeepsToItsKek() throws {
+        let service = "com.hkdfguard.tests.cli.protect"
+        defer { Self.deleteKEK(service: service) }
+        let provision = try Self.runCLI(["provision", "--service-name", service])
+        #expect(provision.exitCode == 0, "\(provision.stderr)")
+        let fingerprint = try #require(Self.fingerprint(fromProvisionOutput: provision.stdout))
+        let base = ["protect", "-sn", service, "-sid", "vault.password"]
+        let secret = Data("correct horse battery staple\n".utf8)
+
+        // --stdout: the payload alone on standard output, the rest on standard error.
+        let printed = try Self.runCLI(base + ["--secret-stdin", "--stdout", "-fp", fingerprint], stdin: secret)
+        #expect(printed.exitCode == 0, "\(printed.stderr)")
+        #expect(printed.stdout.hasSuffix("\n") && printed.stdout.split(separator: "\n").count == 1)
+        let payload = try #require(Data(base64Encoded: printed.stdout.trimmingCharacters(in: .newlines)))
+        #expect(payload.count == 359)
+        #expect(payload.prefix(32).map { String(format: "%02x", $0) }.joined() == fingerprint)
+        #expect(printed.stderr.contains("fingerprint: \(fingerprint) (confirmed)"), "\(printed.stderr)")
+
+        // --key-file-path, from a file; the library reads it back as a secret's file and not as a key's.
+        let path = Self.makeTempFilePath()
+        let input = Self.makeTempFilePath()
+        defer { for file in [path, input] { try? FileManager.default.removeItem(atPath: file) } }
+        try Self.writeDekFile(secret, to: input)
+        let written = try Self.runCLI(base + ["--secret-file", input, "-kf", path])
+        #expect(written.exitCode == 0, "\(written.stderr)")
+        #expect(written.stdout.contains("protected secret written to \(path) (359 bytes, owner read/write, service \"\(service)\", secret \"vault.password\""), "\(written.stdout)")
+        var info = stat()
+        #expect(stat(path, &info) == 0 && info.st_mode & 0o777 == 0o600 && info.st_size == 359)
+        var out = [UInt8](repeating: 0, count: 512)
+        var length = Int32(out.count)
+        #expect(path.withCString { hkdfguard_open_secret_file(pathPtr: $0, outPtr: &out, outLen: &length) } == 0)
+        #expect(length == 359)
+        length = Int32(out.count)
+        #expect(path.withCString { hkdfguard_open_file(pathPtr: $0, outPtr: &out, outLen: &length) } == HKDFGuardStatus.fileTooLong.rawValue)
+
+        // Again: only with --force, and to the same KEK.
+        let clobber = try Self.runCLI(base + ["--secret-stdin", "-kf", path], stdin: secret)
+        #expect(clobber.exitCode == 1 && clobber.stderr.contains("already exists"), "\(clobber.stderr)")
+        let replaced = try Self.runCLI(base + ["--secret-stdin", "-kf", path, "--force"], stdin: secret)
+        #expect(replaced.exitCode == 0, "\(replaced.stderr)")
+        #expect(replaced.stdout.contains("same KEK as the key file it replaced"), "\(replaced.stdout)")
+        let wrong = try Self.runCLI(base + ["--secret-stdin", "--stdout", "-fp", String(repeating: "ab", count: 32)], stdin: secret)
+        #expect(wrong.exitCode == 1 && wrong.stdout.isEmpty, "\(wrong.stderr)")
+        #expect(wrong.stderr.contains("the secret was NOT committed to that key"), "\(wrong.stderr)")
+        // A payload that can't be printed is an error.
+        let closed = try Self.run(URL(fileURLWithPath: "/bin/sh"),
+                                  ["-c", "exec \"$0\" protect -sn \"$1\" -sid a --secret-stdin --stdout >&-", Self.cliExecutablePath, service], stdin: secret)
+        #expect(closed.exitCode == 1, "\(closed.stderr)")
+    }
+
     // MARK: - Argument paths the tests above don't take
 
     @Test func cliEveryCommandPrintsUsageOnHelp() throws {
-        for command in ["provision", "wrap", "rewrap", "retire", "status", "decrypt"] {
+        for command in ["provision", "wrap", "protect", "rewrap", "retire", "status", "decrypt"] {
             for flag in ["--help", "-h"] {
                 let result = try Self.runCLI([command, flag])
                 #expect(result.exitCode == 0, "\(command) \(flag): exit \(result.exitCode)")

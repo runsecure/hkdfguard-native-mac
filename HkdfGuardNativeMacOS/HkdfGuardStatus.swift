@@ -263,9 +263,10 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
 
     // MARK: Envelope delivery (-128..-143) — common to all platforms. No C
     // function returns any of these: they are the reason codes of the
-    // command-line tool's `wrap --dek-envelope-*` and `delivery-key`
-    // (docs/specs/dek-delivery-v1.md §10), in its messages and in audit
-    // event 2012.
+    // command-line tool's `wrap --dek-envelope-*`, `protect
+    // --secret-envelope-*` and `delivery-key` (docs/specs/dek-delivery-v1.md
+    // §10, docs/specs/secret-delivery-v1.md §10), in its messages and in
+    // audit event 2012.
 
     /// HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: this macOS has no ML-KEM or
     /// ML-DSA (before 26), or the service is machine-scoped.
@@ -286,18 +287,21 @@ enum HKDFGuardStatus: Int32, CaseIterable { // internal, not private: the cross-
     /// HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID: the signature does not
     /// verify.
     case envelopeSignatureInvalid = -134
-    /// HKDFGUARD_ERR_ENVELOPE_EXPIRED: expired, not yet valid, or a lifetime
-    /// longer than the policy allows.
+    /// HKDFGUARD_ERR_ENVELOPE_EXPIRED: past the sender's expiry, not yet
+    /// valid, or older than the policy allows.
     case envelopeExpired = -135
     /// HKDFGUARD_ERR_ENVELOPE_REPLAYED: already accepted, or older than one
     /// already accepted.
     case envelopeReplayed = -136
-    /// HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: the DEK failed AES-GCM
+    /// HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: the DEK or secret failed AES-GCM
     /// authentication after decapsulation.
     case envelopeAuthFailed = -137
-    /// HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: a plaintext DEK was refused
-    /// by the policy's `DeliveryRequireSigned`.
+    /// HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: a plaintext DEK or secret was
+    /// refused by the policy's `DeliveryRequireSigned` or
+    /// `DeliveryRequireSignedSecrets`.
     case signedDeliveryRequired = -138
+    /// HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET: sealed under another secret name.
+    case envelopeWrongSecret = -139
 }
 
 extension HKDFGuardStatus {
@@ -356,6 +360,7 @@ extension HKDFGuardStatus {
         case .envelopeReplayed: return "ERR_ENVELOPE_REPLAYED"
         case .envelopeAuthFailed: return "ERR_ENVELOPE_AUTH_FAILED"
         case .signedDeliveryRequired: return "ERR_SIGNED_DELIVERY_REQUIRED"
+        case .envelopeWrongSecret: return "ERR_ENVELOPE_WRONG_SECRET"
         }
     }
 

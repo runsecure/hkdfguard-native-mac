@@ -1,4 +1,4 @@
-// CLI tool with eight commands (`delivery-key` and `delivery-signer`, and
+// CLI tool with nine commands (`delivery-key` and `delivery-signer`, and
 // `wrap`'s envelope sources, are in Delivery.swift):
 //
 //   provision  creates the persistent Secure Enclave KEK for a service if it
@@ -11,6 +11,10 @@
 //              KEK: if none exists for the service, it fails and points at
 //              `provision`. It never generates a DEK either: the key is
 //              always the pipeline's, read from stdin or a file.
+//   protect    `wrap` for a secret (a password, 1 to 256 bytes) bound to a
+//              secret name, through hkdfguard_wrap_secret: to a key file, or
+//              with --stdout as base64. From a plaintext secret, or one a
+//              pipeline sealed (docs/specs/secret-delivery-v1.md).
 //   retire     deletes a service's KEK keychain item, after the operator
 //              proves which KEK they mean by supplying its fingerprint. The
 //              ONLY command that deletes keys, and deliberately implemented
@@ -71,6 +75,12 @@
 //       --service-name|-sn <name> \
 //       ( --dek-stdin | --dek-file <path> ) \
 //       [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
+//
+//   hkdfguard protect --service-name|-sn <name> --secret-name|-sid <name> \
+//       ( --secret-stdin | --secret-file <path> | --secret-envelope-stdin |
+//         --secret-envelope-file <path> ) \
+//       ( --key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout ) \
+//       [--fingerprint|-fp <64 hex chars>] [--base64]
 //
 // `provision` is idempotent: a second run against the same service verifies
 // the existing KEK (hkdfguard_create_kek loads and rebuilds it), reports
@@ -165,6 +175,16 @@ func hkdfguard_wrap_dek(
 
 // `decrypt`'s only library call: the plaintext of one encrypted value,
 // through the key file's session (docs/specs/aead-sessions-v1.md section 4).
+@_silgen_name("hkdfguard_wrap_secret")
+func hkdfguard_wrap_secret(
+    _ service: UnsafePointer<CChar>?,
+    _ secretName: UnsafePointer<CChar>?,
+    _ secret: UnsafePointer<UInt8>?,
+    _ secretLen: Int32,
+    _ out: UnsafeMutablePointer<UInt8>?,
+    _ outLen: UnsafeMutablePointer<Int32>?
+) -> Int32
+
 @_silgen_name("hkdfguard_decrypt")
 func hkdfguard_decrypt(
     _ service: UnsafePointer<CChar>?,
@@ -357,15 +377,16 @@ let statusDescriptions: [Int32: String] = [
     -120: "the key is older than the policy's PayloadMaxAgeSeconds, or dated in the future while an age limit is set, and can't be used (see the audit log, event 2014)", // ERR_PAYLOAD_EXPIRED
     -128: "envelope delivery is not available here: it needs macOS 26 or later and a user-scoped service", // ERR_DELIVERY_UNSUPPORTED
     -129: "no delivery key exists for this service -- run `\(programName) delivery-key create` first", // ERR_DELIVERY_KEY_NOT_FOUND
-    -130: "the input is not a well-formed DEK envelope", // ERR_ENVELOPE_MALFORMED
+    -130: "the input is not a well-formed DEK envelope or sealed secret", // ERR_ENVELOPE_MALFORMED
     -131: "the envelope was sealed for a different service", // ERR_ENVELOPE_WRONG_SERVICE
     -132: "the envelope was sealed to a delivery key that is not this service's current or previous one", // ERR_ENVELOPE_WRONG_DELIVERY_KEY
     -133: "the envelope's signer is not one the policy pins for this service (DeliveryPinnedSigners)", // ERR_ENVELOPE_SIGNER_UNTRUSTED
     -134: "the envelope's signature does not verify", // ERR_ENVELOPE_SIGNATURE_INVALID
-    -135: "the envelope has expired, is dated in the future, or allows a longer lifetime than the policy does", // ERR_ENVELOPE_EXPIRED
+    -135: "the envelope has expired, is dated in the future, or is older than the policy allows", // ERR_ENVELOPE_EXPIRED
     -136: "the envelope has been delivered before, or is older than one already delivered", // ERR_ENVELOPE_REPLAYED
     -137: "the envelope's contents failed authentication", // ERR_ENVELOPE_AUTH_FAILED
-    -138: "the policy requires this service's DEK to arrive in a signed envelope (DeliveryRequireSigned): use --dek-envelope-stdin or --dek-envelope-file", // ERR_SIGNED_DELIVERY_REQUIRED
+    -138: "the policy requires what this service is given to arrive sealed and signed (DeliveryRequireSigned for a DEK: use --dek-envelope-stdin or --dek-envelope-file; DeliveryRequireSignedSecrets for a secret: use --secret-envelope-stdin or --secret-envelope-file)", // ERR_SIGNED_DELIVERY_REQUIRED
+    -139: "the sealed secret was sealed under a different secret name", // ERR_ENVELOPE_WRONG_SECRET
 ]
 
 // Each code's HKDFGUARD_ERR_* name without the HKDFGUARD_ prefix, for
@@ -423,6 +444,7 @@ let statusNames: [Int32: String] = [
     -136: "ERR_ENVELOPE_REPLAYED",
     -137: "ERR_ENVELOPE_AUTH_FAILED",
     -138: "ERR_SIGNED_DELIVERY_REQUIRED",
+    -139: "ERR_ENVELOPE_WRONG_SECRET",
 ]
 
 func describeStatus(_ code: Int32) -> String {
@@ -438,29 +460,58 @@ let dekLen = 32
 // Linux tool's own INITIAL_WRAPPED_CAPACITY.
 let initialWrappedCapacity = 512
 
-// Where the DEK comes from. Exactly one must be given (see parseArgs).
-/// Where `wrap` takes a plaintext DEK from.
-enum PlaintextDekSource {
-    case stdin               // --dek-stdin
-    case file(String)        // --dek-file <path>
+/// What is being wrapped: `wrap`'s DEK, or `protect`'s secret.
+enum WrapItem {
+    case dek
+    /// Bound to `name`; `base64`: a plaintext source holds its base64.
+    case secret(name: String, base64: Bool)
 
-    var flag: String {
+    var command: String { isSecret ? "protect" : "wrap" }
+    /// What messages call it, before it is wrapped and after.
+    var noun: String { isSecret ? "secret" : "DEK" }
+    var wrappedNoun: String { isSecret ? "protected secret" : "wrapped key" }
+    /// The start of its source flags' names.
+    var flagPrefix: String { isSecret ? "--secret" : "--dek" }
+    /// The library function that wraps it.
+    var function: String { isSecret ? "hkdfguard_wrap_secret" : "hkdfguard_wrap_dek" }
+    /// The one length its payloads have.
+    var payloadLength: Int { isSecret ? wrappedSecretLength : wrappedPayloadLength }
+    var plaintextFlags: String { "\(flagPrefix)-stdin | \(flagPrefix)-file <path>" }
+
+    var isSecret: Bool {
+        if case .secret = self { return true }
+        return false
+    }
+    var secretName: String? {
+        if case .secret(let name, _) = self { return name }
+        return nil
+    }
+}
+
+// Where the DEK or secret comes from. Exactly one must be given (see parseArgs).
+/// Where `wrap` takes a plaintext DEK from, or `protect` a plaintext secret.
+enum PlaintextDekSource {
+    case stdin               // --dek-stdin, --secret-stdin
+    case file(String)        // --dek-file <path>, --secret-file <path>
+
+    func flag(_ item: WrapItem) -> String {
         switch self {
-        case .stdin: return "--dek-stdin"
-        case .file: return "--dek-file"
+        case .stdin: return "\(item.flagPrefix)-stdin"
+        case .file: return "\(item.flagPrefix)-file"
         }
     }
 }
 
-/// Where `wrap` takes a signed, encrypted envelope from (see Delivery.swift).
+/// Where `wrap` takes a signed, encrypted envelope from, or `protect` a
+/// sealed secret (see Delivery.swift).
 enum EnvelopeSource {
-    case stdin               // --dek-envelope-stdin
-    case file(String)        // --dek-envelope-file <path>
+    case stdin               // --dek-envelope-stdin, --secret-envelope-stdin
+    case file(String)        // --dek-envelope-file <path>, --secret-envelope-file <path>
 
-    var flag: String {
+    func flag(_ item: WrapItem) -> String {
         switch self {
-        case .stdin: return "--dek-envelope-stdin"
-        case .file: return "--dek-envelope-file"
+        case .stdin: return "\(item.flagPrefix)-envelope-stdin"
+        case .file: return "\(item.flagPrefix)-envelope-file"
         }
     }
 }
@@ -480,8 +531,11 @@ struct ProvisionArgs {
     var serviceName: String
 }
 
+/// `wrap`'s arguments, and `protect`'s.
 struct WrapArgs {
-    var keyFilePath: String
+    var item = WrapItem.dek
+    /// nil: `protect --stdout`, which prints the payload and writes no file.
+    var keyFilePath: String?
     var serviceName: String
     var dekSource: DekSource
     var force: Bool
@@ -550,6 +604,11 @@ func printUsage() {
                                     ( \(dekSourceFlags) |
                                       \(envelopeSourceFlags) ) [--group|-g <name>]
                                     [--fingerprint|-fp <hex>] [--force|-f]
+          \(programName) protect --service-name|-sn <name> --secret-name|-sid <name> \\
+                                    ( --secret-stdin | --secret-file <path> |
+                                      --secret-envelope-stdin | --secret-envelope-file <path> ) \\
+                                    ( --key-file-path|-kf <path> [--group|-g <name>] [--force|-f]
+                                      | --stdout ) [--fingerprint|-fp <hex>] [--base64]
           \(programName) retire --service-name|-sn <name> ( --fingerprint|-fp <hex> | --corrupt )
           \(programName) status --service-name|-sn <name>
           \(programName) rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <hex>]
@@ -573,6 +632,10 @@ func printUsage() {
                       for <name> and write the wrapped payload to <path>. Never creates
                       a KEK -- fails if none exists for <name> (run provision first).
                       Prints the fingerprint of the KEK the payload was wrapped under.
+          protect     wrap a secret (a password, 1 to 256 bytes) under the already-provisioned
+                      KEK for <name>, bound to a secret name, and write the payload to
+                      <path> or, with --stdout, print it as base64. It opens only with
+                      hkdfguard_unwrap_secret, for the same service and secret name.
           retire      delete the KEK for <name>, only if its fingerprint matches <hex>
                       (64 hex characters, as printed by provision). The only command
                       that deletes keys. Everything wrapped under that KEK stops
@@ -616,7 +679,7 @@ func printUsage() {
         MachineServices, its KEK is machine-scoped. provision and retire then need
         sudo and SecurityAdminGroup, wrap needs sudo and DeploymentAdminGroup, and
         only LaunchDaemons running as members of the service's RunnerGroup can
-        unwrap. Unlisted services, and every service with no policy, are as above.
+        unwrap; protect needs what wrap needs. Unlisted services, and every service with no policy, are as above.
 
         wrap options (exactly one DEK source is required):
           --key-file-path|-kf <path>  where to write the wrapped payload
@@ -639,8 +702,25 @@ func printUsage() {
                       the old one (any other file there is refused); without --fingerprint,
                       only if the KEK used is the one <path> was wrapped under
 
-        The DEK is never accepted as a command-line argument (it would be visible
-        to other processes via ps and recorded in shell history).
+        protect options (exactly one secret source and one output are required;
+        --group, --fingerprint and --force are as for wrap):
+          --secret-name|-sid <name>  the name the secret is bound to: 1 to 64 lowercase
+                      letters, digits, '.', '_' and '-', needed again to unwrap it
+          --secret-stdin      read the secret from standard input; one trailing newline
+                      is ignored
+          --secret-file <path>  the same, from a file (as --dek-file)
+          --base64            the secret given is base64: for a binary one, or one that
+                      really ends in a newline
+          --secret-envelope-stdin  read a sealed secret (raw bytes) from standard input,
+                      in place of a plaintext one: it must be sealed to this service's
+                      delivery key under this secret name, signed by a signer the policy
+                      pins, unexpired and not delivered before
+          --secret-envelope-file <path>  the same, from a file (as --dek-envelope-file)
+          --key-file-path|-kf <path>  where to write the wrapped payload
+          --stdout            print the wrapped payload as one line of base64 instead
+
+        A DEK or secret is never accepted as a command-line argument (it would be
+        visible to other processes via ps and recorded in shell history).
 
         decrypt options:
           --key-file-path|-kf <path>  the wrapped DEK (key file)
@@ -716,7 +796,7 @@ func setOnce(_ flag: inout Bool, _ name: String) throws {
     flag = true
 }
 
-let subcommandList = "`provision`, `wrap`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"
+let subcommandList = "`provision`, `wrap`, `protect`, `rewrap`, `retire`, `status`, `delivery-key`, `delivery-signer` or `decrypt`"
 
 func parseArgs(_ arguments: [String]) throws -> Command {
     var rest = Array(arguments.dropFirst()) // skip argv[0]
@@ -738,6 +818,8 @@ func parseArgs(_ arguments: [String]) throws -> Command {
         return try parseProvision(rest)
     case "wrap":
         return try parseWrap(rest)
+    case "protect":
+        return try parseProtect(rest)
     case "retire":
         return try parseRetire(rest)
     case "status":
@@ -748,9 +830,9 @@ func parseArgs(_ arguments: [String]) throws -> Command {
         return try parseDeliveryKey(rest)
     case "delivery-signer":
         return try parseDeliverySigner(rest)
-    case "seal-dek", "signer-key", "attach-signature":
-        // The Linux and Windows tools' commands for making an envelope.
-        throw CLIError("`\(command)` is not available on macOS: a Mac opens DEK envelopes and does not make them; seal and sign envelopes with the Linux or Windows hkdfguard tool")
+    case "seal-dek", "seal-secret", "signer-key", "attach-signature":
+        // The Linux tool's commands for making an envelope or sealed secret.
+        throw CLIError("`\(command)` is not available on macOS: a Mac opens DEK envelopes and sealed secrets and does not make them; seal and sign them with the Linux hkdfguard tool")
     case "decrypt":
         // argv[0] and the subcommand precede `rest`.
         return try parseDecrypt(rest, rawArgumentOffset: 2)
@@ -971,6 +1053,94 @@ func parseWrap(_ arguments: [String]) throws -> Command {
             keyFilePath: keyFilePath,
             serviceName: serviceName,
             dekSource: dekSource,
+            force: force,
+            expectedFingerprint: expectedFingerprint,
+            groupName: groupName
+        )
+    )
+}
+
+func parseProtect(_ arguments: [String]) throws -> Command {
+    var keyFilePath: String?
+    var toStdout = false
+    var serviceName: String?
+    var secretName: String?
+    var source: DekSource?
+    var base64 = false
+    var force = false
+    var expectedFingerprint: [UInt8]?
+    var groupName: String?
+
+    func setSource(_ new: DekSource) throws {
+        if let first = source {
+            throw CLIError(first.isEnvelope || new.isEnvelope
+                ? "give exactly one of --secret-stdin, --secret-file, --secret-envelope-stdin or --secret-envelope-file"
+                : "give exactly one of --secret-stdin or --secret-file")
+        }
+        source = new
+    }
+
+    var iterator = arguments.makeIterator()
+    while let arg = iterator.next() {
+        switch arg {
+        case "--help", "-h":
+            return .help
+        case "--service-name", "-sn":
+            try setOnce(&serviceName, "--service-name", parseServiceName(arg, &iterator))
+        case "--secret-name", "-sid":
+            try setOnce(&secretName, "--secret-name", flagValue(arg, "--secret-name", &iterator))
+        case "--key-file-path", "-kf":
+            try setOnce(&keyFilePath, "--key-file-path", flagValue(arg, "--key-file-path", &iterator))
+        case "--stdout":
+            try setOnce(&toStdout, "--stdout")
+        case "--secret-stdin":
+            try setSource(.plaintext(.stdin))
+        case "--secret-file":
+            try setSource(.plaintext(.file(flagValue(arg, "--secret-file", &iterator))))
+        case "--secret-envelope-stdin":
+            try setSource(.envelope(.stdin))
+        case "--secret-envelope-file":
+            try setSource(.envelope(.file(flagValue(arg, "--secret-envelope-file", &iterator))))
+        case "--base64":
+            try setOnce(&base64, "--base64")
+        case "--force", "-f":
+            try setOnce(&force, "--force")
+        case "--group", "-g":
+            try setOnce(&groupName, "--group", flagValue(arg, "--group", &iterator))
+        case "--fingerprint", "-fp":
+            let value = try flagValue(arg, "--fingerprint", &iterator)
+            try setOnce(&expectedFingerprint, "--fingerprint", parseFingerprintHex(value))
+        case "--dek-stdin", "--dek-file":
+            throw CLIError("\(arg) is not valid for `protect`; give the secret with --secret-stdin or --secret-file")
+        default:
+            throw CLIError("unrecognized argument for `protect`: \(arg)")
+        }
+    }
+
+    guard let serviceName else { throw CLIError("protect: missing required --service-name|-sn") }
+    guard let secretName else { throw CLIError("protect: missing required --secret-name|-sid") }
+    guard let source else {
+        throw CLIError("protect: missing required --secret-stdin or --secret-file <path> (or, for a secret delivered sealed, --secret-envelope-stdin or --secret-envelope-file <path>)")
+    }
+    guard !(base64 && source.isEnvelope) else {
+        throw CLIError("protect: --base64 applies only to --secret-stdin and --secret-file: a sealed secret is raw bytes")
+    }
+    switch (keyFilePath, toStdout) {
+    case (_?, true):
+        throw CLIError("protect: give exactly one of --key-file-path or --stdout")
+    case (nil, false):
+        throw CLIError("protect: missing required --key-file-path|-kf <path> or --stdout")
+    case (nil, true) where force || groupName != nil:
+        throw CLIError("protect: --force and --group apply only to --key-file-path")
+    default:
+        break
+    }
+    return .wrap(
+        WrapArgs(
+            item: .secret(name: secretName, base64: base64),
+            keyFilePath: keyFilePath,
+            serviceName: serviceName,
+            dekSource: source,
             force: force,
             expectedFingerprint: expectedFingerprint,
             groupName: groupName
@@ -1219,6 +1389,21 @@ func validateServiceCharset(_ service: String) throws {
     }
     if service.contains("..") {
         throw CLIError("service name \"\(service)\" must not contain consecutive dots")
+    }
+}
+
+// `--secret-name`: the library's rule, checked here too for a specific
+// message. Not normalized: the name is bound into the key exactly as given,
+// so `Vault.Password` is refused rather than quietly lowered.
+func validateSecretName(_ name: String) throws {
+    guard (1...64).contains(name.utf8.count) else {
+        throw CLIError("--secret-name must be 1 to 64 bytes, got \(name.utf8.count)")
+    }
+    let allowed = name.utf8.allSatisfy {
+        (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2E || $0 == 0x5F || $0 == 0x2D
+    }
+    guard allowed else {
+        throw CLIError("--secret-name \(String(reflecting: name)) may contain only lowercase ASCII letters, digits, '.', '_' and '-'")
     }
 }
 
@@ -1681,6 +1866,28 @@ func wrapDek(service: String, dek: UnsafeRawBufferPointer) throws -> [UInt8] {
     }
 }
 
+// Wraps the secret in `block` (see withSuppliedSecret), bound to `name`.
+func wrapSecret(service: String, name: String, block: UnsafeRawBufferPointer) throws -> [UInt8] {
+    try callWithWrappedBuffer("hkdfguard_wrap_secret", service: service) { outPtr, outLen in
+        callWrapSecret(service: service, name: name, block: block, outPtr, outLen)
+    }
+}
+
+// hkdfguard_wrap_secret for the secret in `block`. The library checks the
+// length, so a block that isn't one is INVALID_ARGUMENT.
+func callWrapSecret(service: String, name: String, block: UnsafeRawBufferPointer,
+                    _ outPtr: UnsafeMutablePointer<UInt8>?, _ outLen: UnsafeMutablePointer<Int32>?) -> Int32 {
+    let length = Int(block[0]) | Int(block[1]) << 8
+    let secret = UnsafeRawBufferPointer(rebasing: block[2..<block.count])
+    return service.withCString { servicePtr in
+        name.withCString { namePtr in
+            hkdfguard_wrap_secret(
+                servicePtr, namePtr, secret.bindMemory(to: UInt8.self).baseAddress,
+                Int32(min(length, secret.count + 1)), outPtr, outLen)
+        }
+    }
+}
+
 // MARK: - Reading the pipeline's DEK
 
 // Upper bound on the DEK input, in bytes -- the Linux tool's
@@ -1867,53 +2074,53 @@ func openRealFolder(_ path: String, what: String) throws -> CheckedFolder {
 
 
 
-// Opens a --dek-file with the same hardening as the Linux tool's
+// Opens a --dek-file or --secret-file (`flag`) with the same hardening as the Linux tool's
 // read_dek_file: O_NOFOLLOW so a symlink fails the open outright, O_NONBLOCK
 // so a FIFO fails the regular-file check below instead of blocking the open,
 // and ownership/permission checks made against the *opened descriptor*
 // rather than the path, so nothing can be swapped between the check and the
 // read. The file must be a regular file owned by root or this process's
 // effective user, granting no access to group or others (e.g. 0400/0600).
-func openDekFile(_ spelledPath: String) throws -> Int32 {
+func openDekFile(_ spelledPath: String, flag: String) throws -> Int32 {
     // No symbolic link in the folders above it either (see openRealFolder);
     // O_NOFOLLOW below covers the file itself, opened within the checked
     // folder so nothing can be swapped in between.
-    let folder = try openRealFolder(spelledPath, what: "--dek-file")
+    let folder = try openRealFolder(spelledPath, what: flag)
     defer { folder.close() }
     let path = spelledPath
     let fd = openat(folder.fd, folder.leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)
     guard fd >= 0 else {
         let err = errno
         if err == ELOOP {
-            throw CLIError("--dek-file \(path) is a symlink; refusing to follow it")
+            throw CLIError("\(flag) \(path) is a symlink; refusing to follow it")
         }
-        throw CLIError("--dek-file: failed to read \(path): \(String(cString: strerror(err)))")
+        throw CLIError("\(flag): failed to read \(path): \(String(cString: strerror(err)))")
     }
     var ok = false
     defer { if !ok { close(fd) } }
 
     var st = stat()
     guard fstat(fd, &st) == 0 else {
-        throw CLIError("--dek-file: failed to stat \(path): \(String(cString: strerror(errno)))")
+        throw CLIError("\(flag): failed to stat \(path): \(String(cString: strerror(errno)))")
     }
     guard st.st_mode & S_IFMT == S_IFREG else {
         // A FIFO would block the read indefinitely; a directory or device
         // makes no sense as a key source.
-        throw CLIError("--dek-file \(path) is not a regular file")
+        throw CLIError("\(flag) \(path) is not a regular file")
     }
     // On a volume mounted with ownership ignored (disk images, removable
     // media) every file reports whoever asks as its owner, so the owner and
     // mode checks below would prove nothing (security review C3).
     guard !ownershipIgnored(fd) else {
-        throw CLIError("--dek-file \(path) is on a volume that ignores ownership (a disk image or removable media, say), where its owner and mode prove nothing; copy it to a local folder first")
+        throw CLIError("\(flag) \(path) is on a volume that ignores ownership (a disk image or removable media, say), where its owner and mode prove nothing; copy it to a local folder first")
     }
     let euid = geteuid()
     guard st.st_uid == 0 || st.st_uid == euid else {
-        throw CLIError("--dek-file \(path) is owned by uid \(st.st_uid), which is neither root nor this process's user")
+        throw CLIError("\(flag) \(path) is owned by uid \(st.st_uid), which is neither root nor this process's user")
     }
     let offending = st.st_mode & forbidGroupOtherAccess
     guard offending == 0 else {
-        throw CLIError("--dek-file \(path) permissions are too broad (mode \(String(st.st_mode & 0o7777, radix: 8)); bits \(String(offending, radix: 8)) must be clear)")
+        throw CLIError("\(flag) \(path) permissions are too broad (mode \(String(st.st_mode & 0o7777, radix: 8)); bits \(String(offending, radix: 8)) must be clear)")
     }
     // Mode bits aren't the whole story on macOS: an access control list can
     // grant read to anyone regardless of a 0600 mode. Refuse any ACL at all.
@@ -1921,9 +2128,9 @@ func openDekFile(_ spelledPath: String) throws -> Int32 {
     case .none:
         break
     case .present:
-        throw CLIError("--dek-file \(path) has an access control list, which can grant access beyond its mode bits; remove it (chmod -N \(path)) or use a file without one")
+        throw CLIError("\(flag) \(path) has an access control list, which can grant access beyond its mode bits; remove it (chmod -N \(path)) or use a file without one")
     case .unreadable(let err):
-        throw CLIError("--dek-file \(path): could not tell whether it has an access control list, which can grant access beyond its mode bits (\(String(cString: strerror(err)))); refusing to use it")
+        throw CLIError("\(flag) \(path): could not tell whether it has an access control list, which can grant access beyond its mode bits (\(String(cString: strerror(err)))); refusing to use it")
     }
     ok = true
     return fd
@@ -2047,7 +2254,7 @@ func withSuppliedDek<T>(_ source: PlaintextDekSource, _ body: (UnsafeRawBufferPo
     let input = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<inputCapacity])
     let decoded = UnsafeMutableRawBufferPointer(rebasing: scratch[inputCapacity..<(inputCapacity + dekLen)])
 
-    let flag = source.flag
+    let flag = source.flag(.dek)
     let fd: Int32
     let what: String
     switch source {
@@ -2061,7 +2268,7 @@ func withSuppliedDek<T>(_ source: PlaintextDekSource, _ body: (UnsafeRawBufferPo
         fd = STDIN_FILENO
         what = "standard input"
     case .file(let path):
-        fd = try openDekFile(path)
+        fd = try openDekFile(path, flag: flag)
         what = path
     }
     defer {
@@ -2130,6 +2337,110 @@ func withSuppliedDek<T>(_ source: PlaintextDekSource, _ body: (UnsafeRawBufferPo
         _ = memset_s(inputBase, input.count, 0, input.count)
     }
     return try body(UnsafeRawBufferPointer(decoded))
+}
+
+// MARK: - Reading a secret
+
+let secretMaxLength = 256
+// A secret as it is handed on, to the library or the system job: its length
+// (u16, little-endian), the secret, and zeros to the longest one's size.
+let secretBlockLength = 2 + secretMaxLength
+// A UTF-8 byte-order mark, base64 of the longest secret (344 characters; the
+// raw secret is shorter), and a CRLF.
+let maxSecretInputLength = 3 + (secretMaxLength + 2) / 3 * 4 + 2
+
+let terminalSecretMessage = "refusing to read the secret from an interactive terminal, where it would be echoed and kept in the scrollback; pipe it in instead, e.g. printf '%s' \"$SECRET\" | hkdfguard protect ... --secret-stdin"
+
+// `protect`'s input as the secret it stands for, for `body` alone, in the
+// block described above. Held as withSuppliedDek holds a DEK: in one locked
+// buffer, never a String or Data, zeroed on every path.
+//
+// The same framing rules: a leading UTF-8 byte-order mark is skipped, a
+// UTF-16 one refused, and exactly one trailing newline (optionally CRLF)
+// ignored. Then, raw (the default), the remaining bytes are the secret,
+// exactly: one that really ends in a newline, starts with a byte-order mark,
+// or is binary must be given with `base64`, as strict, padded, standard
+// base64, decoded in constant time with one fixed message for any malformed
+// input. No error message ever includes any of the input.
+func withSuppliedSecret<T>(_ source: PlaintextDekSource, _ item: WrapItem, base64: Bool, _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
+    let inputCapacity = maxSecretInputLength + 1
+    let scratch = LockedScratch(byteCount: inputCapacity + secretBlockLength, what: "the secret's buffer")
+    let input = UnsafeMutableRawBufferPointer(rebasing: scratch.bytes[0..<inputCapacity])
+    let block = UnsafeMutableRawBufferPointer(rebasing: scratch.bytes[inputCapacity..<(inputCapacity + secretBlockLength)])
+    let room = UnsafeMutableRawBufferPointer(rebasing: block[2...])
+
+    let flag = source.flag(item)
+    let fd: Int32
+    let what: String
+    switch source {
+    case .stdin:
+        guard isatty(STDIN_FILENO) != 1 else {
+            throw CLIError(terminalSecretMessage)
+        }
+        fd = STDIN_FILENO
+        what = "standard input"
+    case .file(let path):
+        fd = try openDekFile(path, flag: flag)
+        what = path
+    }
+    defer {
+        if case .file = source { close(fd) }
+    }
+
+    // Until EOF, or one byte past the limit: enough to know it is too large.
+    var total = 0
+    while total < input.count {
+        let n = read(fd, input.baseAddress! + total, input.count - total)
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw CLIError("\(flag): failed to read \(what): \(String(cString: strerror(errno)))")
+        }
+        if n == 0 { break }
+        total += n
+    }
+    guard total <= maxSecretInputLength else {
+        throw CLIError("\(flag): \(what) is longer than \(maxSecretInputLength) bytes; expected a secret of at most \(secretMaxLength) bytes (or its base64, with --base64)")
+    }
+
+    var start = 0
+    var end = total
+    if total >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+        start = 3
+    }
+    if total - start >= 2 && isUTF16ByteOrderMark(input[start], input[start + 1]) {
+        throw CLIError("\(flag): the secret input is UTF-16 encoded; send it as UTF-8 (or as base64, with --base64)")
+    }
+    if end > start && input[end - 1] == 0x0A {
+        end -= 1
+        if end > start && input[end - 1] == 0x0D { end -= 1 }
+    }
+    guard start < end else {
+        throw CLIError("\(flag): the secret input is empty")
+    }
+
+    let text = UnsafeRawBufferPointer(rebasing: input[start..<end])
+    let length: Int
+    if base64 {
+        guard let decoded = decodeBase64ConstantTime(text, into: room) else {
+            throw CLIError("\(flag): the secret input is not valid base64 (standard alphabet, padded, at most one trailing newline)")
+        }
+        length = decoded
+    } else {
+        length = text.count
+        if length <= room.count {
+            room.copyMemory(from: text)
+        }
+    }
+    guard (1...secretMaxLength).contains(length) else {
+        throw CLIError("\(flag): the secret must be 1 to \(secretMaxLength) bytes, got \(length)")
+    }
+    // The text has served its only purpose: only the block stays, for `body`.
+    if let inputBase = input.baseAddress {
+        _ = memset_s(inputBase, input.count, 0, input.count)
+    }
+    block[0] = UInt8(truncatingIfNeeded: length)
+    block[1] = UInt8(truncatingIfNeeded: length >> 8)
+    return try body(UnsafeRawBufferPointer(block))
 }
 
 // MARK: - Writing the wrapped key file
@@ -2278,6 +2589,8 @@ func keyFileNameIsTaken(_ folder: CheckedFolder) -> Bool {
 // A wrapped payload's length, and the suite id bytes the library
 // implements: 0x01 (P-256) and 0x02 (ML-KEM-1024) (see hkdfguard.h).
 let wrappedPayloadLength = 133
+// HKDFGUARD_SECRET_WRAPPED_MAX_LEN: a wrapped secret, the same but for its size.
+let wrappedSecretLength = 359
 let wrappedPayloadSuites: Set<UInt8> = [0x01, 0x02]
 
 // The file `--force` is about to replace: open, and confirmed -- on that
@@ -2320,7 +2633,10 @@ struct ReplaceableKeyFile {
 // Called twice by `wrap --force`: early, before any Secure Enclave or
 // keychain work, to fail fast and to read the fingerprint; and again by
 // writeWrappedKeyFile, which holds the descriptor through the replacement.
-func openReplaceableKeyFile(_ folder: CheckedFolder, display path: String) throws -> ReplaceableKeyFile? {
+//
+// `length` is the wrapped payload's it must be: a wrapped DEK's, or for
+// `protect` a wrapped secret's. Neither command replaces the other's file.
+func openReplaceableKeyFile(_ folder: CheckedFolder, display path: String, length: Int = wrappedPayloadLength) throws -> ReplaceableKeyFile? {
     var named = stat()
     guard fstatat(folder.fd, folder.leaf, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
         if errno == ENOENT {
@@ -2362,13 +2678,13 @@ func openReplaceableKeyFile(_ folder: CheckedFolder, display path: String) throw
         throw CLIError("failed to stat \(path): \(String(cString: strerror(errno)))")
     }
     try requireRegularFile(st, path: path)
-    guard st.st_size == off_t(wrappedPayloadLength) else {
-        throw CLIError("\(path) is not a wrapped key (it is \(st.st_size) bytes; a wrapped key is \(wrappedPayloadLength)); \(notAKey)")
+    guard st.st_size == off_t(length) else {
+        throw CLIError("\(path) is not \(length == wrappedSecretLength ? "a wrapped secret" : "a wrapped key") (it is \(st.st_size) bytes; a wrapped \(length == wrappedSecretLength ? "secret" : "key") is \(length)); \(notAKey)")
     }
-    var payload = [UInt8](repeating: 0, count: wrappedPayloadLength)
-    let count = payload.withUnsafeMutableBytes { pread(fd, $0.baseAddress, wrappedPayloadLength, 0) }
+    var payload = [UInt8](repeating: 0, count: length)
+    let count = payload.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, 0) }
     let fingerprint = Array(payload.prefix(fingerprintLength))
-    guard count == wrappedPayloadLength,
+    guard count == length,
           wrappedPayloadSuites.contains(payload[fingerprintLength]),
           fingerprint.contains(where: { $0 != 0 }) else {
         throw CLIError("\(path) is not a wrapped key (it has a wrapped key's length, but not its format); \(notAKey)")
@@ -2627,7 +2943,7 @@ func renameIfNameIsFree(_ folder: CheckedFolder, from tempName: String, display 
 // `group`'s. Only root can give a file to another account.
 func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [UInt8], force: Bool, group: (gid: gid_t, name: String)?,
                          replacing expected: [UInt8]? = nil) throws {
-    let replaced = force ? try openReplaceableKeyFile(folder, display: path) : nil
+    let replaced = force ? try openReplaceableKeyFile(folder, display: path, length: bytes.count) : nil
     defer {
         if let replaced {
             close(replaced.fd)
@@ -2980,13 +3296,20 @@ func refuseHkdfGuardOwnLocations(_ folder: CheckedFolder, display path: String, 
     throw CLIError("failed to examine the folders above \(path): too many of them")
 }
 
-func runWrap(_ spelledArgs: WrapArgs) throws {
-    let args = spelledArgs
+// `wrap`, and `protect`: the same command for a secret bound to a secret name,
+// which can also print its payload instead of writing a key file. No check is
+// skipped for either.
+func runWrap(_ args: WrapArgs) throws {
+    let item = args.item
 
     // `args.serviceName` is not secret -- it's a logical identifier, not key
-    // material -- so no special scoping is needed for it. Validated before
-    // any DEK is read.
+    // material -- so no special scoping is needed for it, nor for the secret's
+    // name. Validated before any DEK or secret is read.
     try validateServiceCharset(args.serviceName)
+    if let name = item.secretName {
+        try validateSecretName(name)
+    }
+    let service = args.serviceName.lowercased()
 
     // A machine-scoped service: the deployment admin's role, checked before
     // the DEK is read -- and before the key file path is looked at at all.
@@ -2997,94 +3320,38 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     let policy = try loadPolicy()
     let machine = policy.isMachineScoped(args.serviceName)
     if machine {
-        try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
+        try requireAdminRole(.deployment, policy: policy, service: service, command: item.command)
     }
 
-    // Envelope delivery (docs/specs/dek-delivery-v1.md). A machine-scoped
-    // service takes a plaintext DEK only. For a user-scoped one, a plaintext
-    // DEK is refused here when the policy's DeliveryRequireSigned covers the
-    // service: before the DEK is read and before the key file's path is
-    // looked at.
-    let envelope = args.dekSource.isEnvelope
+    // Envelope delivery (docs/specs/dek-delivery-v1.md and
+    // docs/specs/secret-delivery-v1.md). A machine-scoped service takes a
+    // plaintext DEK or secret only. For a user-scoped one, a plaintext DEK is
+    // refused here when the policy's DeliveryRequireSigned covers the service,
+    // and a plaintext secret when its DeliveryRequireSignedSecrets does:
+    // before it is read and before the key file's path is looked at.
     if machine, case .envelope(let source) = args.dekSource {
-        throw CLIError("\(source.flag): envelope delivery is for user-scoped services, and the policy lists \"\(args.serviceName.lowercased())\" in MachineServices; a machine-scoped service takes \(dekSourceFlags) (ERR_DELIVERY_UNSUPPORTED, -128)")
+        throw CLIError("\(source.flag(item)): envelope delivery is for user-scoped services, and the policy lists \"\(service)\" in MachineServices; a machine-scoped service takes \(item.plaintextFlags) (ERR_DELIVERY_UNSUPPORTED, -128)")
     }
-    if !machine && !envelope {
-        try refusePlaintextIfSignedDeliveryIsRequired(service: args.serviceName.lowercased())
-    }
-
-    // The key file's folder must be a real folder with no symbolic link in
-    // it (openRealFolder), checked before any Secure Enclave or
-    // keychain work. It is held open, and every filesystem call below goes
-    // through it; messages name the path as the operator spelled it.
-    try refuseParentReferencesAsRoot(spelledArgs.keyFilePath)
-    let keyFolder = try openRealFolder(spelledArgs.keyFilePath, what: "--key-file-path")
-    defer { keyFolder.close() }
-    // hkdfguard's own folders first, so they are named as such even where
-    // a policy's KeyFileRoots would take them in; then the key file roots.
-    try refuseHkdfGuardOwnLocations(keyFolder, display: spelledArgs.keyFilePath, machineKeyFolder: policy.machineKeyFolder)
-    try requireKeyFileRoot(keyFolder, display: spelledArgs.keyFilePath, policy: policy)
-
-    // Fast, friendly pre-check: fail before ever touching the Secure
-    // Enclave/Keychain if the output path obviously already exists,
-    // rather than making the caller pay for a full wrap operation just to
-    // find out at the very end. writeWrappedKeyFile's O_EXCL is the actual
-    // correctness guarantee against the exists-then-create race; this is
-    // purely a fail-fast convenience on top of it.
-    if !args.force && keyFileNameIsTaken(keyFolder) { // a dangling symlink counts
-        throw CLIError("\(args.keyFilePath) already exists; pass --force|-f to overwrite")
-    }
-    // Same fail-fast idea for --force: anything at the path that isn't a
-    // wrapped key -- a symlink, a non-regular file, some other file -- will
-    // be refused at the replacement anyway (writeWrappedKeyFile checks
-    // again, on the descriptor it then holds); refusing it here first means
-    // no Secure Enclave/keychain work is spent on a command that cannot
-    // complete. What is there is always a wrapped key, so its KEK is always
-    // the pin when --fingerprint isn't given (see the check below).
-    var replacedFingerprint: [UInt8]?
-    if args.force, let existing = try openReplaceableKeyFile(keyFolder, display: args.keyFilePath) {
-        replacedFingerprint = existing.fingerprint
-        close(existing.fd)
-    }
-    // Root replacing a key file sealed to a KEK other than the one this wrap
-    // uses (or one that can't be read) is replacing some other service's
-    // key: a machine service's, say, with a user-scoped name on the command
-    // line. That takes the deployment role, as a machine-scoped wrap does,
-    // with --fingerprint or without, and before the DEK is read (security
-    // review 2026-12-18, M1). A machine-scoped wrap was checked above.
-    if geteuid() == 0, !machine, let replaced = replacedFingerprint {
-        let current = readKekFingerprint(service: args.serviceName.lowercased())
-        if current.status != HKDFGuardStatus.success.rawValue || current.fingerprint != replaced {
-            let ours = current.status == HKDFGuardStatus.success.rawValue
-                ? "service \"\(args.serviceName.lowercased())\"'s KEK \(hexString(current.fingerprint))"
-                : "a KEK of service \"\(args.serviceName.lowercased())\" (its KEK can't be read)"
-            do {
-                try requireAdminRole(.deployment, policy: policy, service: args.serviceName.lowercased(), command: "wrap")
-            } catch let refused as CLIError {
-                throw CLIError("\(args.keyFilePath) was wrapped under KEK \(hexString(replaced)), not \(ours): replacing it as root takes the deployment role -- \(refused.description); nothing was changed")
-            }
-        }
+    if !machine && !args.dekSource.isEnvelope {
+        try refusePlaintextIfSignedDeliveryIsRequired(service: service, item: item)
     }
 
-    // For a machine-scoped service the key file goes, by default, to the
-    // runner group whose daemons unwrap it (below).
-
-    // Resolved before the DEK is read or the Secure Enclave is used, so a
-    // bad --group fails fast and costs nothing. Without --group: owner-only
-    // (for a machine-scoped service, its RunnerGroup if it has one).
-    let group = try (args.groupName ?? (machine ? policy.runnerGroup(args.serviceName) : nil)).map(resolveKeyFileGroup)
+    let target = try args.keyFilePath.map {
+        try prepareWrapTarget(path: $0, args: args, service: service, machine: machine, policy: policy)
+    }
+    defer { target?.folder.close() }
 
     // `wrap` never checks for or creates a KEK. With no KEK for this service hkdfguard_wrap_dek fails with kekNotFound before
     // touching anything, which callWithWrappedBuffer reports as "run
     // provision first".
-    // The DEK exists in plaintext only inside this closure: withSuppliedDek
-    // zeroes every copy it made (raw input, decoded bytes) as soon as wrapDek
-    // returns the wrapped form -- before the file write and the --force
-    // secure overwrite below.
+    // The DEK or secret exists in plaintext only inside its closure:
+    // withSuppliedDek and withSuppliedSecret zero every copy they made (raw
+    // input, decoded bytes) as soon as the wrap returns the wrapped form --
+    // before the file write and the --force secure overwrite below.
     //
-    // An envelope's DEK is never in this tool's hands at all: the library
+    // One delivered sealed is never in this tool's hands at all: the library
     // checks the envelope, opens it and returns the wrapped form, and holds
-    // the delivery lock under `pending` until the key file is written
+    // the delivery lock under `pending` until the payload is out
     // (commit: the envelope is recorded as delivered) or is not (abandon:
     // it can be delivered again).
     var pending: Int64?
@@ -3092,17 +3359,23 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
         if let pending { _ = hkdfguardDeliveryAbandon(pending) }
     }
     let wrapped: [UInt8]
-    switch args.dekSource {
-    case .envelope(let source):
-        let bytes = try readEnvelope(source)
-        let opened = try wrapEnvelope(service: args.serviceName.lowercased(), envelope: bytes)
+    switch (args.dekSource, item) {
+    case (.envelope(let source), _):
+        let bytes = try readEnvelope(source, item)
+        let opened = try wrapEnvelope(service: service, item: item, envelope: bytes)
         pending = opened.handle
         wrapped = opened.payload
-    case .plaintext(let source):
+    case (.plaintext(let source), .dek):
         wrapped = try withSuppliedDek(source) { dek in
             machine
-                ? try wrapDekInSystemContext(service: args.serviceName.lowercased(), dek: dek)
+                ? try wrapDekInSystemContext(service: service, dek: dek)
                 : try wrapDek(service: args.serviceName, dek: dek)
+        }
+    case (.plaintext(let source), .secret(let name, let base64)):
+        wrapped = try withSuppliedSecret(source, item, base64: base64) { block in
+            machine
+                ? try wrapDekInSystemContext(service: service, dek: block, secretName: name)
+                : try wrapSecret(service: args.serviceName, name: name, block: block)
         }
     }
 
@@ -3111,7 +3384,7 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     // payload rather than from a separate hkdfguard_kek_fingerprint call,
     // so what is checked and printed is exactly what the file will say.
     guard wrapped.count >= fingerprintLength else {
-        throw CLIError("hkdfguard_wrap_dek returned \(wrapped.count) bytes, too short to carry a KEK fingerprint; nothing was written")
+        throw CLIError("\(item.function) returned \(wrapped.count) bytes, too short to carry a KEK fingerprint; nothing was written")
     }
     let usedFingerprint = Array(wrapped.prefix(fingerprintLength))
 
@@ -3121,7 +3394,7 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     // that was provisioned (swapped, re-provisioned, or a different mode),
     // and a payload sealed to it must not leave this process.
     if let expected = args.expectedFingerprint, usedFingerprint != expected {
-        throw CLIError("fingerprint mismatch for service \"\(args.serviceName)\": the KEK in the keychain is \(hexString(usedFingerprint)), not \(hexString(expected)); nothing was written -- the DEK was NOT committed to that key")
+        throw CLIError("fingerprint mismatch for service \"\(args.serviceName)\": the KEK in the keychain is \(hexString(usedFingerprint)), not \(hexString(expected)); nothing was written -- the \(item.noun) was NOT committed to that key")
     }
     // Without --fingerprint, a re-wrap is pinned to the KEK of the key file
     // it replaces. A different KEK under the same service name means the
@@ -3130,47 +3403,68 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
     // that item. Checked before anything is written, so the old file is
     // left intact. A deliberate change of KEK (re-provisioned after
     // `retire`) is confirmed by naming the new one with --fingerprint.
-    if args.expectedFingerprint == nil, let replaced = replacedFingerprint, usedFingerprint != replaced {
-        throw CLIError("fingerprint mismatch for service \"\(args.serviceName)\": the KEK in the keychain is \(hexString(usedFingerprint)), but \(args.keyFilePath) was wrapped under \(hexString(replaced)); nothing was written -- the DEK was NOT committed to that key. If the service's KEK was deliberately replaced, pass --fingerprint with the new KEK's value as printed by provision")
+    let replacedFingerprint = target?.replacedFingerprint
+    if args.expectedFingerprint == nil, let target, let replaced = replacedFingerprint, usedFingerprint != replaced {
+        throw CLIError("fingerprint mismatch for service \"\(args.serviceName)\": the KEK in the keychain is \(hexString(usedFingerprint)), but \(target.path) was wrapped under \(hexString(replaced)); nothing was written -- the \(item.noun) was NOT committed to that key. If the service's KEK was deliberately replaced, pass --fingerprint with the new KEK's value as printed by provision")
     }
 
     // A failure after the new file took the name still leaves the key
     // written: the envelope is committed all the same, and the failure
     // reported after (security review C2).
     var publishedWarning: PublishedWithWarning?
-    do {
-        try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: wrapped, force: args.force, group: group)
-    } catch let warning as PublishedWithWarning {
-        publishedWarning = warning
+    if let target {
+        do {
+            try writeWrappedKeyFile(target.folder, display: target.path, bytes: wrapped, force: args.force, group: target.group)
+        } catch let warning as PublishedWithWarning {
+            publishedWarning = warning
+        }
+    } else {
+        // The payload is the command's whole product: if it can't be
+        // printed, nothing was produced, and nothing is recorded.
+        let line = Array((Data(wrapped).base64EncodedString() + "\n").utf8)
+        try line.withUnsafeBufferPointer { try writeAll(fd: STDOUT_FILENO, bytes: $0, context: "standard output") }
     }
 
-    // The key file is in place: record the envelope as delivered, so it is
+    // The payload is out: record the envelope as delivered, so it is
     // refused if it arrives again.
+    let destination = target?.path ?? "standard output"
+    let delivered = item.isSecret ? "sealed secret" : "envelope"
     var committed = false
     if let handle = pending {
         pending = nil
         let rc = hkdfguardDeliveryCommit(handle)
         guard rc == HKDFGuardStatus.success.rawValue else {
-            throw CLIError("the wrapped key was written to \(spelledArgs.keyFilePath)\(publishedWarning.map { " (\($0))" } ?? ""), but the envelope could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
+            throw CLIError("the \(item.wrappedNoun) was written to \(destination)\(publishedWarning.map { " (\($0))" } ?? ""), but the \(delivered) could not be recorded as delivered, so it would be accepted again until it expires: \(deliveryError(rc))")
         }
         committed = true
     }
     if let publishedWarning {
-        throw CLIError(committed ? "\(publishedWarning); the envelope was recorded as delivered" : publishedWarning.description)
+        throw CLIError(committed ? "\(publishedWarning); the \(delivered) was recorded as delivered" : publishedWarning.description)
     }
 
+    // With --stdout, standard output carries the payload alone, so it can be
+    // captured as it is; everything else goes to standard error.
+    func report(_ line: String) {
+        if target == nil { writeStderr(line + "\n") } else { print(line) }
+    }
     // The Linux tool's wording for who can read it.
-    let access = group.map { "owner read/write + \($0.name) read-only" } ?? "owner read/write"
-    print("wrapped key written to \(spelledArgs.keyFilePath) (\(wrapped.count) bytes, \(access), service \"\(args.serviceName)\", \(machine ? "scope: machine" : "keychain: \(keychainModeName())"))")
+    let access = target?.group.map { "owner read/write + \($0.name) read-only" } ?? "owner read/write"
+    let scope = machine ? "scope: machine" : "keychain: \(keychainModeName())"
+    let whose = "service \"\(args.serviceName)\"\(item.secretName.map { ", secret \"\($0)\"" } ?? "")"
+    if let target {
+        report("\(item.wrappedNoun) written to \(target.path) (\(wrapped.count) bytes, \(access), \(whose), \(scope))")
+    } else {
+        report("protected secret printed as base64 (\(wrapped.count) bytes wrapped, \(whose), \(scope)). Store it where only those who deploy it can write: anyone who can replace it, and can wrap under this service's KEK, can substitute a secret they know")
+    }
     switch (args.expectedFingerprint, replacedFingerprint) {
     case (_?, let replaced?) where replaced != usedFingerprint:
-        print("fingerprint: \(hexString(usedFingerprint)) (confirmed; replaced a key file wrapped under \(hexString(replaced)))")
+        report("fingerprint: \(hexString(usedFingerprint)) (confirmed; replaced a key file wrapped under \(hexString(replaced)))")
     case (_?, _):
-        print("fingerprint: \(hexString(usedFingerprint)) (confirmed)")
+        report("fingerprint: \(hexString(usedFingerprint)) (confirmed)")
     case (nil, _?):
-        print("fingerprint: \(hexString(usedFingerprint)) (confirmed: same KEK as the key file it replaced)")
+        report("fingerprint: \(hexString(usedFingerprint)) (confirmed: same KEK as the key file it replaced)")
     case (nil, nil):
-        print("fingerprint: \(hexString(usedFingerprint)) -- confirm it matches the one recorded when this service was provisioned")
+        report("fingerprint: \(hexString(usedFingerprint)) -- confirm it matches the one recorded when this service was provisioned")
         // A machine KEK file is root's alone; a user-scoped keychain item
         // is not, so a first wrap there should name the KEK it expects.
         if !machine {
@@ -3179,6 +3473,79 @@ func runWrap(_ spelledArgs: WrapArgs) throws {
             writeStderr("warning: this wrap was not pinned to a KEK -- no --fingerprint, and no existing key file to compare with. In \(mode) keychain mode \(planters) could have created the service's KEK item before provision did; pass --fingerprint <value printed by provision> on the first wrap\n")
         }
     }
+}
+
+// Where a payload is to be written, checked before any secret is read.
+struct WrapTarget {
+    let folder: CheckedFolder
+    let path: String
+    /// The KEK of the key file `--force` is to replace, if there is one.
+    let replacedFingerprint: [UInt8]?
+    let group: (gid: gid_t, name: String)?
+}
+
+func prepareWrapTarget(path: String, args: WrapArgs, service: String, machine: Bool, policy: CLIPolicy) throws -> WrapTarget {
+    // The key file's folder must be a real folder with no symbolic link in
+    // it (openRealFolder), checked before any Secure Enclave or
+    // keychain work. It is held open, and every filesystem call below goes
+    // through it; messages name the path as the operator spelled it.
+    try refuseParentReferencesAsRoot(path)
+    let keyFolder = try openRealFolder(path, what: "--key-file-path")
+    var handedOver = false
+    defer { if !handedOver { keyFolder.close() } }
+    // hkdfguard's own folders first, so they are named as such even where
+    // a policy's KeyFileRoots would take them in; then the key file roots.
+    try refuseHkdfGuardOwnLocations(keyFolder, display: path, machineKeyFolder: policy.machineKeyFolder)
+    try requireKeyFileRoot(keyFolder, display: path, policy: policy)
+
+    // Fast, friendly pre-check: fail before ever touching the Secure
+    // Enclave/Keychain if the output path obviously already exists,
+    // rather than making the caller pay for a full wrap operation just to
+    // find out at the very end. writeWrappedKeyFile's O_EXCL is the actual
+    // correctness guarantee against the exists-then-create race; this is
+    // purely a fail-fast convenience on top of it.
+    if !args.force && keyFileNameIsTaken(keyFolder) { // a dangling symlink counts
+        throw CLIError("\(path) already exists; pass --force|-f to overwrite")
+    }
+    // Same fail-fast idea for --force: anything at the path that isn't a
+    // wrapped key -- a symlink, a non-regular file, some other file -- will
+    // be refused at the replacement anyway (writeWrappedKeyFile checks
+    // again, on the descriptor it then holds); refusing it here first means
+    // no Secure Enclave/keychain work is spent on a command that cannot
+    // complete. What is there is always a wrapped key, so its KEK is always
+    // the pin when --fingerprint isn't given (see the check in runWrap).
+    var replacedFingerprint: [UInt8]?
+    if args.force, let existing = try openReplaceableKeyFile(keyFolder, display: path, length: args.item.payloadLength) {
+        replacedFingerprint = existing.fingerprint
+        close(existing.fd)
+    }
+    // Root replacing a key file sealed to a KEK other than the one this wrap
+    // uses (or one that can't be read) is replacing some other service's
+    // key: a machine service's, say, with a user-scoped name on the command
+    // line. That takes the deployment role, as a machine-scoped wrap does,
+    // with --fingerprint or without, and before the DEK is read (security
+    // review 2026-12-18, M1). A machine-scoped wrap was checked in runWrap.
+    if geteuid() == 0, !machine, let replaced = replacedFingerprint {
+        let current = readKekFingerprint(service: service)
+        if current.status != HKDFGuardStatus.success.rawValue || current.fingerprint != replaced {
+            let ours = current.status == HKDFGuardStatus.success.rawValue
+                ? "service \"\(service)\"'s KEK \(hexString(current.fingerprint))"
+                : "a KEK of service \"\(service)\" (its KEK can't be read)"
+            do {
+                try requireAdminRole(.deployment, policy: policy, service: service, command: args.item.command)
+            } catch let refused as CLIError {
+                throw CLIError("\(path) was wrapped under KEK \(hexString(replaced)), not \(ours): replacing it as root takes the deployment role -- \(refused.description); nothing was changed")
+            }
+        }
+    }
+
+    // Resolved before the DEK is read or the Secure Enclave is used, so a
+    // bad --group fails fast and costs nothing. Without --group: owner-only
+    // (for a machine-scoped service, its RunnerGroup if it has one, whose
+    // daemons unwrap it).
+    let group = try (args.groupName ?? (machine ? policy.runnerGroup(args.serviceName) : nil)).map(resolveKeyFileGroup)
+    handedOver = true
+    return WrapTarget(folder: keyFolder, path: path, replacedFingerprint: replacedFingerprint, group: group)
 }
 
 // `rewrap` (docs/specs/aead-sessions-v1.md section 17.6): the key file's
@@ -3397,16 +3764,17 @@ func runRetireMachine(service: String, confirmation: RetireConfirmation, policy:
     }
 }
 
-// `wrap` under a machine KEK: the wrap itself runs in a one-off LaunchDaemon
-// job (only the system context can use the key), the DEK handed over
-// through a FIFO. The caller checked the deployment admin's role.
-func wrapDekInSystemContext(service: String, dek: UnsafeRawBufferPointer) throws -> [UInt8] {
-    let result = try runSystemJob(.wrap, service: service, dek: dek)
+// `wrap` or `protect` under a machine KEK: the wrap itself runs in a one-off
+// LaunchDaemon job (only the system context can use the key), the DEK -- or,
+// with `secretName`, the secret's block -- handed over through a FIFO. The
+// caller checked the deployment admin's role.
+func wrapDekInSystemContext(service: String, dek: UnsafeRawBufferPointer, secretName: String? = nil) throws -> [UInt8] {
+    let result = try runSystemJob(secretName == nil ? .wrap : .protect, service: service, dek: dek, secretName: secretName)
     guard result.status == HKDFGuardStatus.success.rawValue else {
         if result.status == HKDFGuardStatus.kekNotFound.rawValue {
             throw CLIError("no machine KEK exists for service \"\(service)\"; a security admin must run `sudo \(programName) provision --service-name \(service)` first")
         }
-        throw CLIError("hkdfguard_wrap_dek failed in the system job: \(describeStatus(result.status))")
+        throw CLIError("\(secretName == nil ? "hkdfguard_wrap_dek" : "hkdfguard_wrap_secret") failed in the system job: \(describeStatus(result.status))")
     }
     return result.payload
 }

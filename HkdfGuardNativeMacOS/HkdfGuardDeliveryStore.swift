@@ -410,11 +410,18 @@ final class DeliveryStateFolder: @unchecked Sendable {
         close(fd)
     }
 
-    private func stateName(_ service: String) -> String { "\(service).state" }
+    /// The state file of a service's DEKs, or of its secret `secret`
+    /// (docs/specs/secret-delivery-v1.md §5): each has its own, so a delivery
+    /// of one never bars another's. '@' is in no service name and no secret
+    /// name, so no two of them share a file.
+    static func stateName(_ service: String, secret: String?) -> String {
+        secret.map { "\(service)@\($0).state" } ?? "\(service).state"
+    }
 
-    /// The service's replay state; `.empty` when it has none.
-    func readState(service: String) -> Result<ReplayState, DeliveryStoreFailure> {
-        let name = stateName(service)
+    /// The replay state of the service's DEKs, or of its secret `secret`;
+    /// `.empty` when it has none.
+    func readState(service: String, secret: String? = nil) -> Result<ReplayState, DeliveryStoreFailure> {
+        let name = Self.stateName(service, secret: secret)
         let stateFd = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard stateFd >= 0 else {
             let code = errno
@@ -446,11 +453,11 @@ final class DeliveryStateFolder: @unchecked Sendable {
 
     /// Replaces the service's replay state: a temporary file in the same
     /// folder, flushed to storage, renamed over it, and the folder flushed.
-    func writeState(_ state: ReplayState, service: String) -> DeliveryStoreFailure? {
+    func writeState(_ state: ReplayState, service: String, secret: String? = nil) -> DeliveryStoreFailure? {
         guard let bytes = encodeReplayState(state) else {
             return DeliveryStoreFailure(status: .unexpectedOutputLength, detail: "the replay state could not be encoded")
         }
-        let name = stateName(service)
+        let name = Self.stateName(service, secret: secret)
         let temporary = ".\(name).\(getpid()).tmp"
         _ = unlinkat(fd, temporary, 0) // a leftover of this very process ID, from a run that died
         let tempFd = openat(fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -475,14 +482,55 @@ final class DeliveryStateFolder: @unchecked Sendable {
         return nil
     }
 
-    /// Removes the service's replay state. nil when it is gone, whether or
-    /// not it was there.
+    /// Removes the service's replay state: its DEKs' and each of its
+    /// secrets'. nil when all of it is gone, whether or not it was there; the
+    /// first failure otherwise, the rest still attempted.
     func removeState(service: String) -> DeliveryStoreFailure? {
-        let name = stateName(service)
-        guard unlinkat(fd, name, 0) == 0 || errno == ENOENT else {
-            return DeliveryStoreFailure(status: .fileIO, detail: "the replay state \(path)/\(name) can't be removed (\(errnoText(errno)))")
+        var first: DeliveryStoreFailure?
+        var names = [Self.stateName(service, secret: nil)]
+        if let secrets = secretStateNames(service: service) {
+            names += secrets
+        } else {
+            first = DeliveryStoreFailure(status: .fileIO, detail: "\(path) can't be listed (\(errnoText(errno))), so the replay state of the service's secrets, if any, was left in it")
         }
-        return nil
+        for name in names where unlinkat(fd, name, 0) != 0 && errno != ENOENT {
+            first = first ?? DeliveryStoreFailure(status: .fileIO, detail: "the replay state \(path)/\(name) can't be removed (\(errnoText(errno)))")
+        }
+        return first
+    }
+
+    /// The names in the folder that are the replay state of one of exactly
+    /// this service's secrets; nil, with `errno` set, when it can't be listed.
+    private func secretStateNames(service: String) -> [String]? {
+        // A descriptor of its own: closedir closes it, and reading moves it.
+        let listFd = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard listFd >= 0 else { return nil }
+        guard let directory = fdopendir(listFd) else {
+            let code = errno
+            close(listFd)
+            errno = code
+            return nil
+        }
+        defer {
+            let code = errno
+            closedir(directory)
+            errno = code
+        }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                return errno == 0 ? names : nil
+            }
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
+                String(decoding: raw.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            }
+            let (start, end) = ("\(service)@", ".state")
+            if name.hasPrefix(start), name.hasSuffix(end),
+               isValidSecretName(name.utf8.dropFirst(start.utf8.count).dropLast(end.utf8.count)) {
+                names.append(name)
+            }
+        }
     }
 }
 
@@ -582,7 +630,7 @@ func openDeliveryStateFolder(timeout: Double = deliveryLockTimeoutSeconds) -> Re
 
 // MARK: - The page a delivered DEK is held in (spec §7.2)
 
-/// One anonymous mapping for one delivery's DEK, with the session slab's
+/// One anonymous mapping for one delivery's DEK or secret, with the session slab's
 /// protections: locked into RAM, absent from a forked child, a guard page on
 /// each side, and wiped before it is unlocked and unmapped. Locking is
 /// required here whatever `SessionRequireLockedMemory` says: this page lives
@@ -628,6 +676,12 @@ final class DeliveryDekPage {
     /// The DEK's 32 bytes.
     var dek: UnsafeMutableRawBufferPointer {
         UnsafeMutableRawBufferPointer(start: base, count: hkdfguardDekLength)
+    }
+
+    /// Room for what a delivery of `kind` carries: the DEK, or a secret's
+    /// padded block.
+    func content(_ kind: PayloadKind) -> UnsafeMutableRawBufferPointer {
+        UnsafeMutableRawBufferPointer(start: base, count: kind.plaintextLength)
     }
 
     func wipe() {
