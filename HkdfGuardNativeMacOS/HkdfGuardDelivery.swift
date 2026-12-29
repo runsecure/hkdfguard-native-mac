@@ -406,8 +406,27 @@ func deliveryKeyShow(service: String, previous: Bool) -> Result<[UInt8], Deliver
 /// replay state of its DEKs and of each of its secrets. For `hkdfguard
 /// retire`, after the KEK is gone. The first failure is returned, and the rest
 /// is still attempted.
+///
+/// The delivery lock is held for all of it (spec §5.4), so a delivery in
+/// flight is recorded or abandoned first, and what it recorded goes too. If
+/// the lock can't be had, that is the failure returned, and the keys are
+/// removed all the same: with the KEK gone they open nothing, and there is no
+/// KEK left for a second `retire` to come back for them with.
 func deliveryRemoveService(service: String) -> DeliveryFailure? {
     var first: DeliveryFailure?
+    var folder: DeliveryStateFolder?
+    // The state folder is only opened, and so made, when it is already there:
+    // making a delivery key makes it, so without it there is no delivery to
+    // wait for and no state to remove.
+    var info = stat()
+    if let path = deliveryStateFolderPath(), lstat(path, &info) == 0 {
+        switch openDeliveryStateFolder() {
+        case .failure(let failure): first = DeliveryFailure(failure)
+        case .success(let opened): folder = opened
+        }
+    }
+    defer { withExtendedLifetime(folder) {} }
+
     let store = currentDeliveryKeyStore()
     for slot in DeliveryKeySlot.allCases {
         switch store.remove(service: service, slot: slot) {
@@ -419,19 +438,8 @@ func deliveryRemoveService(service: String) -> DeliveryFailure? {
             first = first ?? DeliveryFailure(.keychainWriteFailed, "removing the service's delivery key (keychain account \(slot.account)) from the keychain failed")
         }
     }
-    // The state folder is only opened, and so made, when it is already
-    // there: a user who never received an envelope has none.
-    var info = stat()
-    guard let path = deliveryStateFolderPath(), lstat(path, &info) == 0 else {
-        return first
-    }
-    switch openDeliveryStateFolder() {
-    case .failure(let failure):
+    if let failure = folder?.removeState(service: service) {
         first = first ?? DeliveryFailure(failure)
-    case .success(let folder):
-        if let failure = folder.removeState(service: service) {
-            first = first ?? DeliveryFailure(failure)
-        }
     }
     return first
 }
@@ -469,14 +477,18 @@ final class PendingDelivery: @unchecked Sendable {
     /// The wrapped payload: public bytes.
     let payload: Data
     fileprivate let folder: DeliveryStateFolder
-    fileprivate let state: ReplayState
+    /// The replay state that records this envelope: the one step 7 checked
+    /// would fit, computed with the clock as it was read then. Committing
+    /// writes exactly this and reads no clock again, so a clock that steps
+    /// back meanwhile can't make a delivered envelope impossible to record.
+    fileprivate let nextState: ReplayState
 
-    fileprivate init(service: String, envelope: DeliveryEnvelope, payload: Data, folder: DeliveryStateFolder, state: ReplayState) {
+    fileprivate init(service: String, envelope: DeliveryEnvelope, payload: Data, folder: DeliveryStateFolder, nextState: ReplayState) {
         self.service = service
         self.envelope = envelope
         self.payload = payload
         self.folder = folder
-        self.state = state
+        self.nextState = nextState
     }
 }
 
@@ -604,7 +616,7 @@ private func wrapEnvelopeUnderPolicy(
     case .failure(let failure): return .failure(DeliveryFailure(failure))
     case .success(let read): state = read
     }
-    guard state.floor <= now &+ skew else {
+    guard state.floor <= saturatingTime(now, plus: skew) else {
         return .failure(DeliveryFailure(
             .fileMalformed,
             "\(whose)'s replay state in \(folder.path) says one created at \(state.floor) was accepted, which is ahead of this Mac's clock (\(now)): check the clock and, if it is right, delete \(DeliveryStateFolder.stateName(service, secret: secretName)) there"))
@@ -612,6 +624,7 @@ private func wrapEnvelopeUnderPolicy(
     if case .replayed(let why) = state.verdict(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: now, whose: whose) {
         return .failure(DeliveryFailure(.envelopeReplayed, "the \(noun) was refused as a replay: \(why)"))
     }
+    let nextState = state.recording(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: now)
 
     // Step 8: decrypt. From here on the Secure Enclave is used.
     #if DEBUG || HKDFGUARD_FUZZING
@@ -686,7 +699,7 @@ private func wrapEnvelopeUnderPolicy(
             HKDFGuardStatus(rawValue: sealStatus) ?? .unexpectedOutputLength,
             "wrapping the \(content) under the service's KEK failed"))
     }
-    return .success(PendingDelivery(service: service, envelope: envelope, payload: payload, folder: folder, state: state))
+    return .success(PendingDelivery(service: service, envelope: envelope, payload: payload, folder: folder, nextState: nextState))
 }
 
 /// Step 8's cryptography: decapsulates the envelope's ciphertext, derives
@@ -735,9 +748,8 @@ private func decryptEnvelopeContent(_ envelope: DeliveryEnvelope, key: LoadedDel
 /// secret, is written. The lock is released when `pending` goes.
 func deliveryCommit(_ pending: PendingDelivery) -> DeliveryFailure? {
     let envelope = pending.envelope
-    let recorded = pending.state.recording(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: deliveryNow())
-    // Step 7 refused the envelope if recording it would not fit.
-    if let failure = pending.folder.writeState(recorded, service: pending.service, secret: envelope.secretName) {
+    // Step 7 refused the envelope if this state would not fit.
+    if let failure = pending.folder.writeState(pending.nextState, service: pending.service, secret: envelope.secretName) {
         auditOperationFailed(envelope.kind.op, service: pending.service, code: failure.status.rawValue)
         return DeliveryFailure(failure)
     }

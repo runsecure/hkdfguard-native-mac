@@ -38,7 +38,7 @@ In scope:
 
 Out of scope for v1:
 
-- any C function. The C ABI does not change (§3, R2);
+- any C function. Envelope delivery adds none (§3, R2);
 - any change to the wrapped-payload, key-file, KEK-item or machine-KEK-file format;
 - **machine-scoped services.** Envelope delivery is for user-scoped services, the ones
   an application running as a logged-in user can use. A machine-scoped service keeps
@@ -111,11 +111,15 @@ These are normative. Each is also a line of the definition of done.
 - **R1. The plaintext path is unchanged.** `wrap --dek-stdin` and `--dek-file` keep their
   flags, input rules, output, exit codes, messages, role checks and audit event (1002,
   which gains one field: §11).
-- **R2. The C ABI is unchanged.** No function is added to, removed from or altered in
-  `hkdfguard.h`, and `libhkdfguard.dylib` exports no new C symbol. The header gains only
-  the `#define`s of §10. `hkdfguard_machine_policy` reports what it reports today.
+- **R2. Envelope delivery adds nothing to the C ABI but codes.** It adds, removes and
+  alters no function in `hkdfguard.h`, and gives `libhkdfguard.dylib` no C symbol. The
+  header gains only the `#define`s of §10. `hkdfguard_machine_policy` reports what it
+  reports today. (The three functions for secrets, `hkdfguard_wrap_secret`,
+  `hkdfguard_unwrap_secret` and `hkdfguard_open_secret_file`, are not delivery's: they
+  wrap, unwrap and read a protected secret however it arrived. The dylib's exports are
+  listed in `HkdfGuardNativeMacOS/libhkdfguard.exports`.)
 - **R3. Same result either way.** A DEK from an envelope is wrapped by the same code,
-  into the same 125-byte payload, and written by the same `writeWrappedKeyFile`, as a
+  into the same 133-byte payload, and written by the same `writeWrappedKeyFile`, as a
   plaintext one.
 - **R4. One source per invocation.** `wrap` takes exactly one of `--dek-stdin`,
   `--dek-file`, `--dek-envelope-stdin`, `--dek-envelope-file`.
@@ -296,7 +300,9 @@ least `floor`. A missing file means nothing has been accepted. A file that exist
 not this is `FILE_MALFORMED`.
 
 `floor` is the latest, over every envelope accepted, of the earlier of its `created_at`
-and the Mac's clock when it was accepted. For a sender whose clock is right that is the
+and the Mac's clock when it was accepted: the one reading steps 6 and 7 of §7.1 use. The
+state to record is computed at step 7, and step 11 writes it as it is, without reading the
+clock again. For a sender whose clock is right that is the
 latest `created_at` accepted. `entries` holds every accepted envelope whose `created_at`
 is not before the floor: those the floor does not refuse by itself.
 
@@ -351,7 +357,11 @@ for that user:
 - `delivery-key create`, `rotate` and `retire`, for the whole call;
 - a wrap from an envelope, from before step 3 of §7.1 until the envelope is recorded or
   the attempt is abandoned;
-- the removal of a service's delivery keys by `hkdfguard retire`.
+- the removal of a service's delivery keys and replay state by `hkdfguard retire`, for all
+  of it. If the user has no delivery folder there is nothing to serialize with, and none
+  is made. If the lock cannot be taken, or the folder cannot be trusted, `retire` reports
+  it and removes the delivery keys all the same: the KEK is already gone, so they open
+  nothing, and there is no KEK left for a second `retire` to be run on.
 
 Waiting is bounded at 30 seconds, and a timeout fails the command with `FILE_IO` and a
 message naming the lock file. `delivery-key show` takes no lock.
@@ -666,6 +676,11 @@ hkdfguard delivery-key show   --service-name | -sn <name> (--public-key-out <pat
 - The path is checked before the key is made: its folder must exist and the name must
   be free. The public key file is written only after the key exists. If writing it
   fails, the key stays, and `show` returns it.
+- The file may be made in any folder the caller can write to, root included. That is
+  accepted, as on Linux: it is never a replacement, it is reached through no symbolic link
+  but macOS's own, and its contents are a public key the caller does not choose. A
+  `sudoers` rule that allows `delivery-key` should therefore fix the whole command line,
+  the path included.
 - `show` reveals the encapsulation key the service already has: the current one, or
   with `--previous` the one a rotation kept. It reads the policy and the one keychain
   item, and nothing else: no Secure Enclave, no KEK, no lock, no setup gate and no audit

@@ -2123,7 +2123,9 @@ and replay state with it.
 
 `--public-key-out` never replaces a file, and its folder is reached as
 `wrap` reaches a key file's: with no symbolic link on the way but macOS's
-own root-owned ones. The file is made 0644 within that folder.
+own root-owned ones. The file is made 0644 within that folder. Any folder the
+caller can write to will do, so a `sudoers` rule that allows `delivery-key`
+should fix the whole command line, the path included.
 
 Where things are kept: the delivery key is a Secure Enclave key whose
 handle is a keychain item beside the service's KEK (same service, accounts

@@ -682,6 +682,68 @@ struct HkdfGuardDeliveryFaultTests {
         #expect(fixture.deliver(sealed, now: Self.now, policy: policy) == .envelopeReplayed)
     }
 
+    /// The state recorded is the one step 7 checked would fit: a clock that
+    /// steps back between the check and the commit changes nothing. Computed
+    /// again with that clock, the floor would not have risen past the 255
+    /// entries here, and the envelope could not have been recorded.
+    @available(macOS 26.0, *)
+    @Test func aClockThatStepsBackBeforeTheCommitStillLeavesTheEnvelopeRecorded() throws {
+        let (fixture, sealer, policy) = try Self.world()
+        defer { Self.cleanUp(fixture) }
+        let service = fixture.service
+        let accepted = Self.now - 10
+        try fixture.writeState(ReplayState(floor: accepted, entries: (0..<replayStateMaxEntries).map {
+            .init(createdAt: accepted, envelopeID: [UInt8](repeating: UInt8($0), count: 16))
+        }))
+        let sealed = try sealer.seal(service: service, dek: Self.dek, createdAt: Self.now, expiresAt: Self.now + 60)
+        try fixture.run(now: Self.now, policy: policy) {
+            let pending = try deliveryWrapEnvelope(service: service, envelopeBytes: sealed).get()
+            DeliveryTestSeams.$now.withValue(accepted - 10) {
+                #expect(deliveryCommit(pending) == nil)
+            }
+        }
+        try fixture.run(now: Self.now, policy: policy) {
+            let state = try openDeliveryStateFolder().get().readState(service: service).get()
+            #expect(state.floor == Self.now)
+            #expect(state.entries.map(\.createdAt) == [Self.now])
+        }
+        #expect(fixture.deliver(sealed, now: Self.now, policy: policy) == .envelopeReplayed)
+    }
+
+    /// Removing a service holds the delivery lock while it removes the keys,
+    /// not only the state (spec §5.4). When the lock can't be had, that is
+    /// reported, and the keys are removed all the same.
+    @available(macOS 26.0, *)
+    @Test func removingAServiceHoldsTheDeliveryLockWhileItRemovesTheKeys() throws {
+        let (fixture, _, policy) = try Self.world()
+        defer { Self.cleanUp(fixture) }
+        let service = fixture.service
+        try fixture.writeState(ReplayState(floor: 5, entries: [.init(createdAt: 5, envelopeID: [UInt8](repeating: 1, count: 16))]))
+        let (removals, unlocked) = (CallCounter(), CallCounter())
+        fixture.store.setFaults(write: { _, _ in
+            _ = removals.next()
+            if case .success = openDeliveryStateFolder(timeout: 0) { _ = unlocked.next() }
+            return nil
+        })
+        fixture.run(now: Self.now, policy: policy) {
+            #expect(deliveryRemoveService(service: service) == nil)
+        }
+        #expect(removals.next() == DeliveryKeySlot.allCases.count + 1)
+        #expect(unlocked.next() == 1, "a delivery key was removed without the delivery lock")
+        #expect(fixture.store.load(service: service, slot: .current).isNotFound)
+        #expect(!FileManager.default.fileExists(atPath: fixture.statePath))
+
+        // A folder that can't be trusted: no lock, and the key goes anyway.
+        fixture.store.setFaults()
+        try fixture.install(try MLKEM1024.PrivateKey())
+        chmod(fixture.stateFolder, 0o755)
+        fixture.run(now: Self.now, policy: policy) {
+            #expect(deliveryRemoveService(service: service)?.status == .fileInsecure)
+        }
+        chmod(fixture.stateFolder, 0o700)
+        #expect(fixture.store.load(service: service, slot: .current).isNotFound)
+    }
+
     /// RequirePostQuantum refuses a P-256 KEK at step 9, as it does for a
     /// plaintext DEK. A P-256 KEK is always a Secure Enclave key.
     @available(macOS 26.0, *)

@@ -783,6 +783,8 @@ struct HkdfGuardDeliveryCheckTests {
         #expect(try deliver(created: now - 600, expires: now + 1_000_000) == .envelopeExpired)
         // The additions stop at the largest time instead of wrapping round.
         #expect(deliveryTimeProblem("envelope", createdAt: .max - 1, expiresAt: .max, now: .max - 1, skew: 300, maxAge: 600) == nil)
+        #expect(saturatingTime(.max - 1, plus: 300) == .max)
+        #expect(saturatingTime(1_000, plus: 300) == 1_300)
 
         // With no skew allowed, an envelope of this very second is accepted and the next second's is not.
         let strict = fixture.policy(pinned: [fingerprint], lifetime: 600, skew: 0)

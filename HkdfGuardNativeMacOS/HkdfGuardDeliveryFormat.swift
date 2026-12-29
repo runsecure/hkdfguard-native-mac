@@ -301,24 +301,26 @@ private func deliveryFields(_ bytes: [UInt8], service: [UInt8], secretName: Stri
 
 // MARK: - The time rule (docs/specs/secret-delivery-v1.md §6.1)
 
+/// `time` and `seconds` more, stopping at the largest time instead of
+/// wrapping round.
+func saturatingTime(_ time: UInt64, plus seconds: UInt64) -> UInt64 {
+    let (sum, overflow) = time.addingReportingOverflow(seconds)
+    return overflow ? .max : sum
+}
+
 /// Why a delivery is refused as ENVELOPE_EXPIRED at `now`, or nil: the one
 /// rule both kinds are held to. It must not come from the future by more than
 /// `skew` seconds, be past its sender's limit, or be of the age this Mac
 /// stops at (`maxAge`), in that order. A lifetime longer than `maxAge` is no
-/// reason to refuse by itself. The additions stop at the largest time instead
-/// of wrapping round.
+/// reason to refuse by itself. The additions saturate (`saturatingTime`).
 func deliveryTimeProblem(_ noun: String, createdAt: UInt64, expiresAt: UInt64, now: UInt64, skew: UInt64, maxAge: UInt64) -> String? {
-    func later(_ time: UInt64, by seconds: UInt64) -> UInt64 {
-        let (sum, overflow) = time.addingReportingOverflow(seconds)
-        return overflow ? .max : sum
-    }
-    if createdAt > later(now, by: skew) {
+    if createdAt > saturatingTime(now, plus: skew) {
         return "the \(noun) is not yet valid: it was created at \(createdAt), more than \(skew) seconds (DeliveryClockSkewSeconds) after this Mac's clock (\(now))"
     }
     if now >= expiresAt {
         return "the \(noun) has expired: it expired at \(expiresAt), as its sender's --expires-in set, and this Mac's clock is \(now)"
     }
-    if now >= later(createdAt, by: maxAge) {
+    if now >= saturatingTime(createdAt, plus: maxAge) {
         return "the \(noun) is too old: it was created \(now - createdAt) seconds ago, and this Mac accepts none of \(maxAge) seconds or more (DeliveryMaxEnvelopeLifetimeSeconds), whatever its own expiry; seal a new one"
     }
     return nil
