@@ -1,35 +1,58 @@
 # Signed, notarized release: runs build-release.sh (build-dist.sh, then
 # build-pkg.sh) on a GitHub-hosted Apple silicon runner and publishes
 #
-#   hkdfguard-native-macos-<version>-osx-arm64.pkg   (+ .sha256)
+#   hkdfguard-native-macos-<version>-osx-arm64.pkg
 #
-# to a GitHub Release.
+# to a GitHub Release, with the version's signed tag and its
+# release/<version> branch.
 #
-#   push a tag vX.Y.Z   tests, builds, signs, notarizes, and publishes the
-#                       Release. The tag must equal v<MARKETING_VERSION>,
-#                       point at a commit on main, and be signed by a key in
-#                       main's .github/release-signers.
-#   run by hand         the same build, to check the signing setup. Only from
-#                       a commit on main. The package never leaves the
-#                       runner: only a report of its signature, notarization
-#                       and checksum is uploaded (security review B3).
+# Started by hand, from main, never by pushing a tag:
 #
-# Two jobs (security review B4): `build` holds the signing secrets and may
-# only read the repository; `publish` holds no secret, and alone may write
-# the Release and its provenance attestation (B7).
+#   gh workflow run release.yml --ref main -f version=0.9.5
+#                       tests, builds, signs, notarizes, then creates the tag
+#                       and branch and publishes the Release. The version must
+#                       be MARKETING_VERSION, and not have a tag yet.
+#   gh workflow run release.yml --ref main
+#                       no version: a dry run. The same build, to check the
+#                       signing setup. The package never leaves the runner:
+#                       only a report of its signature, notarization and
+#                       checksum is uploaded (security review B3).
 #
-# The signing credentials are secrets of the `release` environment, never of
-# the repository, so only a job that names that environment can read them;
-# protect the environment with required reviewers and restrict it to v* tags
-# (see README.md, "Continuous integration"). Turn on immutable releases
-# (Settings > General > Releases) so a published Release's tag and package
-# can't be changed.
+# A pushed tag would run the tagged commit's own copy of this file, so whoever
+# pushed it would control every check here. Instead, both environments accept
+# only runs from main, and GitHub applies that before a job in them starts:
+# only the copy merged into main can sign or publish. See README.md, "Setting
+# up `release.yml`", for every setting this depends on.
+#
+# The jobs (security review B4: the one with the signing secrets can only read
+# the repository, and those that write to it hold no secret):
+#
+#   version         requires main, and the version the project is prepared for.
+#   test            ci.yml.
+#   build           in the `release` environment, which waits for approval and
+#                   holds the signing credentials as environment secrets: no
+#                   job outside it can read them. Builds, signs, notarizes.
+#   publish         in the `publish` environment: attests the package's
+#                   provenance (B7), then creates the signed tag and the
+#                   branch together (scripts/release-tag.sh).
+#   github-release  publishes the Release and release-record.json.
+#
+# There is one approval, before signing. A second one, before publishing, would
+# leave a signed, notarized package waiting where it can be downloaded without
+# being a release, which is what B3 rules out. To see the package's report
+# before releasing, do a dry run first.
+#
+# If a job fails, use "Re-run failed jobs" on the same run, never a new run
+# once the tag exists. See README.md, "If a release fails".
 name: Release
 
 on:
-  push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, without the v (0.9.5). Leave empty for a dry run, which publishes nothing."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -48,7 +71,44 @@ env:
   HKDFGUARD_APP_PROFILE: hkdfguard_app_profile
 
 jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Says early what the environments' deployment rules enforce. For a dry
+      # run too: whatever this workflow signs and notarizes installs like a
+      # release, so it is only ever built from main.
+      - name: Require main
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] \
+            || { echo "::error::Releases and dry runs run only from main; this run is on $GITHUB_REF. Run it with --ref main."; exit 1; }
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every tag, to refuse a version that has one
+          persist-credentials: false
+
+      # Empty for a dry run.
+      - name: Check the version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -z "$VERSION" ]; then
+            version="$(scripts/release-version.sh)"
+            echo "Dry run of $version: nothing will be published."
+          else
+            version="$(scripts/release-version.sh "$VERSION")"
+            echo "Releasing $version from $GITHUB_SHA."
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: version
     uses: ./.github/workflows/ci.yml
     # Only the token the tests need: never `secrets: inherit`.
     secrets:
@@ -56,7 +116,7 @@ jobs:
 
   build:
     name: Build, sign, notarize
-    needs: test
+    needs: [version, test]
     runs-on: macos-26
     timeout-minutes: 90
     environment: release
@@ -65,66 +125,14 @@ jobs:
     outputs:
       package: ${{ steps.pkg.outputs.name }}
       sha256: ${{ steps.pkg.outputs.sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }} # empty for a dry run
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-
-      - name: Check the tag
-        if: github.ref_type == 'tag'
-        run: |
-          versions="$(grep -o 'MARKETING_VERSION = [^;]*;' HkdfGuardNativeMacOS.xcodeproj/project.pbxproj \
-            | sed 's/MARKETING_VERSION = //; s/;//' | sort -u)"
-          [ "$(wc -l <<<"$versions" | tr -d ' ')" = 1 ] \
-            || { echo "::error::MARKETING_VERSION differs between targets: $(tr '\n' ' ' <<<"$versions")"; exit 1; }
-          [ "$GITHUB_REF_NAME" = "v$versions" ] \
-            || { echo "::error::tag $GITHUB_REF_NAME does not match MARKETING_VERSION $versions"; exit 1; }
-          # The language ports read the library's version from its Mach-O header (LC_ID_DYLIB
-          # current_version, i.e. DYLIB_CURRENT_VERSION) to refuse releases older than their
-          # minimum, so that header must carry the release version.
-          dylib_versions="$(grep -o 'DYLIB_CURRENT_VERSION = [^;]*;' HkdfGuardNativeMacOS.xcodeproj/project.pbxproj \
-            | sed 's/DYLIB_CURRENT_VERSION = //; s/;//' | sort -u)"
-          [ "$dylib_versions" = "$versions" ] \
-            || { echo "::error::DYLIB_CURRENT_VERSION ($(tr '\n' ' ' <<<"$dylib_versions")) must equal MARKETING_VERSION $versions"; exit 1; }
-
-      # Signed by a key main lists (security review B7). The tag is fetched
-      # again as itself: checkout can leave it as a plain ref without its
-      # signature. The allowed signers come from main, so a tag can't bring
-      # its own. main is named by its full ref, here and below: git takes the
-      # short origin/main for a tag of that name first, if someone pushed one.
-      - name: Check the tag's signature
-        if: github.ref_type == 'tag'
-        run: |
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag ] \
-            || { echo "::error::$GITHUB_REF_NAME is not an annotated, signed tag"; exit 1; }
-          git show refs/remotes/origin/main:.github/release-signers > "$RUNNER_TEMP/release-signers" \
-            || { echo "::error::main has no .github/release-signers"; exit 1; }
-          # git picks the verifier from the signature itself, not from gpg.format:
-          # OpenPGP's and X.509's are replaced with a program that always fails,
-          # so only an SSH signature is ever accepted.
-          git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
-            -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" \
-            verify-tag "$GITHUB_REF_NAME" \
-            || { echo "::error::$GITHUB_REF_NAME is not signed by a key in main's .github/release-signers"; exit 1; }
-          # verify-tag checks whatever tag object the ref points at, so bind
-          # it to this release: its "tag" header must name this tag, and it
-          # must resolve to the commit being built. Otherwise a new ref to an
-          # old release's signed tag object would pass and ship old code.
-          named="$(git cat-file tag "refs/tags/$GITHUB_REF_NAME" | sed -n '/^$/q; s/^tag //p')"
-          [ "$named" = "$GITHUB_REF_NAME" ] \
-            || { echo "::error::$GITHUB_REF_NAME points at the signed tag object for '$named', not for $GITHUB_REF_NAME"; exit 1; }
-          [ "$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$GITHUB_SHA" ] \
-            || { echo "::error::$GITHUB_REF_NAME does not resolve to the commit being built ($GITHUB_SHA)"; exit 1; }
-
-      # For a manual run as well as a tag: whatever this job signs and
-      # notarizes installs like a release, so it is only ever built from main.
-      - name: Check the commit is on main
-        run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main \
-            || { echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
 
       # A throwaway keychain, made the default and first in the search list,
       # so codesign, productbuild, xcodebuild and notarytool all find the
@@ -221,6 +229,8 @@ jobs:
         run: |
           pkg="$(ls dist/hkdfguard-native-macos-*-osx-arm64.pkg | grep -v -e '-UNSIGNED' | head -n 1)"
           [ -f "$pkg" ] && [ -f "$pkg.sha256" ] || { echo "::error::no signed package in dist/"; exit 1; }
+          [ -z "$RELEASE_VERSION" ] || [ "$(basename "$pkg")" = "hkdfguard-native-macos-$RELEASE_VERSION-osx-arm64.pkg" ] \
+            || { echo "::error::$pkg is not version $RELEASE_VERSION"; exit 1; }
           sha256="$(shasum -a 256 "$pkg" | awk '{print $1}')"
           grep -q "^$sha256 " "$pkg.sha256" || { echo "::error::$pkg does not match $pkg.sha256"; exit 1; }
           {
@@ -230,10 +240,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           cat "$pkg.sha256"
 
-      # A tag's package goes to the publish job, which checks it against the
-      # checksum above.
+      # A release's package goes to the jobs below, which take it by the
+      # artifact's id and check it against the checksum above.
       - name: Hand the package to the publish job
-        if: github.ref_type == 'tag'
+        id: upload
+        if: env.RELEASE_VERSION != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hkdfguard-native-macos-osx-arm64
@@ -241,11 +252,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # A manual run's package is real -- signed, notarized, with the current
+      # A dry run's package is real -- signed, notarized, with the current
       # version number -- but is not a release, so it stays on this runner:
       # only what it would have been is uploaded (security review B3).
       - name: Report the dry run
-        if: github.ref_type != 'tag'
+        if: env.RELEASE_VERSION == ''
         env:
           PKG: ${{ steps.pkg.outputs.path }}
         run: |
@@ -262,7 +273,7 @@ jobs:
           } > "$report"
           cat "$report"
       - name: Upload the dry-run report
-        if: github.ref_type != 'tag'
+        if: env.RELEASE_VERSION == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: DRY-RUN-report-${{ github.sha }}
@@ -281,72 +292,170 @@ jobs:
             rm -f "$PROVISIONING_PROFILE_PATH"
           fi
 
-  # No secret and no runner with signing material: it takes the package the
-  # build job made, checks it against the checksum that job computed,
-  # records its provenance, and publishes it.
+  # No secret and no runner with signing material. The environment is what the
+  # release app trusts (see README.md): only a run from main can enter it.
   publish:
-    name: Attest and publish
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
+    name: Attest and tag
+    needs: [version, build]
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+    environment: publish
     permissions:
-      contents: write     # the Release
-      id-token: write     # the Sigstore certificate for the attestation
+      contents: read      # checkout; the tag and branch use the release app's token
+      id-token: write     # Sigstore certificates and the release app (OIDC)
       attestations: write # storing the attestation
+    outputs:
+      tag-object: ${{ steps.tag.outputs.tag_object }}
+      branch: ${{ steps.tag.outputs.branch }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PACKAGE: ${{ needs.build.outputs.package }}
     steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # tags and history, for release-tag.sh
+          persist-credentials: false
+
       - name: Download the package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: hkdfguard-native-macos-osx-arm64
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
           path: package
 
       - name: Check the package
-        id: pkg
         env:
-          NAME: ${{ needs.build.outputs.package }}
           SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
-          [[ "$NAME" =~ ^hkdfguard-native-macos-[0-9]+\.[0-9]+\.[0-9]+-osx-arm64\.pkg$ ]] \
-            || { echo "::error::unexpected package name: $NAME"; exit 1; }
-          pkg="package/$NAME"
-          [ -f "$pkg" ] || { echo "::error::$NAME was not handed over"; exit 1; }
-          echo "$SHA256  $pkg" | sha256sum -c - \
-            || { echo "::error::$NAME is not the package the build job made"; exit 1; }
-          printf '%s  %s\n' "$SHA256" "$NAME" > "$pkg.sha256"
-          echo "path=$pkg" >> "$GITHUB_OUTPUT"
+          [ "$PACKAGE" = "hkdfguard-native-macos-$VERSION-osx-arm64.pkg" ] \
+            || { echo "::error::unexpected package name: $PACKAGE"; exit 1; }
+          [ "$(ls -A package)" = "$PACKAGE" ] || { echo "::error::expected $PACKAGE alone, got: $(ls -A package)"; exit 1; }
+          echo "$SHA256  package/$PACKAGE" | sha256sum --check --strict \
+            || { echo "::error::$PACKAGE is not the package the build job made"; exit 1; }
 
       # SLSA build provenance for the package, signed through Sigstore and
       # kept by GitHub. The command in the release notes below shows which
-      # workflow run, commit and tag made it (security review B7). It names
-      # this workflow and the tag: --repo alone would accept an attestation
-      # from any workflow on any branch.
+      # workflow run and commit made it (security review B7). It names this
+      # workflow and main: --repo alone would accept an attestation from any
+      # workflow on any branch.
       - name: Attest the package's provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: ${{ steps.pkg.outputs.path }}
+          subject-path: package/${{ needs.build.outputs.package }}
+
+      # Pinned by version and SHA-256. To update, take the new version's
+      # gitsign_<version>_linux_amd64 line from its release's checksums.txt.
+      - name: Get gitsign
+        env:
+          GITSIGN_VERSION: 0.18.0
+          GITSIGN_SHA256: 2bc625472a08fea3bb6a57982c7d8b4978d1032251d305ceef3bf2ded0ca4483
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitsign"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 -o "$RUNNER_TEMP/gitsign/gitsign" \
+            "https://github.com/sigstore/gitsign/releases/download/v$GITSIGN_VERSION/gitsign_${GITSIGN_VERSION}_linux_amd64"
+          echo "$GITSIGN_SHA256  $RUNNER_TEMP/gitsign/gitsign" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/gitsign/gitsign"
+          echo "$RUNNER_TEMP/gitsign" >> "$GITHUB_PATH"
+
+      # The only identity the v* tag ruleset lets create a tag. No key is
+      # stored: the app trusts this workflow, on main, in this environment.
+      # The token is for this repository's contents only, and is revoked when
+      # the job ends.
+      - name: Sign in as the release app
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          permission-contents: write
+
+      - name: Create the signed tag and the release branch
+        id: tag
+        env:
+          COMMIT: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          TOKEN: ${{ steps.app.outputs.token }}
+          APP: ${{ steps.app.outputs.app-slug }}
+        run: |
+          git config user.name "$APP[bot]"
+          git config user.email "$APP[bot]@users.noreply.github.com"
+          scripts/release-tag.sh
+
+  # The tag exists, so this needs no more than the repository's own token.
+  github-release:
+    name: Publish the Release
+    needs: [version, build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the Release
+      actions: read   # who approved this run, for the record
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PACKAGE: ${{ needs.build.outputs.package }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
+          path: package
+
+      - name: Check the package
+        run: |
+          [ "$PACKAGE" = "hkdfguard-native-macos-$VERSION-osx-arm64.pkg" ] \
+            || { echo "::error::unexpected package name: $PACKAGE"; exit 1; }
+          [ "$(ls -A package)" = "$PACKAGE" ] || { echo "::error::expected $PACKAGE alone, got: $(ls -A package)"; exit 1; }
+          echo "$SHA256  package/$PACKAGE" | sha256sum --check --strict \
+            || { echo "::error::$PACKAGE is not the package the build job made"; exit 1; }
+
+      - name: Write the release record
+        env:
+          COMMIT: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          TAG_OBJECT: ${{ needs.publish.outputs.tag-object }}
+          BRANCH: ${{ needs.publish.outputs.branch }}
+        run: |
+          APPROVALS="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals")"
+          export APPROVALS
+          scripts/release-record.sh > "$RUNNER_TEMP/release-record.json"
+          cat "$RUNNER_TEMP/release-record.json"
 
       # The checksum goes in the release notes -- outside the asset, so
       # replacing the package cannot also replace the value it is checked
       # against (see README.md, "Publishing a release").
+      # gh uploads to a draft and only then publishes it, as an immutable
+      # release needs. A failed attempt can leave that draft behind, so a
+      # re-run deletes it; a published release is never touched.
       - name: Publish the GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PKG: ${{ steps.pkg.outputs.path }}
         run: |
+          tag="v$VERSION"
           {
             echo "Install with the checks in the README's \"Installing\" section."
             echo
             echo "SHA-256 (verify with \`shasum -a 256 -c\`):"
             echo '```'
-            cat "$PKG.sha256"
+            echo "$SHA256  $PACKAGE"
             echo '```'
             echo
             echo "Built by GitHub Actions run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID from $GITHUB_SHA."
-            echo "Provenance: \`gh attestation verify $(basename "$PKG") --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF\`."
+            echo "Provenance: \`gh attestation verify $PACKAGE --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/heads/main --source-digest $GITHUB_SHA\`."
           } > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$GITHUB_REF_NAME" "$PKG" \
+          if draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [ "$draft" = true ] || { echo "::error::$tag already has a published GitHub Release."; exit 1; }
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$tag" "package/$PACKAGE" "$RUNNER_TEMP/release-record.json" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            --title "$GITHUB_REF_NAME" \
+            --title "$tag" \
             --notes-file "$RUNNER_TEMP/release-notes.md"

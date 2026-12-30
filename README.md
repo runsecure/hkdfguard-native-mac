@@ -2494,7 +2494,7 @@ job `macos-15`):
 | Workflow | Runs on | Does | Credentials |
 |---|---|---|---|
 | `ci.yml` | every push to `main`, every pull request, by hand, and as the first job of `release.yml` | the unhosted test suite and the shipped Release configurations, all ad-hoc signed; then, on macOS 15, those Release binaries run and the test suite | none |
-| `release.yml` | a pushed `vX.Y.Z` tag, or by hand | `ci.yml`, then `build-release.sh` — signed, notarized, stapled — and, for a tag, the GitHub Release | the `release` environment's secrets |
+| `release.yml` | by hand, from `main`: with a version to release it, without one for a dry run | `ci.yml`, then `build-release.sh` — signed, notarized, stapled — and, with a version, the signed tag, the `release/<version>` branch and the GitHub Release | the `release` environment's secrets |
 
 **macOS 15.** The library's deployment target is macOS 14, but ML-KEM is
 macOS 26 only. An ML-KEM API reached without an availability check would
@@ -2530,7 +2530,7 @@ that wraps or unwraps skips itself there (see [Tests](#tests)), and the
 hosted suite and `scripts/verify-machine-scope.sh` need a registered Mac,
 root and LaunchDaemons. A green CI run proves the build, the argument
 handling, the key file checks and the cross-platform ABI. It does not prove
-the cryptography. Before tagging a release, run the full suite on real
+the cryptography. Before starting a release, run the full suite on real
 Apple silicon:
 
 ```sh
@@ -2561,36 +2561,57 @@ checkout fails, the run shows a warning, and those tests skip themselves.
 ### Setting up `release.yml`
 
 The signing credentials are **environment** secrets, not repository
-secrets, so no other workflow or job can read them. Once, under
-*Settings > Environments*, create an environment named `release`:
+secrets, so no other workflow or job can read them. Set up once, in this
+order:
 
-- **Required reviewers:** the people who hold the Developer ID
-  certificates. Every run waits for one of them to approve it.
-- **Deployment branches and tags:** *Selected branches and tags*: the tag
-  pattern `v*`, and the branch `main` for manual dry runs.
+1. **`release` environment** (*Settings > Environments*), for signing:
+   - *Required reviewers*: you, as the holder of the Developer ID
+     certificates. Every run waits for approval here.
+   - *Deployment branches and tags*: *Selected branches and tags*, the
+     branch `main` only. Remove the tag pattern `v*` if it is there: with
+     it, an old commit's tag-triggered workflow could still sign.
+   - *Allow administrators to bypass configured protection rules*: off.
+2. **`publish` environment**, for the tag: the branch `main` only, no
+   administrator bypass, no secrets and **no required reviewers**. A run
+   gets here only after the approval above. A second approval would leave a
+   signed, notarized package waiting where it can be downloaded without
+   being a release; add a reviewer if you prefer that to a single approval.
+3. **Main ruleset** (*Settings > Rules > Rulesets*): require a pull request
+   and CI's status checks, block force pushes and deletion, and leave the
+   bypass list empty. The environments and the release app trust `main` and
+   the workflow file's *name*; this is what makes its contents reviewed.
+4. **Release app.** In the organization's settings (*Developer settings >
+   GitHub Apps*), register an app that can be installed only on this
+   account, with no webhook and one repository permission: *Contents*, read
+   and write. Give each repository its own app, and install this one only
+   here. Under *Credentials > Workload federation*, add a policy for this
+   repository, workflow file `.github/workflows/release.yml`, branch `main`,
+   event `workflow_dispatch`, and the extra claim `environment` = `publish`.
+   Set the repository variable `RELEASE_APP_CLIENT_ID` to its client ID.
+   Don't create a private key: the workflow signs in without one. (Workload
+   federation is in public preview, and needs the app to belong to an
+   organization.)
+5. **Tag rulesets** for `v*`, two of them: one that restricts creations,
+   with the release app alone on its bypass list, and one that restricts
+   updates and deletions and blocks force pushes, with an empty bypass list.
+   A bypass covers a whole ruleset, so with only one the app could also move
+   or delete a tag.
+6. **Release branch ruleset** for `release/**`: block force pushes and
+   deletion, with an empty bypass list.
+7. **Immutable releases** (*Settings > General > Releases*): on, so a
+   published Release's tag and files can't be changed or replaced.
 
-Then, under *Settings > Rules > Rulesets*, add a tag ruleset for `v*` that
-only administrators can bypass, so not everyone with write access can
-create a release tag. And under *Settings > General > Releases*, turn on
-**immutable releases**: once published, a Release's tag and package can't
-be changed or replaced.
+**With a sole maintainer**, GitHub doesn't let you approve your own pull
+requests, and nobody else can approve your releases. So leave the main
+ruleset's required approvals at 0, and *Prevent self-review* off. That
+still stops a mistake, a stray tag, an edited workflow that was never merged
+and a replaced package. It does not stop someone who takes over the
+maintainer's account, so protect that account with a passkey or hardware
+security key. When a second maintainer joins, require one approval and code
+owner review (`.github/CODEOWNERS`) on `main`, add them as a reviewer on
+`release`, and turn on *Prevent self-review*.
 
-Release tags must be **signed** by a key in `.github/release-signers` on
-`main` (git's `allowed_signers` format). The workflow reads that file from
-`main`, not from the tag's commit, and refuses a tag that is unsigned,
-lightweight, or signed by any other key. The signed tag must also name the
-tag that was pushed and point at the commit being built, so an older
-release's signed tag can't be reused. To sign with an SSH key, once:
-
-```sh
-git config gpg.format ssh
-git config user.signingkey ~/.ssh/id_ed25519.pub
-git config gpg.ssh.allowedSignersFile .github/release-signers  # so git tag -v checks it locally
-```
-
-Add or remove a release signer only in a reviewed commit to `main`.
-
-Its secrets:
+The `release` environment's secrets:
 
 | Secret | Value |
 |---|---|
@@ -2617,20 +2638,21 @@ makes the default for the job, and installs the provisioning profile. It
 stores the API key in that keychain as the `hkdfguard-notary` notarytool
 profile, runs `build-release.sh` with
 `HKDFGUARD_APP_PROFILE=hkdfguard_app_profile`, and deletes the keychain,
-key and profile whether or not the build succeeded. Run it by hand from `main`
-first: that run does everything except publish, so you can test the
-signing setup without making a release. The package it builds is signed and
+key and profile whether or not the build succeeded.
+
+Run it without a version first (`gh workflow run release.yml --ref main`):
+that dry run does everything except publish, so you can test the signing
+setup without making a release. The package it builds is signed and
 notarized like a release, so it never leaves the runner: the run uploads
 only `DRY-RUN-report-<commit>`, what `pkgutil`, `spctl` and `stapler` say
-about it, its checksum and its file list. The workflow refuses a manual run
-from a commit that is not on `main`.
+about it, its checksum and its file list. A dry run doesn't test the release
+app or the tag rulesets.
 
-The work is split in two jobs. `build` is the only one with the signing
-secrets, and its token can only read the repository; it imports the
-certificates with `-x`, so their private keys can sign but never be
-exported. `publish` has no secret: it takes the package from `build`,
-checks it against the checksum `build` computed, records a signed
-provenance attestation for it, and creates the Release.
+`build` is the only job with the signing secrets, and its token can only
+read the repository; it imports the certificates with `-x`, so their private
+keys can sign but never be exported. The jobs after it have no secret. Each
+takes the package by its artifact's id and checks it against the checksum
+`build` computed.
 
 ## Publishing a release
 
@@ -2638,7 +2660,7 @@ The only distribution is a signed, notarized **installer package** attached
 to a tagged GitHub Release. There are no zips, no NuGet package, and no
 install scripts: a Mac gets the library by installing the package, and
 nothing else puts it in place. Every machine trusts exactly one signed
-artifact, built by `release.yml` from a `vX.Y.Z` tag on `main`. The signing
+artifact, built by `release.yml` from `main`. The signing
 keys live only in the protected `release` environment (see
 [Setting up `release.yml`](#setting-up-releaseyml)).
 
@@ -2648,66 +2670,84 @@ build scripts on `main`, can ship code that every installed Mac trusts.
 Keep its reviewers to the people who hold the Developer ID certificates,
 and require reviews on `main`.
 
-To release, make sure `MARKETING_VERSION` in the Xcode project is the new
-version, run the full suite on real hardware (see
-[Continuous integration](#continuous-integration)), then push a signed tag:
+To release:
+
+1. In a pull request to `main`, set `MARKETING_VERSION` and
+   `DYLIB_CURRENT_VERSION` to the new version in every target of the Xcode
+   project. Merge it once CI passes.
+2. Run the full suite on real hardware, from that commit (see
+   [Continuous integration](#continuous-integration)).
+3. Start the workflow, on GitHub (*Actions > Release > Run workflow*) or
+   with:
+
+   ```sh
+   gh workflow run release.yml --ref main -f version=0.9.5
+   ```
+
+4. Approve the `release` environment when asked. Check the version and
+   commit first: once it is approved, the package is signed, notarized and
+   published without asking again.
+
+Never create the `v<version>` tag or the `release/<version>` branch by hand.
+The workflow refuses a version other than the project's, or one that already
+has a tag. After the build it attests the package's provenance, then creates
+the signed tag and the `release/<version>` branch, both on the released
+commit and in one push, so there is never one without the other. Last, it
+publishes the Release: the package, its SHA-256 in the release notes, and
+`release-record.json`, which names the commit, the tag, the branch, the
+package's SHA-256 and who approved the run.
+
+The `release/<version>` branch marks what was released, and is a place to
+prepare a fix for it. Releases themselves are only ever cut from `main`, so
+bring the fix there to publish it.
+
+Anyone can check where a package came from:
 
 ```sh
-git tag -s v0.9.4 -m v0.9.4   # must equal v<MARKETING_VERSION>
-git push origin v0.9.4
-```
-
-The workflow checks that the tag matches `MARKETING_VERSION`, is on `main`
-and is signed by a key in `main`'s `.github/release-signers`. After a
-reviewer approves, it builds, notarizes and publishes the Release, with the
-package's SHA-256 in the release notes and a build provenance attestation
-anyone can check:
-
-```sh
-gh attestation verify hkdfguard-native-macos-0.9.4-osx-arm64.pkg \
+gh attestation verify hkdfguard-native-macos-0.9.5-osx-arm64.pkg \
   --repo runsecure/hkdfguard-native-mac \
   --signer-workflow runsecure/hkdfguard-native-mac/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.9.4
+  --source-ref refs/heads/main
 ```
 
 Keep the last two options: with `--repo` alone, an attestation made by any
-workflow on any branch of the repository passes.
+workflow on any branch of the repository passes. Add `--source-digest
+<commit>` to pin the commit the version's tag points at. Versions up to
+0.9.4 were released from their tag: use `--source-ref refs/tags/v<version>`
+for those. A package built by hand has no attestation.
 
-It names the workflow run, commit and tag that built the package. A
-package built by hand (below) has no attestation.
-
-To build and publish one by hand instead (the workflow runs the same
-steps):
+The tag is signed by the release workflow's own identity, through Sigstore.
+GitHub may label it "Unverified", because it doesn't check Sigstore
+signatures. Check it with [gitsign](https://github.com/sigstore/gitsign):
 
 ```sh
-VERSION=v0.9.4   # must equal MARKETING_VERSION in the Xcode project
-
-HKDFGUARD_RELEASE=1 \
-HKDFGUARD_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-HKDFGUARD_NOTARY_PROFILE=hkdfguard-notary \
-./build-dist.sh
-
-HKDFGUARD_NOTARY_PROFILE=hkdfguard-notary ./build-pkg.sh
-PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
-
-# The checksum goes in the release notes -- outside the asset, so replacing
-# the package cannot also replace the value it is checked against.
-{
-  echo "Install with the checks in the README's \"Installing\" section."
-  echo
-  echo "SHA-256 (verify with \`shasum -a 256 -c\`):"
-  echo '```'
-  cat "dist/$PKG.sha256"
-  echo '```'
-} > dist/release-notes.md
-
-git tag -s "$VERSION" -m "$VERSION"   # signed, as release.yml requires
-git push origin "$VERSION"
-
-gh release create "$VERSION" "dist/$PKG" \
-  --title "$VERSION" \
-  --notes-file dist/release-notes.md
+gitsign verify-tag v0.9.5 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/runsecure/hkdfguard-native-mac/.github/workflows/release.yml@refs/heads/main
 ```
+
+### If a release fails
+
+Use *Re-run failed jobs* on the same run, within 7 days: that keeps the
+package already signed and approved, which GitHub stores for 7 days. A new
+run for the same version is refused once its tag exists.
+
+| Failed in | What exists | What to do |
+|---|---|---|
+| Check the version, tests, build | Nothing public | Re-run the failed jobs, or fix `main` and start a new run. |
+| Attest and tag, before the tag | Nothing published | The same. If GitHub refuses the tag because `main`'s workflows have changed since the run started, start a new run. |
+| Attest and tag, after the tag | The tag and the branch | Re-run the failed jobs. The tag and branch are checked and kept, never replaced. |
+| Publish the Release | The tag and the branch | Re-run the failed jobs. |
+
+If a tagged version can't be completed, leave its tag and release a new
+version.
+
+### Building one by hand
+
+`build-release.sh` runs the same build on a developer's Mac, with the
+certificates in its login keychain, and can install the result there
+(`--install`). Such a package is for testing: only the workflow can create a
+release's tag.
 
 `build-pkg.sh` refuses anything but a `HKDFGUARD_RELEASE=1` build. The
 package carries a Developer ID Installer signature and a stapled
@@ -2715,10 +2755,7 @@ notarization ticket, but nothing forces a machine to check them: Finder
 and MDM tools do, while `sudo installer -pkg` installs an unsigned or
 re-signed package without a word. That is why the
 [install commands](#installing) check the checksum, the signing Team and
-Gatekeeper's verdict themselves, and stop on any failure. Confirm the tag
-before pushing it or running `gh release create` — a release, unlike a
-local build, is visible and hard to fully retract once someone has pulled
-it.
+Gatekeeper's verdict themselves, and stop on any failure.
 
 ### The installer package: `build-pkg.sh`
 

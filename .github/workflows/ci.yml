@@ -13,7 +13,7 @@
 # mode in the plain xctest agent.
 #
 # What a hosted runner cannot cover -- run these on real Mac hardware before
-# tagging a release (see README.md, "Continuous integration"):
+# starting a release (see README.md, "Continuous integration"):
 #   - every test that needs the Secure Enclave: macOS VMs have none, so
 #     those tests skip themselves (`SecureEnclave.isAvailable`)
 #   - the hosted, data-protection suite (HkdfGuardNativeMacOSTests-Hosted),
@@ -40,6 +40,23 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 
 jobs:
+  # What release.yml relies on, and that every target is at one version.
+  release-scripts:
+    name: Test the release scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the release scripts
+        run: |
+          scripts/tests/release-tag.test.sh
+          scripts/tests/release-scripts.test.sh
+          scripts/release-version.sh
+
   test:
     name: Build and test (unsigned)
     runs-on: macos-26
