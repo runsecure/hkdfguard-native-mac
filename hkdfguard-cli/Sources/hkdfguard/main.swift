@@ -1343,6 +1343,20 @@ struct CLIError: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 
+/// What writeWrappedKeyFile may replace.
+enum KeyFileReplacement {
+    /// Nothing: the name must be free.
+    case nothing
+    /// `wrap --force`: what was at the path when the command looked, before
+    /// the secret was read -- the payload of the wrapped key there, or nil
+    /// for nothing. Its KEK pinned the wrap, and decided whether root needed
+    /// the deployment role; a file put there since has been through neither.
+    case force(checked: [UInt8]?)
+    /// `rewrap`: the payload that was re-wrapped. The new file also keeps
+    /// that file's owner, group and mode.
+    case rewrap([UInt8])
+}
+
 /// A failure of writeWrappedKeyFile *after* the new key file took the name:
 /// the file holds the new payload, and something after that (durability,
 /// the old contents' overwrite) failed. Callers treat the key as written --
@@ -2035,7 +2049,7 @@ func openRealFolder(_ path: String, what: String) throws -> CheckedFolder {
                 var parent = stat()
                 let rootOnly = st.st_uid == 0 && fstat(dirFd, &parent) == 0 && parent.st_uid == 0
                     && parent.st_mode & (S_IWGRP | S_IWOTH) == 0
-                    && !ownershipIgnored(dirFd) // there, everything looks root's to root
+                    && !onUntrustedVolume(dirFd) // there, "root's" proves nothing
                     // Nor an ACL on the link's folder letting anyone else
                     // add or remove entries, the link included: judged as
                     // rootControls judges folders, any allow entry refused.
@@ -2109,10 +2123,10 @@ func openDekFile(_ spelledPath: String, flag: String) throws -> Int32 {
         throw CLIError("\(flag) \(path) is not a regular file")
     }
     // On a volume mounted with ownership ignored (disk images, removable
-    // media) every file reports whoever asks as its owner, so the owner and
-    // mode checks below would prove nothing (security review C3).
-    guard !ownershipIgnored(fd) else {
-        throw CLIError("\(flag) \(path) is on a volume that ignores ownership (a disk image or removable media, say), where its owner and mode prove nothing; copy it to a local folder first")
+    // media), or by another user, the owner and mode checks below would
+    // prove nothing (security review C3).
+    guard !onUntrustedVolume(fd) else {
+        throw CLIError("\(flag) \(path) is on a volume that ignores ownership, or that another user mounted (a disk image or removable media, say), where its owner and mode prove nothing; copy it to a local folder first")
     }
     let euid = geteuid()
     guard st.st_uid == 0 || st.st_uid == euid else {
@@ -2816,15 +2830,16 @@ func flushFolder(_ folder: CheckedFolder) throws {
 // with ownership ignored (MNT_IGNORE_OWNERSHIP, the default for disk images
 // and removable media a user mounts), where the kernel reports every file
 // as owned by whoever asks -- by root, to root -- so "owned by root" proves
-// nothing about who controls it. Fails closed: a volume fstatfs can't
-// describe counts as one. The library's own checks refuse these volumes
-// the same way (`onVolumeIgnoringOwnership`).
-func ownershipIgnored(_ fd: Int32) -> Bool {
+// nothing about who controls it; or one mounted by someone other than root
+// or this user, who can have built it elsewhere with files owned by anyone.
+// Fails closed: a volume fstatfs can't describe counts as one. The library's
+// own checks refuse these volumes the same way (`onUntrustedVolume`).
+func onUntrustedVolume(_ fd: Int32) -> Bool {
     var fs = statfs()
     guard fstatfs(fd, &fs) == 0 else {
         return true
     }
-    return fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0
+    return fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0 || (fs.f_owner != 0 && fs.f_owner != geteuid())
 }
 
 // Whether the file open as `fd` has an access control list. Reading one
@@ -2904,10 +2919,11 @@ func renameIfNameIsFree(_ folder: CheckedFolder, from tempName: String, display 
 
 // Writes `bytes` to the key file at `path`, durably. The key file's name
 // either ends up holding the complete new payload, or is left exactly as
-// it was -- absent, or (with `force`) still the wrapped key it held.
+// it was -- absent, or (when replacing) still the wrapped key it held.
 //
-// 1. With `force`, the existing file is opened and confirmed to be a
-//    wrapped key (openReplaceableKeyFile) before anything is created.
+// 1. With `.force` or `.rewrap`, the existing file is opened and confirmed to
+//    be a wrapped key (openReplaceableKeyFile), and the one the command
+//    checked when it started, before anything is created.
 // 2. The payload is written to a new file under a random temporary name in
 //    the same checked folder (O_CREAT|O_EXCL, 0600), given its group and
 //    mode, stripped of any inherited ACL, and flushed to the storage device.
@@ -2936,21 +2952,40 @@ func renameIfNameIsFree(_ folder: CheckedFolder, from tempName: String, display 
 // A caller who isn't root can only give a group they belong to: the
 // kernel's rule, reported plainly.
 //
-// `rewrap` passes `replacing`: the payload it re-wrapped, which the file
-// must still hold when it is replaced (a file changed meanwhile -- a
-// concurrent `wrap --force` -- is left as it is, and nothing is written),
-// and the file is given that file's owner, group and mode in place of
-// `group`'s. Only root can give a file to another account.
-func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [UInt8], force: Bool, group: (gid: gid_t, name: String)?,
-                         replacing expected: [UInt8]? = nil) throws {
-    let replaced = force ? try openReplaceableKeyFile(folder, display: path, length: bytes.count) : nil
+// A file that is not the one the command checked (see KeyFileReplacement) --
+// a concurrent `wrap --force`'s, say, or one deployed while this command
+// waited for its secret -- is left as it is, and nothing is written. For
+// `rewrap` the new file is given the old one's owner, group and mode in place
+// of `group`'s. Only root can give a file to another account.
+//
+// Ctrl-C and the like are held back until it is done, so that no temporary
+// file is left in the folder.
+func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [UInt8], replacing: KeyFileReplacement,
+                         group: (gid: gid_t, name: String)?) throws {
+    let signals = HeldSignals()
+    defer { signals.release() }
+    let replaced: ReplaceableKeyFile?
+    if case .nothing = replacing {
+        replaced = nil
+    } else {
+        replaced = try openReplaceableKeyFile(folder, display: path, length: bytes.count)
+    }
     defer {
         if let replaced {
             close(replaced.fd)
         }
     }
     var keep: (uid: uid_t, gid: gid_t, mode: mode_t)?
-    if let expected {
+    var forced = false
+    switch replacing {
+    case .nothing:
+        break
+    case .force(let checked):
+        forced = true
+        guard replaced?.payload == checked else {
+            throw CLIError("\(path) \(checked == nil ? "appeared" : "changed") after this command checked it; nothing was written -- run the command again")
+        }
+    case .rewrap(let expected):
         var st = stat()
         guard let replaced, replaced.payload == expected, fstat(replaced.fd, &st) == 0 else {
             throw CLIError("\(path) changed while it was being re-wrapped; nothing was written -- run the command again")
@@ -3006,14 +3041,20 @@ func writeWrappedKeyFile(_ folder: CheckedFolder, display path: String, bytes: [
 
     guard let replaced else {
         guard try renameIfNameIsFree(folder, from: tempName, display: path) else {
-            throw CLIError(force
+            throw CLIError(forced
                 ? "\(path) appeared while the new key was being written; nothing was replaced -- run the command again"
                 : "\(path) already exists; pass --force|-f to overwrite")
         }
         do {
             try flushFolder(folder)
         } catch {
-            _ = unlinkIfStillSame(folder, fd: fd) // not durable: leave no file behind, as if nothing was written
+            // Not durable: leave no file behind, as if nothing was written.
+            // If it can't be taken back, the key is written after all, and
+            // the caller must treat it so (security review C2).
+            var made = stat()
+            guard unlinkIfStillSame(folder, fd: fd) || (fstat(fd, &made) == 0 && made.st_nlink == 0) else {
+                throw PublishedWithWarning("\(path) now holds the new wrapped key, but that could not be confirmed durable (\(error)), and the file could not be removed again")
+            }
             throw error
         }
         return
@@ -3411,10 +3452,17 @@ func runWrap(_ args: WrapArgs) throws {
     // A failure after the new file took the name still leaves the key
     // written: the envelope is committed all the same, and the failure
     // reported after (security review C2).
+    //
+    // Ctrl-C and the like are held back from here on, so that a key file
+    // that was written is also recorded. Not for a payload that is printed:
+    // whoever reads it may never do so.
+    let signals = target == nil ? nil : HeldSignals()
+    defer { signals?.release() }
     var publishedWarning: PublishedWithWarning?
     if let target {
         do {
-            try writeWrappedKeyFile(target.folder, display: target.path, bytes: wrapped, force: args.force, group: target.group)
+            try writeWrappedKeyFile(target.folder, display: target.path, bytes: wrapped,
+                                    replacing: args.force ? .force(checked: target.replacedPayload) : .nothing, group: target.group)
         } catch let warning as PublishedWithWarning {
             publishedWarning = warning
         }
@@ -3479,8 +3527,11 @@ func runWrap(_ args: WrapArgs) throws {
 struct WrapTarget {
     let folder: CheckedFolder
     let path: String
-    /// The KEK of the key file `--force` is to replace, if there is one.
-    let replacedFingerprint: [UInt8]?
+    /// The wrapped key `--force` is to replace, if there is one, as it was
+    /// when it was checked.
+    let replacedPayload: [UInt8]?
+    /// The KEK it was wrapped under.
+    var replacedFingerprint: [UInt8]? { replacedPayload.map { Array($0.prefix(fingerprintLength)) } }
     let group: (gid: gid_t, name: String)?
 }
 
@@ -3514,9 +3565,9 @@ func prepareWrapTarget(path: String, args: WrapArgs, service: String, machine: B
     // no Secure Enclave/keychain work is spent on a command that cannot
     // complete. What is there is always a wrapped key, so its KEK is always
     // the pin when --fingerprint isn't given (see the check in runWrap).
-    var replacedFingerprint: [UInt8]?
+    var replacedPayload: [UInt8]?
     if args.force, let existing = try openReplaceableKeyFile(keyFolder, display: path, length: args.item.payloadLength) {
-        replacedFingerprint = existing.fingerprint
+        replacedPayload = existing.payload
         close(existing.fd)
     }
     // Root replacing a key file sealed to a KEK other than the one this wrap
@@ -3525,7 +3576,7 @@ func prepareWrapTarget(path: String, args: WrapArgs, service: String, machine: B
     // line. That takes the deployment role, as a machine-scoped wrap does,
     // with --fingerprint or without, and before the DEK is read (security
     // review 2026-12-18, M1). A machine-scoped wrap was checked in runWrap.
-    if geteuid() == 0, !machine, let replaced = replacedFingerprint {
+    if geteuid() == 0, !machine, let replaced = replacedPayload.map({ Array($0.prefix(fingerprintLength)) }) {
         let current = readKekFingerprint(service: service)
         if current.status != HKDFGuardStatus.success.rawValue || current.fingerprint != replaced {
             let ours = current.status == HKDFGuardStatus.success.rawValue
@@ -3545,7 +3596,7 @@ func prepareWrapTarget(path: String, args: WrapArgs, service: String, machine: B
     // daemons unwrap it).
     let group = try (args.groupName ?? (machine ? policy.runnerGroup(args.serviceName) : nil)).map(resolveKeyFileGroup)
     handedOver = true
-    return WrapTarget(folder: keyFolder, path: path, replacedFingerprint: replacedFingerprint, group: group)
+    return WrapTarget(folder: keyFolder, path: path, replacedPayload: replacedPayload, group: group)
 }
 
 // `rewrap` (docs/specs/aead-sessions-v1.md section 17.6): the key file's
@@ -3625,9 +3676,12 @@ func runRewrap(_ args: RewrapArgs) throws {
     // 6. Replaced atomically, only if it still holds what was read, with
     // its owner and group, and its mode restricted to 0640 (owner read
     // always set); its old contents are then overwritten. 7. Event 1016
-    // only once the file is replaced, 2005 naming it otherwise.
+    // only once the file is replaced, 2005 naming it otherwise. Ctrl-C and
+    // the like are held back, so that a replaced file is also recorded.
+    let signals = HeldSignals()
+    defer { signals.release() }
     do {
-        try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: new, force: true, group: nil, replacing: old)
+        try writeWrappedKeyFile(keyFolder, display: args.keyFilePath, bytes: new, replacing: .rewrap(old), group: nil)
     } catch let warning as PublishedWithWarning {
         // Replaced, then something after failed: still a replacement (C2).
         _ = hkdfguardRewrapReplaced(service, old, new, args.keyFilePath)
@@ -3968,6 +4022,10 @@ func runDecrypt(_ args: DecryptArgs) throws {
     try validateServiceCharset(args.serviceName)
     guard !args.keyFilePath.utf8.contains(0) else {
         throw CLIError("--key-file-path must not contain a NUL byte")
+    }
+    let policy = try loadPolicy()
+    if policy.isMachineScoped(args.serviceName) {
+        try requireOwnSession(policy: policy, service: args.serviceName.lowercased())
     }
 
     let valueScratch = LockedScratch(byteCount: maxValueInputLength + 1, what: "the encrypted value")

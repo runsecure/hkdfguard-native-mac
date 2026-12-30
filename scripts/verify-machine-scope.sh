@@ -23,6 +23,9 @@
 #   - unwrap: works for a LaunchDaemon running as a RunnerGroup member
 #     (nobody); refused from this Terminal (root, via sudo) and for an
 #     account outside the group
+#   - decrypt and `__system-job`: refused for an admin behind `sudo` in a
+#     job outside every login session (cron's, say), imitated by a root
+#     LaunchDaemon with SUDO_UID set; decrypt not refused so without it
 #   - RequirePostQuantum (P-256 only): the KEK is reported as refused, can't
 #     be provisioned or wrap, and its payload doesn't unwrap -- but it can
 #     still be retired
@@ -284,6 +287,36 @@ PLIST
     cat "$out" 2>/dev/null || echo "(no output)"
 }
 
+# Runs the tool as root in a LaunchDaemon, outside every login session, and
+# prints what it said. With a <sudo uid>, SUDO_UID is set as `sudo` sets it:
+# what the tool sees when a cron job runs it through `sudo`.
+tool_daemon() { # tool_daemon <tag> <sudo uid, or ""> <tool arguments...>
+    local out="$STAGE/out/$1.txt" environment="" arguments="" argument
+    [[ -n "$2" ]] && environment="<key>EnvironmentVariables</key><dict><key>SUDO_UID</key><string>$2</string></dict>"
+    shift 2
+    for argument in "$@"; do arguments="$arguments<string>$argument</string>"; done
+    rm -f "$out"
+    ( set -o noclobber; umask 077; : > "$out" ) 2>/dev/null || { echo "(could not create $out)"; return; }
+    launchctl bootout system/$LABEL 2>/dev/null
+    cat > "$JOBPLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>$CLI</string>$arguments</array>
+$environment
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>$out</string>
+<key>StandardErrorPath</key><string>$out</string>
+</dict></plist>
+PLIST
+    chown root:wheel "$JOBPLIST"; chmod 0644 "$JOBPLIST"
+    launchctl bootstrap system "$JOBPLIST"
+    for _ in $(seq 1 40); do [[ -s "$out" ]] && break; sleep 0.25; done
+    launchctl bootout system/$LABEL 2>/dev/null; rm -f "$JOBPLIST"
+    [[ -s "$out" ]] && cat "$out" || echo "(no output)"
+}
+
 # When the runner-group daemon can't even open the key file (-33), show what
 # decides that: the file, the folders above it, and the account's groups.
 explain_open_denied() { # explain_open_denied <consumer output>
@@ -400,6 +433,17 @@ verify_suite() { # verify_suite <tag> <suite name> <suite byte> <KEK file format
     OUT=$(consumer_daemon "$SUDO_USER" "$tag-$SUDO_USER")
     echo "        $SUDO_USER daemon (not in the group): $OUT"
     if grep -q 'unwrap=0' <<<"$OUT"; then fail "an account outside the runner group unwrapped"; else pass "an account outside the runner group can't unwrap"; fi
+
+    # Security review 2026-12-30: `sudo` from a job outside every login
+    # session passes the library's session test, so the tool itself refuses
+    # to decrypt, or to act as the system job, for the admin behind it. The
+    # value is not a real one: a run that isn't refused fails on it instead.
+    OUT=$(tool_daemon "$tag-decrypt-sudo" "$SUDO_UID" decrypt -kf "$KEYFILE" -sn $SERVICE -alg aesgcm256 --purpose none --value AAAA)
+    expect "decrypt through sudo outside a login session is refused" "may decrypt with its key" "$OUT"
+    OUT=$(tool_daemon "$tag-decrypt-root" "" decrypt -kf "$KEYFILE" -sn $SERVICE -alg aesgcm256 --purpose none --value AAAA)
+    expect "root's own job gets past that, to the value" "value is not a valid encrypted value" "$OUT"
+    OUT=$(tool_daemon "$tag-job-sudo" "$SUDO_UID" __system-job "$HG/jobs/job.verify")
+    expect "and __system-job through sudo is refused" "never through sudo" "$OUT"
 
     if [[ "$tag" = p256 ]]; then
         echo "== $suite: RequirePostQuantum"

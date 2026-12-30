@@ -335,9 +335,9 @@ func auditRewrapNotReplaced(service: String, code: Int32, keyFile: [UInt8]) {
 func auditPlaintextKeyFile(path: [UInt8]) {
     auditEmit(
         .error, .plaintextKeyFile,
-        fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileUnprotectedKey.auditName)(\(HKDFGuardStatus.fileUnprotectedKey.rawValue)) path=\(auditQuote(path))",
-        message: "the file looks like an unwrapped DEK (32 raw bytes, or its base64 or hex), so it may be a plaintext key written to disk by mistake; none of its contents were returned. Treat that key as exposed: find out how the file was written, remove it, and re-mint the DEK"
-    )
+        fields: "op=\(AuditOp.openFile.rawValue) result=\(HKDFGuardStatus.fileUnprotectedKey.auditName)(\(HKDFGuardStatus.fileUnprotectedKey.rawValue))",
+        message: "the file looks like an unwrapped DEK (32 raw bytes, or its base64 or hex), so it may be a plaintext key written to disk by mistake; none of its contents were returned. Treat that key as exposed: find out how the file was written, remove it, and re-mint the DEK",
+        labelled: ("path", path))
 }
 
 /// `op` -- hkdfguard_open_file or hkdfguard_open_secret_file -- refused `path`
@@ -687,6 +687,21 @@ func auditEnvelopeWrapped(service: String, envelope: DeliveryEnvelope, payload: 
         .info, kind == .dek ? .dekWrappedFromEnvelope : .secretWrappedFromEnvelope,
         fields: "op=\(kind.op.rawValue) result=OK service=\(auditQuote(Array(service.utf8)))\(secret) delivery=envelope \(auditEnvelopeFields(envelope)) provider=\(auditProvider) kek_fingerprint=\(fingerprint) payload_sha256=\(auditHex(SHA256.hash(data: payload)))\(auditCreatedAt(payload))",
         message: kind == .dek ? "DEK wrapped from an envelope" : "secret wrapped from a sealed secret"
+    )
+}
+
+/// Event 2005 for a delivery whose payload is out but which could not be
+/// recorded as delivered: the DEK or secret is in use, and its envelope would
+/// be accepted again until it expires. In place of event 1015 or 1017, so it
+/// carries what they would have said about the envelope and the payload.
+func auditDeliveryNotRecorded(service: String, envelope: DeliveryEnvelope, payload: Data, code: Int32) {
+    let kind = envelope.kind
+    let result = HKDFGuardStatus(rawValue: code).map { "\($0.auditName)(\(code))" } ?? "\(code)"
+    let secret = envelope.secretName.map { " secret=\(auditQuote(Array($0.utf8)))" } ?? ""
+    auditEmit(
+        .error, .operationFailed,
+        fields: "op=\(kind.op.rawValue) result=\(result) service=\(auditQuote(Array(service.utf8)))\(secret) delivery=envelope \(auditEnvelopeFields(envelope)) kek_fingerprint=\(auditHex(payload.prefix(hkdfguardFingerprintLength))) payload_sha256=\(auditHex(SHA256.hash(data: payload)))",
+        message: "\(kind.op.rawValue) failed: the \(kind.content) was wrapped and its payload delivered, but the \(kind.noun) could not be recorded as delivered, so it would be accepted again until it expires"
     )
 }
 

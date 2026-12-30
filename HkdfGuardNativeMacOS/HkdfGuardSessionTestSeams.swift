@@ -47,10 +47,11 @@ enum RewrapTestSeam {
     @TaskLocal static var beforeSeal: (@Sendable () -> Void)?
 }
 
-/// Runs inside hkdfguard_unwrap_dek once the payload has opened, before its
-/// audit record is written: a test rewrites the caller's buffer here.
-enum UnwrapTestSeam {
-    @TaskLocal static var afterOpen: (@Sendable () -> Void)?
+/// Runs inside hkdfguard_wrap_dek, hkdfguard_generate_and_wrap_dek and
+/// hkdfguard_unwrap_dek once the work is done, before the audit record is
+/// written: a test rewrites the caller's buffers here.
+enum DekCallTestSeam {
+    @TaskLocal static var beforeRecord: (@Sendable () -> Void)?
 }
 
 /// The folders key files may be in (`currentKeyFileRoots`), for tests and

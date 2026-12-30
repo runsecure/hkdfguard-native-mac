@@ -246,6 +246,32 @@ func requireAdminRole(_ role: AdminRole, policy: CLIPolicy, service: String, com
     }
 }
 
+/// `decrypt` for a machine-scoped service: only for the service's own
+/// processes and for root itself, never for an admin behind `sudo`.
+///
+/// It reveals what the key protects, which neither role covers. The library
+/// refuses a login session, so `sudo hkdfguard decrypt` from Terminal or SSH
+/// fails there; but a job started outside one -- from cron, say -- that runs
+/// it through `sudo` passes that test, and would hand the plaintext to anyone
+/// whose sudoers rule lets them run this tool. So whoever is behind this
+/// process must be the account it runs as, or nobody (launchd's own).
+func requireOwnSession(policy: CLIPolicy, service: String) throws {
+    let owner = sessionOwner()
+    let refusal: String
+    switch owner {
+    case .root, .system:
+        return
+    case .user(let uid, _) where uid == geteuid():
+        return
+    case .user(_, let name):
+        refusal = "\(name) is running this through sudo"
+    case .unknown(let reason):
+        refusal = "can't tell who is behind this session -- \(reason)"
+    }
+    auditDecryptDenied(owner: owner, service: service)
+    throw CLIError("service \"\(service)\" is machine-scoped (policy \(policy.source ?? "?")): only the service's own processes, or root itself, may decrypt with its key -- \(refusal); nothing was decrypted")
+}
+
 // MARK: - Root's own code only
 
 /// Whether an access control list on `fd` could grant anyone anything: any
@@ -270,7 +296,7 @@ func aclAllowsAnything(_ fd: Int32) -> Bool {
 
 /// Whether `path` (absolute, with no `.` or `..`) and every folder above
 /// it are root's and writable by root alone, by mode and by ACL, on volumes
-/// that honor ownership (see `ownershipIgnored`). Walked
+/// whose owners can be trusted (see `onUntrustedVolume`). Walked
 /// down from "/", each step opened from the one before without following a
 /// symbolic link and judged through its descriptor, so what is checked is
 /// what is there: nothing can be swapped between a check and the next
@@ -290,7 +316,7 @@ func rootControls(_ path: String, privateFolder: Bool = false) -> Bool {
         // so "root's" proves nothing there: refused, as the library refuses
         // it.
         guard fstat(fd, &info) == 0, info.st_uid == 0, info.st_mode & (S_IWGRP | S_IWOTH) == 0,
-              !ownershipIgnored(fd) else {
+              !onUntrustedVolume(fd) else {
             return false
         }
         let type = info.st_mode & S_IFMT
@@ -457,6 +483,33 @@ private func prepareSystemJobsFolder() throws {
     }
 }
 
+/// The signals that end a command from outside -- Ctrl-C, Ctrl-\, a TERM, a
+/// closed terminal -- blocked from when this is made until `release`, which
+/// lets a pending one through with its usual effect. For work that must clean
+/// up after itself.
+struct HeldSignals {
+    private static let signals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+    private var previous = sigset_t()
+
+    init() {
+        var held = sigset_t()
+        sigemptyset(&held)
+        Self.signals.forEach { sigaddset(&held, $0) }
+        pthread_sigmask(SIG_BLOCK, &held, &previous)
+    }
+
+    var arePending: Bool {
+        var pending = sigset_t()
+        sigpending(&pending)
+        return Self.signals.contains { sigismember(&pending, $0) == 1 }
+    }
+
+    func release() {
+        var previous = previous
+        pthread_sigmask(SIG_SETMASK, &previous, nil)
+    }
+}
+
 private func launchctl(_ arguments: [String]) -> Int32 {
     var pid: pid_t = 0
     let argv = (["/bin/launchctl"] + arguments).map { strdup($0) } + [nil]
@@ -488,22 +541,14 @@ private func xmlEscaped(_ text: String) -> String {
 func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeRawBufferPointer? = nil, secretName: String? = nil) throws -> SystemJobResult {
     let executable = try rootOwnedSelf()
 
-    // Ctrl-C or a TERM while the job runs would end this process before the
-    // job is booted out and its folder removed (security review C7). Both
-    // are held back instead: the waits below notice them and give up, the
-    // cleanup runs, and only then is the mask restored and the signal
-    // delivered, with its usual effect. Declared first, so it runs last.
-    var held = sigset_t(), previous = sigset_t()
-    sigemptyset(&held)
-    sigaddset(&held, SIGINT)
-    sigaddset(&held, SIGTERM)
-    pthread_sigmask(SIG_BLOCK, &held, &previous)
-    defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
-    func interrupted() -> Bool {
-        var pending = sigset_t()
-        sigpending(&pending)
-        return sigismember(&pending, SIGINT) == 1 || sigismember(&pending, SIGTERM) == 1
-    }
+    // Ctrl-C, a TERM or a closed terminal while the job runs would end this
+    // process before the job is booted out and its folder removed (security
+    // review C7). They are held back instead: the waits below notice them
+    // and give up, the cleanup runs, and only then is the signal delivered.
+    // Declared first, so it runs last.
+    let signals = HeldSignals()
+    defer { signals.release() }
+    func interrupted() -> Bool { signals.arePending }
     let interruptedMessage = "interrupted; the system job was stopped and its folder removed"
 
     try prepareSystemJobsFolder()
@@ -624,6 +669,14 @@ func runSystemJobSide(folder: String) throws {
     // real job for the request and the DEK channel (security review C5).
     guard runningInSystemContext() else {
         throw CLIError("__system-job is internal to hkdfguard and runs only as the LaunchDaemon job it makes, never from a login session")
+    }
+    // Nor through `sudo` from a job outside every login session, cron's say:
+    // launchd's job has no admin behind it.
+    switch sessionOwner() {
+    case .root, .system:
+        break
+    case .user, .unknown:
+        throw CLIError("__system-job is internal to hkdfguard and runs only as the LaunchDaemon job it makes, never through sudo")
     }
     // Only a folder the CLI made in the jobs folder: root's alone, as is
     // every folder above it.
@@ -772,8 +825,8 @@ private func withMachineKeyFile<T>(policy: CLIPolicy, service: String, _ body: (
     }
     defer { close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0, !ownershipIgnored(fd) else {
-        throw CLIError("\(path) is not a root-owned regular file on a volume that honors ownership; nothing was deleted")
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0, !onUntrustedVolume(fd) else {
+        throw CLIError("\(path) is not a root-owned regular file on a volume root mounted with ownership honored; nothing was deleted")
     }
     return try body(folder, fd)
 }
@@ -970,6 +1023,13 @@ func auditKekRetired(service: String, fingerprint: [UInt8], scope: String) {
         ? "kek_fingerprint=none corrupt=1 actor=\"\(actor)\" uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) msg=\"corrupt KEK item retired (--corrupt): it could not be reconstructed into a key, so it has no fingerprint\""
         : "kek_fingerprint=\(hexString(fingerprint)) actor=\"\(actor)\" uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) msg=\"KEK retired: no DEK wrapped under it unwraps unless the KEK is restored from a backup or snapshot\""
     let line = "event=1004 op=retire result=OK service=\"\(service)\" provider=SECURE_ENCLAVE keychain=\(scope) \(what)"
+    auditLog.error("\(line, privacy: .public)")
+}
+
+/// Event 2008 for `decrypt` on a machine-scoped service by someone behind
+/// `sudo` (see `requireOwnSession`): no role allows it, so none is named.
+func auditDecryptDenied(owner: SessionOwner, service: String) {
+    let line = "event=2008 op=decrypt result=ROLE_DENIED reason=NOT_THE_SERVICE service=\"\(auditField(service))\" actor=\"\(auditField(owner.actor))\" uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) msg=\"refused: only a machine-scoped service's own processes, or root itself, may decrypt with its key\""
     auditLog.error("\(line, privacy: .public)")
 }
 

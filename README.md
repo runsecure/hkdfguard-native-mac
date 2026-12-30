@@ -390,7 +390,7 @@ Console.app shows the same records live.
 | 2005 | fault | `PROVIDER_UNAVAILABLE`, `CRYPTO_ERROR`, `INTERNAL_ERROR`, or one of the macOS refinements of `PROVIDER_ERROR` (-96..-100). |
 | 2006 | fault | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
 | 2007 | warning | A process made more than 10 `hkdfguard_create_kek` / `hkdfguard_kek_exists` / `hkdfguard_kek_fingerprint` calls (each held to at least 1000 ms; see [Concurrency](#concurrency)). Logged once per process. |
-| 2008 | error | The CLI refused `provision`, `retire` or `wrap` on a machine-scoped service because the admin behind `sudo` is not in the role's group, or can't be identified (written by the CLI, category `audit`); names the command, service, role, group and admin. macOS only. |
+| 2008 | error | The CLI refused `provision`, `retire` or `wrap` on a machine-scoped service because the admin behind `sudo` is not in the role's group, or can't be identified (written by the CLI, category `audit`); names the command, service, role, group and admin. Also written, with `reason=NOT_THE_SERVICE` and no role, when it refused `decrypt` on one through `sudo`. macOS only. |
 | 1008 | default | An encrypt/decrypt session was opened (see [Encrypt and decrypt](#encrypt-and-decrypt)): `key_file` (or `key_source=payload` for a [wrapped-key session](#encrypting-with-a-wrapped-key)), `kek_fingerprint`, `payload_sha256`, `dek_created_at`, `refresh_seconds`, `max_refresh_failures`, `idle_seconds`, `memory_protection`. |
 | 1009 | default | A suspended session's refresh succeeded; `failures` before it. |
 | 1010 | error | A session was opened fail-open (`SessionMaxRefreshFailures` 0): its keys outlive a revoked KEK. Fields as 1008. |
@@ -542,7 +542,10 @@ reach `out` only on success; on any failure the whole declared capacity of
 - **Volumes.** A file or folder on a volume mounted with ownership ignored
   (`noowners`, the default for disk images and removable media a user
   mounts) is `fileInsecure` (-39): there every item reports whoever asks as
-  its owner, so the owner checks above would prove nothing. A folder the `admin` group
+  its owner, so the owner checks above would prove nothing. So is one on a
+  volume mounted by anyone but root or this user, ownership honored or not:
+  whoever mounted it can have built it elsewhere, with files owned by anyone
+  they chose. Volumes macOS mounts at startup are root's. A folder the `admin` group
   can write, such as `/Applications`, is refused: every administrator could
   replace the key there without root. Keep key files in a folder per
   service under `/Library/Application Support/HkdfGuard/keys` (`0755`,
@@ -560,8 +563,8 @@ reach `out` only on success; on any failure the whole declared capacity of
   (see **Replay**). So the path is opened one component at a time, and a
   link is followed only if it is owned by this user or root, no ACL lets
   anyone else delete or change it, and the folder holding it passes the
-  folder checks above (a sticky folder is excused, since others cannot
-  remove or replace this user's link there). Otherwise the open fails
+  folder checks above, as the key file's own folder must (so not a sticky
+  folder: anyone can hard-link a root-owned link into one). Otherwise the open fails
   with `fileInsecure` (-39). A `current -> releases/41` link in a
   group-writable `/opt/app` is refused; the root-owned system links
   (`/tmp`, `/var`, `/etc`) pass. At most 32 links are followed.
@@ -631,7 +634,7 @@ CLI prints, and the audit trail records, for
 | `-36` | `ERR_FILE_TOO_LONG` | `fileTooLong` | more than 133 bytes |
 | `-37` | `ERR_FILE_PLAINTEXT_KEY` | `fileUnprotectedKey` | the file appears to hold a bare, unwrapped DEK (any 32-byte value as raw/base64/hex matches). **Treat the key as exposed** and rotate it |
 | `-38` | `ERR_FILE_MALFORMED` | `fileMalformed` | 133 bytes, but the fingerprint is all zeros |
-| `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed), or a path through a link to a folder that someone else could retarget; owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file is directly in), or has an ACL letting someone else add or remove entries |
+| `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed), or a path through a link to a folder that someone else could retarget; owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership, or that someone other than this user or root mounted; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file, or a link in the path, is directly in), or has an ACL letting someone else add or remove entries |
 | `-40` | `ERR_FILE_OUTSIDE_ROOTS` | `fileOutsideRoots` | the file's folder (links followed) is not one of the folders key files may be in, nor beneath one: the policy's `KeyFileRoots`, by default `/Library/Application Support/HkdfGuard/keys`, and `~/.hkdfguard` in development mode. It was not opened (see [Where key files may be](#where-key-files-may-be)) |
 | `-96` | `ERR_MAC_ACCESS_CONTROL_CREATION_FAILED` | `accessControlCreationFailed` | refines `ERR_PROVIDER_ERROR` (-4) |
 | `-97` | `ERR_MAC_KEY_GENERATION_FAILED` | `keyGenerationFailed` | the enclave refused to generate a key; refines -4 |
@@ -753,7 +756,9 @@ passed, so two spellings of one file are two sessions: use one spelling.
 A relative path's session is also its working directory's (its device and
 inode, from one `stat(".")` per call): the same spelling after a `chdir`
 names another file, and finds another session, never the DEK of the file
-it named before.
+it named before. The key file is read only from that directory: a `chdir` on
+another thread during the first call fails it with `fileIO` (`-34`), and a
+refresh made while the process is in another directory is a failed refresh.
 Threads that make the first call at once wait for one reveal, and a failed
 first call caches nothing. That wait has no time limit: the waiting threads
 return when the reveal does, with its result. A reveal that blocks -- in
@@ -1918,7 +1923,8 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
     control list is refused too, whatever its mode bits: an ACL can grant
     read to anyone. So is a file whose ACL can't be read at all, and a file
     on a volume mounted with ownership ignored (a disk image or removable
-    media), where every file reports whoever asks as its owner.
+    media), where every file reports whoever asks as its owner, or on one
+    mounted by another user.
   - *No symbolic link above a path (same as the Linux tool).* Neither
     `--key-file-path` nor `--dek-file` may be reached through a symlinked
     folder: whoever could plant one where the operator writes could redirect
@@ -2202,7 +2208,11 @@ Everything above holds for it, with these differences:
 `decrypt` decrypts one value, as `hkdfguard_encrypt` or a port writes it,
 and prints the plaintext. It calls `hkdfguard_decrypt` like any
 application, so it needs only what the application needs: to read the key
-file and use the service's KEK, with no admin role. Its audit trail is the
+file and use the service's KEK, with no admin role. For a machine-scoped
+service that means the service's own processes, or root itself: an admin
+running it through `sudo` is refused whatever their role (event 2008),
+including from cron, where there is no login session for the library to
+refuse. Its audit trail is the
 library's: event 1008 with the CLI as `exe`, and 2011 on an authentication
 failure. Like the other commands it hardens itself before it parses
 anything.

@@ -2550,6 +2550,38 @@ struct HkdfGuardCommandLineToolTests {
         #expect(embedded == swappedFingerprint)
     }
 
+    /// Security review M1: `wrap --force` checks what it will replace (whose
+    /// KEK pins the wrap, and decides whether root needs a role) before it
+    /// reads the DEK. A key file put there while it waits for the DEK has
+    /// been through neither, and is left alone.
+    @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
+    func cliForceLeavesAKeyFileThatAppearedWhileItWaitedForTheDek() async throws {
+        let service = "com.hkdfguard.tests.cli.wrap.force.late"
+        defer { Self.deleteKEK(service: service) }
+        try Self.provision(service: service)
+        let folder = try Self.makeTempFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let (deployed, late) = (folder + "/deployed.key", folder + "/late.key")
+        let first = try Self.runCLI(["wrap", "-kf", deployed, "-sn", service, "--dek-stdin"], stdin: Self.base64Stdin(Self.randomDEK()))
+        try #require(first.exitCode == 0, "\(first.stderr)")
+
+        let dek = Pipe()
+        let waiting = Task.detached {
+            try Self.runCLI(["wrap", "-kf", late, "-sn", service, "--dek-stdin", "--force"], stdinHandle: dek.fileHandleForReading)
+        }
+        // Long enough for the command to look at the path and reach its read.
+        try await Task.sleep(for: .seconds(3))
+        try FileManager.default.moveItem(atPath: deployed, toPath: late)
+        let existing = try Data(contentsOf: URL(fileURLWithPath: late))
+        dek.fileHandleForWriting.write(Self.base64Stdin(Self.randomDEK()))
+        try dek.fileHandleForWriting.close()
+        let result = try await waiting.value
+        #expect(result.exitCode == 1)
+        #expect(result.stderr.contains("appeared after this command checked it"), "stderr: \(result.stderr)")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: late)) == existing, "the file is left intact")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == ["late.key"], "a temporary file was left behind")
+    }
+
     @Test(.enabled(if: cliCanProvision, cliCanProvisionComment))
     func cliWrapWithTheWrongFingerprintWritesNothing() throws {
         let service = "com.hkdfguard.tests.cli.wrap.fingerprint.mismatch"

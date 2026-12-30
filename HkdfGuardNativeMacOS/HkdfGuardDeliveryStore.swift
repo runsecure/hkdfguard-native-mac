@@ -469,6 +469,13 @@ final class DeliveryStateFolder: @unchecked Sendable {
             close(tempFd)
             if !written { _ = unlinkat(fd, temporary, 0) }
         }
+        // A folder with an inheritable access control entry passes it to the
+        // new file, whatever its mode, and `readState` refuses a state with
+        // one: every later delivery would fail until the state was deleted,
+        // and replay protection with it. So it is taken off here.
+        guard removeACL(fd: tempFd) else {
+            return DeliveryStoreFailure(status: .fileIO, detail: "the replay state can't be written in \(path): it inherited an access control list from the folder that could not be removed (chmod -N removes the folder's)")
+        }
         // The mode is set on the descriptor, whatever the umask; the file is
         // flushed to storage and renamed over the old state, and the folder
         // is flushed. Until the rename, a failure leaves the old state.
@@ -532,6 +539,18 @@ final class DeliveryStateFolder: @unchecked Sendable {
             }
         }
     }
+}
+
+/// Removes the access control list of the file open as `fd`, if it has one:
+/// true once it grants nothing, which the re-read decides whatever the write
+/// said.
+private func removeACL(fd: Int32) -> Bool {
+    guard aclGrantsAnything(fd: fd) else { return true }
+    if let empty = acl_init(0) {
+        defer { acl_free(UnsafeMutableRawPointer(empty)) }
+        _ = acl_set_fd(fd, empty)
+    }
+    return !aclGrantsAnything(fd: fd)
 }
 
 /// Writes all of `bytes` to `fd`; false, with `errno` set, when it can't.

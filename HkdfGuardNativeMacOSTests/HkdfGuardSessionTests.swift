@@ -1110,12 +1110,12 @@ final class HkdfGuardSessionTests {
         Self.refreshRound(60)
         #expect(session.refreshNs == 10 * nanosecondsPerSecond)
         #expect(session.maxFailures == 1)
-        // The new R schedules from the next attempt on (as on Linux): the one
-        // already due at the old R runs first.
+        // The new R schedules the very next attempt: at the old one, 60 s
+        // away, the session would have expired under the new R x (F + 1).
         SessionTestSeams.failWith = HKDFGuardStatus.kekNotFound.rawValue
-        Self.refreshRound(10)
+        Self.refreshRound(9)
         #expect(session.failureState.failures == 0, "an attempt ran before its due time")
-        Self.refreshRound(50)
+        Self.refreshRound(1)
         #expect(session.status == .suspended, "F = 1 reached at once")
         SessionTestSeams.failWith = 0
         Self.refreshRound(10)

@@ -629,6 +629,13 @@ int hkdfguard_wrap_dek(
 // left in `out` -- as on Linux. (With a NULL `out_len` there is no declared
 // capacity, so nothing is written.)
 //
+// `out` may be the same buffer as `wrapped` (or overlap it): `wrapped` is read
+// in full before anything is written to `out`. But every failure zeroes `out`,
+// so an in-place unwrap that fails -- for a reason that will pass, too: the
+// keychain locked, the Secure Enclave briefly unavailable -- has wiped the
+// payload. Unwrap in place only from a copy, or where the payload can be read
+// again.
+//
 // DEK age: when the policy sets PayloadMaxAgeSeconds, a DEK whose payload
 // says it was created (dek_created_at) longer ago than that returns
 // HKDFGUARD_ERR_PAYLOAD_EXPIRED, after the payload authenticates and before
@@ -746,7 +753,8 @@ int hkdfguard_wrap_secret(
 // HKDFGUARD_ERR_PAYLOAD_MALFORMED.
 //
 // wrapped, wrapped_len: the payload.
-// out:           receives the secret. May be the same buffer as `wrapped`.
+// out:           receives the secret. May be the same buffer as `wrapped`, but
+//                any failure then wipes the payload: see hkdfguard_unwrap_dek.
 // out_len:       in: capacity of `out`, at least HKDFGUARD_SECRET_MAX_LEN
 //                (256): the secret's length isn't known until it is
 //                decrypted. A smaller one is HKDFGUARD_ERR_BUFFER_TOO_SMALL
@@ -784,7 +792,8 @@ int hkdfguard_unwrap_secret(
 // to add or remove entries in one of those folders (deny entries, and
 // entries granting only reading, are fine); or the file or a folder on a
 // volume mounted with ownership ignored (disk images and removable media),
-// where owner checks prove nothing. The folders are walked by descriptor
+// or mounted by anyone but root or this user, where owner checks prove
+// nothing. The folders are walked by descriptor
 // through "..", not by re-reading the path. A folder the admin group can write, such as
 // /Applications, is refused. A root-owned file deployed by an administrator must
 // still be readable by the caller -- 0644, or 0640 with a shared group --
@@ -792,8 +801,9 @@ int hkdfguard_unwrap_secret(
 // symbolic link as its last component is refused (HKDFGUARD_ERR_FILE_UNTRUSTED), not followed.
 // A symlink in a directory component is followed only if it is owned by
 // root or this user, no ACL lets anyone else change it, and the folder
-// holding it passes the folder checks above (sticky excused);
-// otherwise HKDFGUARD_ERR_FILE_UNTRUSTED. /etc, /tmp and /var pass. A FIFO,
+// holding it passes the folder checks above, as the key file's own folder
+// must (a sticky folder is not excused: anyone can hard-link a root-owned
+// link into one); otherwise HKDFGUARD_ERR_FILE_UNTRUSTED. /etc, /tmp and /var pass. A FIFO,
 // socket, directory, or device is refused (HKDFGUARD_ERR_FILE_IO) without blocking. Every
 // check is made on the opened descriptor, so it describes the file that is
 // read.

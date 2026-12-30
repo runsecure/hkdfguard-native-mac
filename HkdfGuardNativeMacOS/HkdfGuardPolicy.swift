@@ -771,7 +771,7 @@ func loadPolicyFile(atPath path: String) -> PolicyLoad? {
         return .invalid("\(path) is not a regular file")
     }
     guard info.st_uid == 0, info.st_mode & (S_IWGRP | S_IWOTH) == 0,
-          !onVolumeIgnoringOwnership(fd),
+          !onUntrustedVolume(fd, rootOnly: true),
           !aclGrantsOthersAChange(fd: fd, isFolder: false, rootOnly: true) else {
         return .invalid("\(path) must be owned by root and writable by root alone")
     }

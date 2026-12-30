@@ -755,7 +755,7 @@ func deliveryCommit(_ pending: PendingDelivery) -> DeliveryFailure? {
     let envelope = pending.envelope
     // Step 7 refused the envelope if this state would not fit.
     if let failure = pending.folder.writeState(pending.nextState, service: pending.service, secret: envelope.secretName) {
-        auditOperationFailed(envelope.kind.op, service: pending.service, code: failure.status.rawValue)
+        auditDeliveryNotRecorded(service: pending.service, envelope: envelope, payload: pending.payload, code: failure.status.rawValue)
         return DeliveryFailure(failure)
     }
     auditEnvelopeWrapped(service: pending.service, envelope: envelope, payload: pending.payload)

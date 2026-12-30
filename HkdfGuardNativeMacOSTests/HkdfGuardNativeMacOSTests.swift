@@ -1938,7 +1938,8 @@ struct HkdfGuardAuditTests {
         let rc = out.withUnsafeMutableBufferPointer { hkdfguard_open_file(pathPtr: file.path, outPtr: $0.baseAddress, outLen: &outLen) }
         #expect(rc == -37)
         let record = Self.last(file.lastPathComponent)
-        #expect(record.hasPrefix("[error] event=2006 op=hkdfguard_open_file result=FILE_PLAINTEXT_KEY(-37) path=\"\(file.path)\" "), "\(record)")
+        #expect(record.hasPrefix("[error] event=2006 op=hkdfguard_open_file result=FILE_PLAINTEXT_KEY(-37) uid="), "\(record)")
+        #expect(record.contains(" path=\"\(file.path)\" msg="), "after who called, so a long path can't push that out of the record: \(record)")
     }
 
     @Test func otherOpenFileFailuresAreNotAudited() {

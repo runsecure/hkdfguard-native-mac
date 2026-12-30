@@ -61,10 +61,11 @@ private func fileOpenStatus(errno code: Int32) -> HKDFGuardStatus {
 /// must be root's, not this user's, and no group or other write bit is
 /// excused by the sticky bit either.
 ///
-/// `holdsKeyFile` false: `folderFd` is a folder further up the path -- one
-/// holding a symlink the path goes through -- so the sticky bit excuses it
-/// as it does every folder above the key's own.
-func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false, holdsKeyFile: Bool = true) -> Bool {
+/// `folderFd` is the folder an entry is about to be looked up in: the key
+/// file's, or a symlink's the path goes through. The sticky bit excuses
+/// neither: it stops nobody adding an entry, and macOS lets any user
+/// hard-link a file or symlink they don't own into such a folder.
+func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false) -> Bool {
     // Walked by descriptor, from the key file's own folder up through
     // openat(fd, "..") until a folder is its own parent (/): no path string
     // is decoded, split or looked up again, so neither an odd folder name
@@ -78,22 +79,22 @@ func keyFileFoldersAreTrusted(folderFd: Int32, rootOnly: Bool = false, holdsKeyF
     defer { close(current) }
 
     let uid = geteuid()
-    var isKeyFolder = holdsKeyFile
+    var isEntryFolder = true
     for _ in 0..<Int(MAXPATHLEN) { // a path has at most this many folders
         var info = stat()
         guard fstat(current, &info) == 0,
               info.st_mode & S_IFMT == S_IFDIR,
               info.st_uid == 0 || (!rootOnly && info.st_uid == uid),
-              !onVolumeIgnoringOwnership(current),
+              !onUntrustedVolume(current, rootOnly: rootOnly),
               !aclGrantsOthersAChange(fd: current, isFolder: true, rootOnly: rootOnly) else {
             return false
         }
         let writable = info.st_mode & (S_IWGRP | S_IWOTH) != 0
         let sticky = info.st_mode & S_ISVTX != 0
-        if writable && (rootOnly || !sticky || isKeyFolder) && !onSealedSystemVolume(current) {
+        if writable && (rootOnly || !sticky || isEntryFolder) && !onSealedSystemVolume(current) {
             return false
         }
-        isKeyFolder = false
+        isEntryFolder = false
 
         let parent = openat(current, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard parent >= 0 else {
@@ -135,15 +136,18 @@ enum KeyFileFolderOpen: Equatable {
 /// link's target. Whoever can retarget such a link can send the service to
 /// another genuine payload for the same KEK, an older one included. So each
 /// link met is checked where it is: the folder holding it must pass the
-/// same walk (with the sticky bit excusing it, as for any folder above the
-/// key's own), and the link must be this user's or root's, with no ACL
-/// letting anyone else delete or change it. `/etc`, `/tmp` and `/var` work:
+/// same walk (a sticky folder is refused as the key's own would be: anyone
+/// can hard-link a root-owned link into it), and the link must be this
+/// user's or root's, with no ACL letting anyone else delete or change it. `/etc`, `/tmp` and `/var` work:
 /// they are root's links in `/`.
 ///
 /// A relative path starts at the current folder; absolute link targets
 /// restart at `/`. At most `MAXSYMLINKS` links are followed (ELOOP past
 /// that), as the kernel would.
-func openKeyFileFolder(_ path: [UInt8]) -> KeyFileFolderOpen {
+///
+/// With `workingDirectory`, a relative path is resolved only if the current
+/// folder, once open, is that one: ESTALE otherwise.
+func openKeyFileFolder(_ path: [UInt8], workingDirectory: KeyFileID? = nil) -> KeyFileFolderOpen {
     func openRetrying(_ open: () -> Int32) -> Int32 {
         var fd: Int32
         repeat { fd = open() } while fd < 0 && errno == EINTR
@@ -158,6 +162,14 @@ func openKeyFileFolder(_ path: [UInt8]) -> KeyFileFolderOpen {
 
     var current = start(path.first == 0x2F)
     guard current >= 0 else { return .failed(errno) }
+    if path.first != 0x2F, let workingDirectory {
+        var info = stat()
+        guard fstat(current, &info) == 0,
+              KeyFileID(device: info.st_dev, inode: info.st_ino) == workingDirectory else {
+            close(current)
+            return .failed(ESTALE)
+        }
+    }
     var pending = Array(components(path[...]).reversed()) // a stack: next component last
     var linksFollowed = 0
     let uid = geteuid()
@@ -180,7 +192,7 @@ func openKeyFileFolder(_ path: [UInt8]) -> KeyFileFolderOpen {
             return .failed(openErrno)
         }
         let linkTrusted = (info.st_uid == 0 || info.st_uid == uid)
-            && !onVolumeIgnoringOwnership(link)
+            && !onUntrustedVolume(link)
             && !aclGrantsOthersAChange(fd: link, isFolder: false)
         close(link)
         linksFollowed += 1
@@ -188,7 +200,7 @@ func openKeyFileFolder(_ path: [UInt8]) -> KeyFileFolderOpen {
             close(current)
             return .failed(ELOOP)
         }
-        guard linkTrusted, keyFileFoldersAreTrusted(folderFd: current, holdsKeyFile: false) else {
+        guard linkTrusted, keyFileFoldersAreTrusted(folderFd: current) else {
             close(current)
             return .untrustedLink
         }
@@ -266,16 +278,26 @@ func folderIsWithinKeyFileRoots(folderFd: Int32, roots: [String]) -> Bool {
     return false
 }
 
-/// Whether `fd` is on a volume mounted with ownership ignored (the default
-/// for disk images and removable media a user mounts). There the kernel
-/// reports every file and folder as owned by whoever asks, so the owner
-/// checks above would pass for anything on it, whoever wrote it.
-func onVolumeIgnoringOwnership(_ fd: Int32) -> Bool {
+/// Whether `fd` is on a volume where owners prove nothing:
+///
+/// - one mounted with ownership ignored (the default for disk images and
+///   removable media a user mounts), where the kernel reports every file and
+///   folder as owned by whoever asks; or
+/// - one mounted by someone other than root or this user (with `rootOnly`,
+///   other than root), ownership honored or not: whoever mounted it can have
+///   built it elsewhere, with files owned by anyone they chose.
+func onUntrustedVolume(_ fd: Int32, rootOnly: Bool = false) -> Bool {
     var fs = statfs()
     guard fstatfs(fd, &fs) == 0 else {
         return true // can't tell: treat as untrusted
     }
     return fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0
+        || !volumeMounterIsTrusted(fs.f_owner, rootOnly: rootOnly)
+}
+
+/// Internal: tested directly, since mounting as another user takes root.
+func volumeMounterIsTrusted(_ mounter: uid_t, rootOnly: Bool, user: uid_t = geteuid()) -> Bool {
+    mounter == 0 || (!rootOnly && mounter == user)
 }
 
 /// Whether `fd` is on the sealed, read-only system volume, the one place
@@ -397,13 +419,15 @@ enum WrappedFileKind {
 /// exceeds a wrapped payload is rejected from `fstat` alone, before any
 /// read. The caller zeroes `buffer`, which may end up holding a plaintext
 /// DEK. `fileID` receives the device and inode of the file read, for a
-/// session's change detection (spec §5.4).
+/// session's change detection (spec §5.4). `workingDirectory`: see
+/// `openKeyFileFolder`.
 private func readWrappedFile(
     path: UnsafePointer<CChar>,
     length: Int, // the path's length, already bounded by openFileCore
     kind: WrappedFileKind,
     into buffer: inout [UInt8],
-    fileID: inout KeyFileID
+    fileID: inout KeyFileID,
+    workingDirectory: KeyFileID? = nil
 ) -> (status: HKDFGuardStatus, count: Int) {
     // The path is split, as bytes, into the folder it names and its last
     // component. The folder is opened first and the file then opened within
@@ -425,7 +449,7 @@ private func readWrappedFile(
     // user or root can retarget them (openKeyFileFolder), so /etc and
     // /tmp -- root's symlinks into /private -- work.
     let folderFd: Int32
-    switch openKeyFileFolder(folderPath.dropLast().map { UInt8(bitPattern: $0) }) {
+    switch openKeyFileFolder(folderPath.dropLast().map { UInt8(bitPattern: $0) }, workingDirectory: workingDirectory) {
     case .opened(let fd): folderFd = fd
     case .failed(let error): return (fileOpenStatus(errno: error), 0)
     case .untrustedLink: return (.fileInsecure, 0)
@@ -489,8 +513,8 @@ private func readWrappedFile(
     // write it, sticky or not).
     guard info.st_uid == geteuid() || info.st_uid == 0,
           info.st_mode & (S_IWGRP | S_IWOTH) == 0,
-          // On a volume ignoring ownership, st_uid above is whoever asked.
-          !onVolumeIgnoringOwnership(fd),
+          // Where owners prove nothing, st_uid above doesn't either.
+          !onUntrustedVolume(fd),
           // Nor may an ACL let anyone else rewrite, replace or re-permission it.
           !aclGrantsOthersAChange(fd: fd, isFolder: false) else {
         return (.fileInsecure, 0)
@@ -696,12 +720,19 @@ private func openFile(
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
-    let status = zeroingOutOnFailure(outPtr, outLen) {
-        openFileCore(kind, pathPtr: pathPtr, outPtr: outPtr, outLen: outLen)
+    // Copied once: the path that is checked, opened and recorded is this
+    // copy, whatever another thread does to the caller's buffer meanwhile.
+    // The terminator is looked for in at most PATH_MAX bytes, as on Linux
+    // (cstr_to_path), and nothing past it is ever read; openFileCore refuses
+    // a path that has none there.
+    let path = pathPtr.map { pointer -> [CChar] in
+        Array(UnsafeBufferPointer(start: pointer, count: strnlen(pointer, Int(PATH_MAX)))) + [0]
     }
-    if status == HKDFGuardStatus.fileUnprotectedKey.rawValue || status == HKDFGuardStatus.fileOutsideRoots.rawValue, let pathPtr {
-        let length = strnlen(pathPtr, Int(PATH_MAX))
-        let path = pathPtr.withMemoryRebound(to: UInt8.self, capacity: length) { Array(UnsafeBufferPointer(start: $0, count: length)) }
+    let status = zeroingOutOnFailure(outPtr, outLen) {
+        openFileCore(kind, path: path, outPtr: outPtr, outLen: outLen)
+    }
+    if status == HKDFGuardStatus.fileUnprotectedKey.rawValue || status == HKDFGuardStatus.fileOutsideRoots.rawValue, let path {
+        let path = path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         if status == HKDFGuardStatus.fileUnprotectedKey.rawValue {
             auditPlaintextKeyFile(path: path)
         } else {
@@ -713,7 +744,7 @@ private func openFile(
 
 private func openFileCore(
     _ kind: WrappedFileKind,
-    pathPtr: UnsafePointer<CChar>?,
+    path: [CChar]?,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
@@ -728,15 +759,9 @@ private func openFileCore(
     guard capacity >= 0 else {
         return HKDFGuardStatus.invalidInputLength.rawValue
     }
-    guard let pathPtr, pathPtr.pointee != 0 else {
-        return HKDFGuardStatus.invalidInputLength.rawValue
-    }
-    // The terminator is looked for in at most PATH_MAX bytes, as on Linux
-    // (cstr_to_path): no NUL in that range -- an unterminated buffer, or a
-    // path no open could take -- is an argument error, and nothing past it
-    // is ever read.
-    let pathLength = strnlen(pathPtr, Int(PATH_MAX))
-    guard pathLength < Int(PATH_MAX) else {
+    // NULL, empty, or with no terminator within PATH_MAX (an unterminated
+    // buffer, or a path no open could take): an argument error.
+    guard let path, let pathLength = path.firstIndex(of: 0), pathLength > 0, pathLength < Int(PATH_MAX) else {
         return HKDFGuardStatus.invalidInputLength.rawValue
     }
     // Too small for a payload -- including the 0 of a size probe, which may
@@ -756,7 +781,7 @@ private func openFileCore(
     defer { secureZero(&buffer) }
 
     var fileID = KeyFileID(device: 0, inode: 0)
-    let (readStatus, count) = readWrappedFile(path: pathPtr, length: pathLength, kind: kind, into: &buffer, fileID: &fileID)
+    let (readStatus, count) = readWrappedFile(path: path, length: pathLength, kind: kind, into: &buffer, fileID: &fileID)
     guard readStatus == .success else {
         return readStatus.rawValue
     }
@@ -784,11 +809,13 @@ struct KeyFileID: Hashable, Sendable {
 /// bounded by PATH_MAX) with every check `hkdfguard_open_file` makes, for a
 /// session's open and each of its refreshes (spec §5.2 step 3, §5.4). The
 /// payload is returned on success only; a refused file's bytes are wiped.
-func readKeyFileForSession(path: UnsafePointer<CChar>, length: Int) -> (status: HKDFGuardStatus, payload: Data?, fileID: KeyFileID) {
+/// A relative path is read only from `workingDirectory`, the folder its
+/// session belongs to: FILE_IO if the current folder is now another.
+func readKeyFileForSession(path: UnsafePointer<CChar>, length: Int, workingDirectory: KeyFileID? = nil) -> (status: HKDFGuardStatus, payload: Data?, fileID: KeyFileID) {
     var buffer = [UInt8](repeating: 0, count: hkdfguardWrappedLength + 1)
     defer { secureZero(&buffer) }
     var fileID = KeyFileID(device: 0, inode: 0)
-    let (readStatus, count) = readWrappedFile(path: path, length: length, kind: .dek, into: &buffer, fileID: &fileID)
+    let (readStatus, count) = readWrappedFile(path: path, length: length, kind: .dek, into: &buffer, fileID: &fileID, workingDirectory: workingDirectory)
     guard readStatus == .success else {
         return (readStatus, nil, fileID)
     }

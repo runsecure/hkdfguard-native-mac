@@ -149,7 +149,7 @@ func validServiceName(service: String) -> Bool {
     validServiceNameBytes(service.utf8)
 }
 
-/// `validServiceName` over the name's bytes, as `normalizedService` reads
+/// `validServiceName` over the name's bytes, as `normalizedService` copied
 /// them from the caller: no `String` is built from a name that fails.
 private func validServiceNameBytes<Bytes: Collection<UInt8>>(_ bytes: Bytes) -> Bool {
     guard !bytes.isEmpty, bytes.count <= hkdfguardMaxServiceLength else {
@@ -185,15 +185,19 @@ private func validServiceNameBytes<Bytes: Collection<UInt8>>(_ bytes: Bytes) -> 
 func normalizedService(from servicePtr: UnsafePointer<CChar>) -> String? {
     let length = strnlen(servicePtr, hkdfguardMaxServiceLength + 1)
     guard length <= hkdfguardMaxServiceLength else { return nil }
-    // Validated as the caller's bytes, then lowered into the one `String`
-    // built: every encrypt and decrypt comes through here (spec §11.6).
-    let raw = UnsafeRawBufferPointer(start: servicePtr, count: length)
-    guard validServiceNameBytes(raw) else { return nil }
-    return String(unsafeUninitializedCapacity: length) { lowered in
-        for (index, byte) in raw.enumerated() {
-            lowered[index] = (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+    // Copied once, onto the stack, so the name validated is the name used
+    // even if another thread is changing the caller's buffer; then lowered
+    // into the one `String` built: every encrypt and decrypt comes through
+    // here (spec §11.6).
+    return withUnsafeTemporaryAllocation(byteCount: length, alignment: 1) { raw -> String? in
+        raw.copyMemory(from: UnsafeRawBufferPointer(start: servicePtr, count: length))
+        guard validServiceNameBytes(raw) else { return nil }
+        return String(unsafeUninitializedCapacity: length) { lowered in
+            for (index, byte) in raw.enumerated() {
+                lowered[index] = (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+            }
+            return length
         }
-        return length
     }
 }
 

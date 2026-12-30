@@ -234,7 +234,7 @@ private func wrapDekCore(
     dekLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>,
     outLen: UnsafeMutablePointer<Int32>
-) -> Int32 {
+) -> DekCallResult {
     withPolicySnapshot {
         wrapDekUnderPolicy(service: service, dekPtr: dekPtr, dekLen: dekLen, outPtr: outPtr, outLen: outLen)
     }
@@ -246,24 +246,24 @@ private func wrapDekUnderPolicy(
     dekLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>,
     outLen: UnsafeMutablePointer<Int32>
-) -> Int32 {
+) -> DekCallResult {
     // A first wrap: the DEK starts its life now (spec §17.1), whatever the
     // caller's DEK really is.
     guard let createdAt = firstWrapTime() else {
-        return HKDFGuardStatus.unexpectedOutputLength.rawValue
+        return DekCallResult(.unexpectedOutputLength, service: service)
     }
     let (sealStatus, maybePayload) = sealUnderCurrentKEK(
         service: service, dek: UnsafeRawBufferPointer(start: dekPtr, count: Int(dekLen)), createdAt: createdAt)
     guard let payload = maybePayload else {
-        return sealStatus
+        return DekCallResult(sealStatus, service: service)
     }
 
     guard copyOut(payload, to: outPtr, count: hkdfguardWrappedLength) else {
-        return HKDFGuardStatus.unexpectedOutputLength.rawValue
+        return DekCallResult(.unexpectedOutputLength, service: service)
     }
     outLen.pointee = Int32(hkdfguardWrappedLength)
 
-    return HKDFGuardStatus.success.rawValue
+    return DekCallResult(sealStatus, service: service, payload: payload)
 }
 
 /// Seals `dek` under the KEK `service` resolves to now, with
@@ -410,22 +410,38 @@ extension Duration {
     }
 }
 
-/// The normalized service name a C caller passed, or nil when it isn't a
-/// valid one (then there is nothing worth auditing: INVALID_SERVICE_NAME is
-/// a caller mistake).
-private func auditService(_ servicePtr: UnsafePointer<CChar>?) -> String? {
-    servicePtr.flatMap { normalizedService(from: $0) }
+/// What a wrap, generate-and-wrap or unwrap came to, for its audit record.
+/// Everything here is the library's own copy: a record never reads the
+/// caller's buffers again, which another thread may have changed since they
+/// were used (security review L3).
+private struct DekCallResult {
+    var status: Int32
+    /// The normalized service the call worked on; nil when the arguments were
+    /// refused before there was one (a caller mistake: nothing to audit).
+    var service: String?
+    /// The payload made or opened, on success.
+    var payload: Data?
+
+    init(_ status: HKDFGuardStatus, service: String? = nil) {
+        self.init(status.rawValue, service: service)
+    }
+
+    init(_ status: Int32, service: String? = nil, payload: Data? = nil) {
+        self.status = status
+        self.service = service
+        self.payload = payload
+    }
 }
 
 /// Audits a finished wrap, generate-and-wrap or unwrap: the success record
 /// with the payload's fingerprint and hash, or the failure record when the
 /// failure is one worth auditing.
-private func auditDekCall(_ op: AuditOp, _ servicePtr: UnsafePointer<CChar>?, status: Int32, payload: UnsafeBufferPointer<UInt8>?) {
-    guard let service = auditService(servicePtr) else { return }
-    if status == HKDFGuardStatus.success.rawValue {
-        if let payload { auditDekOperation(op, service: service, payload: payload) }
+private func auditDekCall(_ op: AuditOp, _ result: DekCallResult) {
+    guard let service = result.service else { return }
+    if result.status == HKDFGuardStatus.success.rawValue {
+        result.payload?.withUnsafeBytes { auditDekOperation(op, service: service, payload: $0.bindMemory(to: UInt8.self)) }
     } else {
-        auditOperationFailed(op, service: service, code: status)
+        auditOperationFailed(op, service: service, code: result.status)
     }
 }
 
@@ -637,15 +653,12 @@ public func hkdfguard_wrap_dek(
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
-    let status = wrapDekChecked(servicePtr: servicePtr, dekPtr: dekPtr, dekLen: dekLen, outPtr: outPtr, outLen: outLen)
-    auditDekCall(.wrap, servicePtr, status: status, payload: writtenPayload(status, outPtr, outLen))
-    return status
-}
-
-/// The payload a successful wrap wrote to `out`, for its audit record.
-private func writtenPayload(_ status: Int32, _ outPtr: UnsafeMutablePointer<UInt8>?, _ outLen: UnsafeMutablePointer<Int32>?) -> UnsafeBufferPointer<UInt8>? {
-    guard status == HKDFGuardStatus.success.rawValue, let outPtr, let outLen, outLen.pointee >= 0 else { return nil }
-    return UnsafeBufferPointer(start: outPtr, count: Int(outLen.pointee))
+    let result = wrapDekChecked(servicePtr: servicePtr, dekPtr: dekPtr, dekLen: dekLen, outPtr: outPtr, outLen: outLen)
+    #if DEBUG || HKDFGUARD_FUZZING
+    DekCallTestSeam.beforeRecord?()
+    #endif
+    auditDekCall(.wrap, result)
+    return result.status
 }
 
 /// The argument checks shared by `hkdfguard_wrap_dek` and
@@ -667,23 +680,23 @@ private func wrapDekChecked(
     dekLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
-) -> Int32 {
+) -> DekCallResult {
     guard let dekPtr, let outLen, dekLen == Int32(hkdfguardDekLength) else {
-        return HKDFGuardStatus.invalidInputLength.rawValue
+        return DekCallResult(.invalidInputLength)
     }
     let capacity = outLen.pointee
     guard capacity >= 0 else {
-        return HKDFGuardStatus.invalidInputLength.rawValue
+        return DekCallResult(.invalidInputLength)
     }
     guard let servicePtr, let service = normalizedService(from: servicePtr) else {
-        return HKDFGuardStatus.invalidServiceIdentifier.rawValue
+        return DekCallResult(.invalidServiceIdentifier)
     }
     guard outPtr != nil || capacity == 0 else {
-        return HKDFGuardStatus.invalidInputLength.rawValue
+        return DekCallResult(.invalidInputLength, service: service)
     }
     guard Int(capacity) >= hkdfguardWrappedLength, let outPtr else {
         outLen.pointee = Int32(hkdfguardWrappedLength)
-        return HKDFGuardStatus.outputBufferTooSmall.rawValue
+        return DekCallResult(.outputBufferTooSmall, service: service)
     }
 
     return wrapDekCore(service: service, dekPtr: dekPtr, dekLen: dekLen, outPtr: outPtr, outLen: outLen)
@@ -707,27 +720,30 @@ public func hkdfguard_generate_and_wrap_dek(
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
-    let status = generateAndWrapCore(servicePtr: servicePtr, outPtr: outPtr, outLen: outLen)
-    auditDekCall(.generateAndWrap, servicePtr, status: status, payload: writtenPayload(status, outPtr, outLen))
-    return status
+    let result = generateAndWrapCore(servicePtr: servicePtr, outPtr: outPtr, outLen: outLen)
+    #if DEBUG || HKDFGUARD_FUZZING
+    DekCallTestSeam.beforeRecord?()
+    #endif
+    auditDekCall(.generateAndWrap, result)
+    return result.status
 }
 
 private func generateAndWrapCore(
     servicePtr: UnsafePointer<CChar>?,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
-) -> Int32 {
+) -> DekCallResult {
     // the DEK is generated first, then every argument is
     // checked exactly as hkdfguard_wrap_dek checks it.
     guard var dek = generateRandomDek() else {
-        return HKDFGuardStatus.encryptionFailed.rawValue
+        return DekCallResult(.encryptionFailed, service: servicePtr.flatMap { normalizedService(from: $0) })
     }
 
     defer { secureZero(&dek) }
 
-    return dek.withUnsafeBytes { raw -> Int32 in
+    return dek.withUnsafeBytes { raw -> DekCallResult in
         guard let dekPtr = raw.bindMemory(to: UInt8.self).baseAddress, raw.count == hkdfguardDekLength else {
-            return HKDFGuardStatus.unexpectedOutputLength.rawValue
+            return DekCallResult(.unexpectedOutputLength, service: servicePtr.flatMap { normalizedService(from: $0) })
         }
         return wrapDekChecked(
             servicePtr: servicePtr,
@@ -769,36 +785,25 @@ public func hkdfguard_unwrap_dek(
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
-    // The record names the payload that was opened: the library's own copy,
-    // not the caller's buffer read again, which the caller may have changed
-    // meanwhile (security review L3).
-    var opened: Data?
+    var result = DekCallResult(.unexpectedOutputLength)
     let status = zeroingOutOnFailure(outPtr, outLen) {
-        let (status, payload) = unwrapDekCore(servicePtr: servicePtr, wrappedPtr: wrappedPtr, wrappedLen: wrappedLen, outPtr: outPtr, outLen: outLen)
-        opened = payload
-        return status
+        result = unwrapDekCore(servicePtr: servicePtr, wrappedPtr: wrappedPtr, wrappedLen: wrappedLen, outPtr: outPtr, outLen: outLen)
+        return result.status
     }
     #if DEBUG || HKDFGUARD_FUZZING
-    UnwrapTestSeam.afterOpen?()
+    DekCallTestSeam.beforeRecord?()
     #endif
-    if status == HKDFGuardStatus.success.rawValue, let opened {
-        opened.withUnsafeBytes { raw in
-            auditDekCall(.unwrap, servicePtr, status: status, payload: raw.bindMemory(to: UInt8.self))
-        }
-    } else {
-        auditDekCall(.unwrap, servicePtr, status: status, payload: nil)
-    }
+    auditDekCall(.unwrap, result)
     return status
 }
 
-/// The status and, on success, the copy of the payload that was opened.
 private func unwrapDekCore(
     servicePtr: UnsafePointer<CChar>?,
     wrappedPtr: UnsafePointer<UInt8>?,
     wrappedLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
-) -> (Int32, Data?) {
+) -> DekCallResult {
     withPolicySnapshot {
         unwrapDekUnderPolicy(servicePtr: servicePtr, wrappedPtr: wrappedPtr, wrappedLen: wrappedLen, outPtr: outPtr, outLen: outLen)
     }
@@ -810,18 +815,18 @@ private func unwrapDekUnderPolicy(
     wrappedLen: Int32,
     outPtr: UnsafeMutablePointer<UInt8>?,
     outLen: UnsafeMutablePointer<Int32>?
-) -> (Int32, Data?) {
+) -> DekCallResult {
     // Argument checks, all before any keychain
     // lookup or Secure Enclave operation.
     guard let outLen, let wrappedPtr else {
-        return (HKDFGuardStatus.invalidInputLength.rawValue, nil)
+        return DekCallResult(.invalidInputLength)
     }
     let capacity = outLen.pointee
     guard wrappedLen >= 0, capacity >= 0 else {
-        return (HKDFGuardStatus.invalidInputLength.rawValue, nil)
+        return DekCallResult(.invalidInputLength)
     }
     guard let servicePtr, let service = normalizedService(from: servicePtr) else {
-        return (HKDFGuardStatus.invalidServiceIdentifier.rawValue, nil)
+        return DekCallResult(.invalidServiceIdentifier)
     }
 
     // The plaintext size is a constant: a too-small buffer -- including the
@@ -830,16 +835,16 @@ private func unwrapDekUnderPolicy(
     // for a caller who cannot receive it.
     guard Int(capacity) >= hkdfguardDekLength else {
         outLen.pointee = Int32(hkdfguardDekLength)
-        return (HKDFGuardStatus.outputBufferTooSmall.rawValue, nil)
+        return DekCallResult(.outputBufferTooSmall, service: service)
     }
     guard let outPtr else {
-        return (HKDFGuardStatus.invalidInputLength.rawValue, nil) // a declared capacity with nowhere to write
+        return DekCallResult(.invalidInputLength, service: service) // a declared capacity with nowhere to write
     }
 
     // Every payload this library produces is exactly hkdfguardWrappedLength
     // bytes, so anything else is malformed and rejected before it is read.
     guard wrappedLen == Int32(hkdfguardWrappedLength) else {
-        return (HKDFGuardStatus.payloadMalformed.rawValue, nil)
+        return DekCallResult(.payloadMalformed, service: service)
     }
 
     // The payload is copied once, here, and only the copy is looked at from
@@ -852,7 +857,7 @@ private func unwrapDekUnderPolicy(
     // with the DEK is unknown here, so the encrypt limit can't apply.
     guard let limits = currentPayloadPolicy()?.ages else {
         machineLog.error("hkdfguard_unwrap_dek for service \(service, privacy: .public) can't use the policy: it is invalid")
-        return (HKDFGuardStatus.policyInvalid.rawValue, nil)
+        return DekCallResult(.policyInvalid, service: service)
     }
     // Decrypted straight into the caller's buffer (its capacity was checked
     // above): the library keeps no copy of the DEK of its own to clean up.
@@ -863,11 +868,11 @@ private func unwrapDekUnderPolicy(
         } ?? HKDFGuardStatus.success.rawValue
     })
     guard openStatus == HKDFGuardStatus.success.rawValue else {
-        return (openStatus, nil)
+        return DekCallResult(openStatus, service: service)
     }
     outLen.pointee = Int32(hkdfguardDekLength)
 
-    return (HKDFGuardStatus.success.rawValue, payload)
+    return DekCallResult(openStatus, service: service, payload: payload)
 }
 
 /// Everything `hkdfguard_unwrap_dek` checks about a payload, from its

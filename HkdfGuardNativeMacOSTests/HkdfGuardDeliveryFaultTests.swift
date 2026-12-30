@@ -850,9 +850,21 @@ struct HkdfGuardDeliveryFaultTests {
             chmod(fixture.stateFolder, 0o700)
             #expect(detail().contains("can't be written"), "\(detail())")
             #expect(HkdfGuardDeliveryCheckTests.record(service).hasPrefix("[error] "), "\(HkdfGuardDeliveryCheckTests.record(service))")
-            // It was not recorded, so it is not a replay.
+            let unrecorded = HkdfGuardDeliveryCheckTests.record(service)
+            #expect(unrecorded.contains("event=2005 ") && unrecorded.contains(" envelope_id=") && unrecorded.contains(" signer=")
+                    && unrecorded.contains(" payload_sha256="), "the DEK is out: the record says which: \(unrecorded)")
+            // It was not recorded, so it is not a replay. An ACL the state
+            // file inherits from the folder is taken off, so the state can be
+            // read again.
+            let chmodTool = Process()
+            chmodTool.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            chmodTool.arguments = ["+a", "everyone allow read,file_inherit", fixture.stateFolder]
+            try chmodTool.run()
+            chmodTool.waitUntilExit()
+            try #require(chmodTool.terminationStatus == 0)
             #expect(wrap(later) == 0)
             #expect(hkdfguardDeliveryCommit(handle) == 0)
+            #expect(wrap(later) == HKDFGuardStatus.envelopeReplayed.rawValue, "the state is still readable: \(detail())")
 
             // rotate: what it is given, then a new key and the old one's ID.
             #expect(service.withCString { hkdfguardDeliveryKeyRotate($0, &second, capacity, &previousID, 31) } == HKDFGuardStatus.invalidInputLength.rawValue)
