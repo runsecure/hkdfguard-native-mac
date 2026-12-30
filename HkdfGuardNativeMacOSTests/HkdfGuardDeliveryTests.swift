@@ -830,6 +830,18 @@ struct HkdfGuardDeliveryCheckTests {
         try fixture.writeState(ReplayState(floor: now + 301, entries: [.init(createdAt: now + 301, envelopeID: [UInt8](repeating: 3, count: 16))]))
         #expect(fixture.deliver(try envelope(created: now - 5, id: 4), now: now, policy: policy) == .fileMalformed)
         #expect(Self.record(service).hasPrefix("[warning] event=2003 op=wrap_envelope result=FILE_MALFORMED(-38) "), "\(Self.record(service))")
+        // An entry that far ahead, above a floor that isn't: the same, or it
+        // would refuse every envelope until its date.
+        func ahead(_ seconds: UInt64) -> ReplayState {
+            ReplayState(floor: now - 50, entries: [
+                .init(createdAt: now + seconds, envelopeID: [UInt8](repeating: 3, count: 16)),
+                .init(createdAt: now - 50, envelopeID: [UInt8](repeating: 1, count: 16)),
+            ])
+        }
+        try fixture.writeState(ahead(300))
+        #expect(fixture.deliver(try envelope(created: now + 300, id: 4), now: now, policy: policy) == accepted, "an entry exactly S ahead")
+        try fixture.writeState(ahead(301))
+        #expect(fixture.deliver(try envelope(created: now + 300, id: 4), now: now, policy: policy) == .fileMalformed)
 
         // A file that is not a replay state.
         try Data("not a replay state".utf8).write(to: URL(fileURLWithPath: fixture.statePath))
@@ -846,7 +858,7 @@ struct HkdfGuardDeliveryCheckTests {
         #expect(fixture.deliver(try envelope(created: now - 5, id: 4), now: now, policy: policy) == .fileInsecure)
 
         // None of the state failures reached the delivery key.
-        #expect(fixture.counters.decapsulations == 4)
+        #expect(fixture.counters.decapsulations == 5)
     }
 
     @available(macOS 26.0, *)

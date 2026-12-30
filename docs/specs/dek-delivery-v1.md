@@ -331,10 +331,13 @@ seconds, and then accepted. The refusal's message names the time deliveries resu
 Nothing in the state or its file format changes: the newest accepted envelope is always
 in `entries` until the floor passes it.
 
-A floor more than S ahead of the Mac's clock is not one a delivery on this Mac wrote.
-The state is then refused as `FILE_MALFORMED`, with a message saying to check the clock
-and, if it is right, to delete the file. It is never obeyed as a replay verdict and
-never ignored.
+A floor, or any entry's `created_at`, more than S ahead of the Mac's clock is not one a
+delivery on this Mac wrote: a floor is never later than the clock was when it was set,
+and an envelope is accepted at most S ahead of it. (A clock set back since looks the
+same.) Exactly S ahead is allowed. Past it, the state is refused as `FILE_MALFORMED`, with
+a message saying to check the clock and, if it is right, to delete the file. It is never
+obeyed as a replay verdict (it would refuse every envelope for as long as it claims) and
+never ignored (whoever planted it could then replay).
 
 What this does and does not stop:
 
@@ -495,7 +498,7 @@ these steps. The first failure ends the call with the reason shown and one audit
 | 4 | **Signer.** `SHA-256(signer_pubkey)` is pinned for this service. | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | **Signature.** It verifies over `M` (§4.3). | `ENVELOPE_SIGNATURE_INVALID` |
 | 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `now < created_at + T`. | `ENVELOPE_EXPIRED` |
-| 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor ahead of the clock |
+| 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor or an entry more than S ahead of the clock |
 | 8 | **Decrypt.** Load the delivery key, check it against `ek` (§5.2), decapsulate in the Secure Enclave, derive `K`, decrypt the DEK. | `ENVELOPE_AUTH_FAILED`, or the key's own code (§5.2) |
 | 9 | **Wrap.** Seal the DEK under the service's KEK with the code `hkdfguard_wrap_dek` uses, policy checks included. | the wrap's own code |
 | 10 | **Write.** The CLI checks the payload's fingerprint against `--fingerprint` or the replaced file, and writes the key file, exactly as today. | the check's or the write's own error |
@@ -957,8 +960,9 @@ There is no sealing to test byte for byte: macOS does not seal.
   dated above the floor but before a fast-clock envelope accepted earlier; after an
   envelope dated ahead of the clock, a correctly dated one refused until the clock passes
   it and accepted after; two envelopes of the same second in both orders; the 256th
-  envelope of one second; a floor ahead of the clock; a missing, a malformed and an
-  untrusted state file.
+  envelope of one second; a missing, a malformed and an untrusted state file; a floor, and
+  an entry alone, exactly S ahead of the clock (obeyed) and one second more
+  (`FILE_MALFORMED`).
 - An abandoned delivery leaves the envelope deliverable. A committed one makes it
   undeliverable.
 - A second delivery waits for the lock the first holds.

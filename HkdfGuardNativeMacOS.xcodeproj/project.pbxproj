@@ -683,6 +683,7 @@
 				PRODUCT_NAME = hkdfguard;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
+				STRIP_STYLE = "non-global";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_MODULE_NAME = HkdfGuardNativeMacOSDylibModule;
 				SWIFT_VERSION = 6.0;

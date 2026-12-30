@@ -85,6 +85,7 @@ enum SessionTestSeams {
     nonisolated(unsafe) private static var budgetLimitValues: (warnAt: UInt64, limit: UInt64)?
     nonisolated(unsafe) private static var budgetKeepThresholdValue: UInt64?
     nonisolated(unsafe) private static var manualValue = false
+    nonisolated(unsafe) private static var refresherStartFailsValue = false
     nonisolated(unsafe) private static var failWithValue: Int32 = 0
     nonisolated(unsafe) private static var hangValue = false
     nonisolated(unsafe) private static var holdOpensValue = false
@@ -144,9 +145,15 @@ enum SessionTestSeams {
     // MARK: Budget
 
     /// Lowered (warning, limit) for every budget; nil: 2^28 and 2^31.
+    /// Setting it forgets the counts carried from removed entries: against a
+    /// limit of a few encryptions, another test's keys that happened to
+    /// share a slot would use it up.
     static var budgetLimits: (warnAt: UInt64, limit: UInt64)? {
         get { lock.withLock { budgetLimitValues } }
-        set { lock.withLock { budgetLimitValues = newValue } }
+        set {
+            lock.withLock { budgetLimitValues = newValue }
+            sessionCache().budgets.resetCarriedForTests()
+        }
     }
 
     /// Lowered keep threshold for registry entries (spec §8); nil: 2^16.
@@ -161,6 +168,12 @@ enum SessionTestSeams {
     static var manual: Bool {
         get { lock.withLock { manualValue } }
         set { lock.withLock { manualValue = newValue } }
+    }
+
+    /// The scheduler's thread can't be created from now on.
+    static var refresherStartFails: Bool {
+        get { lock.withLock { refresherStartFailsValue } }
+        set { lock.withLock { refresherStartFailsValue = newValue } }
     }
 
     /// Every refresh attempt from now on fails with this code (0: none).

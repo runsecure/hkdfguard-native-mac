@@ -79,12 +79,16 @@ jobs:
       - name: Check shell script syntax
         working-directory: hkdfguard-native-mac
         run: |
-          for f in build-dist.sh build-pkg.sh build-release.sh setup-hosted-test-kek.sh scripts/verify-machine-scope.sh scripts/verify-unload.sh; do
+          for f in build-dist.sh build-pkg.sh build-release.sh setup-hosted-test-kek.sh scripts/verify-machine-scope.sh scripts/verify-unload.sh scripts/test-postinstall.sh; do
             bash -n "$f"
           done
           for f in pkg/scripts/postinstall pkg/uninstall.sh; do
             sh -n "$f"
           done
+
+      - name: Test the package's postinstall script
+        working-directory: hkdfguard-native-mac
+        run: scripts/test-postinstall.sh
 
       - name: Test (unhosted, legacy keychain mode)
         working-directory: hkdfguard-native-mac

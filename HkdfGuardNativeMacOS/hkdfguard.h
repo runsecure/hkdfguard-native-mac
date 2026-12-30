@@ -1026,8 +1026,9 @@ int hkdfguard_open_secret_file(
 // (HKDFGUARD_ERR_PAYLOAD_EXPIRED, then HKDFGUARD_ERR_KEY_ROTATION_REQUIRED;
 // see above); the key's encryption budget
 // (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31 encryptions
-// per key and algorithm per process. A count that has reached 2^16 is kept
-// until the process ends; a lower one ends with the key's last session.
+// per key and algorithm per process, and outlives the key's sessions:
+// releasing or evicting a session does not reset it. Counts of keys used
+// little may be kept together, so a key's can read high, never low.
 // Rotate the DEK to reset it. It starts again in every new process and forked child,
 // so it does not bound a DEK's total use across processes, machines or
 // time: PayloadEncryptMaxAgeSeconds (off by default) is that bound. An RNG

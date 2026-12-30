@@ -397,6 +397,18 @@ struct HkdfGuardSealedSecretTests {
         #expect(try deliver("a", created: now - 11) == .envelopeReplayed)
         #expect(try deliver("b", created: now - 15) == .success)
 
+        // An entry of its own dated further ahead than an envelope may be is
+        // no order to keep: refused as a bad state, and only for that name.
+        func ahead(_ seconds: UInt64) -> ReplayState {
+            ReplayState(floor: 5, entries: [.init(createdAt: now + seconds, envelopeID: [UInt8](repeating: 1, count: 16))])
+        }
+        try fixture.writeState(ahead(301), secret: "d")
+        #expect(try deliver("d", created: now) == .fileMalformed)
+        #expect(try deliver("b", created: now - 14) == .success)
+        try fixture.writeState(ahead(300), secret: "d")
+        #expect(try deliver("d", created: now) == .envelopeReplayed, "exactly S ahead: a real entry, and later than this one")
+        #expect(try deliver("d", created: now + 300) == .success)
+
         // retire removes exactly this service's.
         try fixture.writeState(ReplayState(floor: 5, entries: [.init(createdAt: 5, envelopeID: [UInt8](repeating: 1, count: 16))]), secret: "c")
         let folder = fixture.stateFolder

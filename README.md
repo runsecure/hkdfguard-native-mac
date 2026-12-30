@@ -837,9 +837,12 @@ What keeps a cached key honest, all set in the
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `-114` and event 2010). The count is per key and algorithm, shared by every
-session with that DEK. Once it reaches 2^16 it is kept until the process
-ends; a lower count ends with the key's last session. Decryption never uses
-it. It is not counted across processes or machines, and it starts again
+session with that DEK, and it outlives them: opening and releasing a session
+for each value does not reset it. A count below 2^16 is, when the key's last
+session ends, added to one of 4,096 running totals, which the key starts from
+if it is used again. Keys that land on the same total share it, so a count can
+read high but never low; it would take about 2^43 encryptions under such keys
+to refuse one early. Decryption never uses it. It is not counted across processes or machines, and it starts again
 at every restart and in every forked child: it bounds one process's use
 of a DEK, not the DEK's. Across a fleet, or over a DEK's life, nothing
 here counts the encryptions made. The bound that holds there is the DEK's
@@ -1355,7 +1358,9 @@ any DEK is read or any key used. As on Linux, where the setting is
 
 - **The default folder.** The installer package creates
   `/Library/Application Support/HkdfGuard/keys`, `root:wheel 0755`, and
-  leaves an existing one as it is. Inside it, make a folder per service.
+  leaves an existing one as it is. It makes none, and says so in
+  `/var/log/install.log`, if a folder above it is a symlink or can be
+  written by anyone but root. Inside it, make a folder per service.
   Installed some other way, create it yourself, the same way.
 - **`~/.hkdfguard`** is development mode's only: a developer's key files,
   in a folder of their own (`mkdir -m 700 ~/.hkdfguard`). The home folder
@@ -2351,11 +2356,13 @@ exactly, and every function `hkdfguard.h` declares must be among them: a
 symbol made `public` by mistake stops the release. A change that adds or
 removes an export updates that list too;
 `theReleaseDylibExportsNoDeliverySeamAndNoNewCFunction` checks the same
-list against `build/Release/libhkdfguard.dylib`.
+list against `build/Release/libhkdfguard.dylib`. The dylib embedded in
+`hkdfguard.app` is a build of its own and gets every one of these checks
+too; its symbols are read from the archive's dSYM, matched to it by UUID.
 
-The dylib and the bare CLI are stripped before signing: no debug entries
+The dylibs and the CLIs are stripped before signing: no debug entries
 (which record build-machine paths and file times) and no local symbols,
-only the dylib's exported C ABI. The script fails if either remains.
+only the dylib's exports. The script fails if either remains.
 
 ```sh
 ./build-dist.sh        # local testing only: "Apple Development", not notarized
@@ -2657,8 +2664,14 @@ package's SHA-256 in the release notes and a build provenance attestation
 anyone can check:
 
 ```sh
-gh attestation verify hkdfguard-native-macos-0.9.4-osx-arm64.pkg --repo runsecure/hkdfguard-native-mac
+gh attestation verify hkdfguard-native-macos-0.9.4-osx-arm64.pkg \
+  --repo runsecure/hkdfguard-native-mac \
+  --signer-workflow runsecure/hkdfguard-native-mac/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.9.4
 ```
+
+Keep the last two options: with `--repo` alone, an attestation made by any
+workflow on any branch of the repository passes.
 
 It names the workflow run, commit and tag that built the package. A
 package built by hand (below) has no attestation.
@@ -2811,7 +2824,7 @@ The package's `postinstall` script creates
 payload: a payload containing `/usr/local/bin` would let Installer reset the
 owner and mode of a folder that already exists (Homebrew on Intel Macs owns
 it). The script creates `/usr/local` and `/usr/local/bin` only if missing
-(`root:wheel 0755`), never changes an existing folder, never overwrites a
+(`root:wheel 0755`) and only in a folder that root alone can write, never changes an existing folder, never overwrites a
 real file at that path, and never fails the install. It creates the symlink
 **only when `/usr/local/bin` is a real folder owned by root and writable by
 root alone**: anyone else who could write that folder could repoint the

@@ -306,14 +306,51 @@ assert_stripped() {
     local file="$1" symbols
     # strip itself leaves one marker entry behind ("OPT radr://5614542"),
     # which names nothing.
-    symbols="$(nm -a "$file" | grep -v ' OPT radr://5614542$' || true)"
+    # --no-dyldinfo: only the symbol table is asked about. nm otherwise adds
+    # entries it makes up from the function starts dyld needs ("<redacted
+    # function 0>"), to a file whose Swift symbols the archive stripped.
+    symbols="$(nm -a --no-dyldinfo "$file" | grep -v ' OPT radr://5614542$' || true)"
     if grep -q -E '^[0-9a-f]* +- ' <<<"$symbols"; then
         fail "$file: still carries debug symbol entries (build-machine paths)"
     fi
-    symbols="$(nm -U "$file")"
+    symbols="$(nm -U --no-dyldinfo "$file")"
     if grep -q -E ' [a-z] ' <<<"$symbols"; then
         fail "$file: still carries local symbols"
     fi
+}
+
+# Asserts a build of the library, not yet stripped, has no test seam in it.
+# `symbols_file` is the library itself, or its dSYM's copy of the symbol table.
+TEST_SEAM_SYMBOLS='TestSeam|TestOverrides|ForTests|auditCapture|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'
+assert_no_test_seams() {
+    local symbols_file="$1" symbols
+    symbols="$(nm "$symbols_file")" || fail "$symbols_file: could not list its symbols"
+    # A name every build has, and stripping removes: without it, this file
+    # could not have shown a seam either.
+    grep -q 'EncryptionBudgets' <<<"$symbols" \
+        || fail "$symbols_file: has no internal symbols, so it can't be checked for test seams"
+    if grep -qE "$TEST_SEAM_SYMBOLS" <<<"$symbols"; then
+        fail "$symbols_file contains test seams; it was built with DEBUG or another test condition"
+    fi
+}
+
+# Asserts the library's exports are exactly the checked-in list (security
+# review B6): a function made public by mistake, or an entry point dropped,
+# stops the release here. Update the list with the change that adds or
+# removes an export.
+assert_exports() {
+    local file="$1" expected_exports actual_exports declared
+    expected_exports="$(grep -v '^#' "$EXPORTS" | LC_ALL=C sort -u)"
+    actual_exports="$(nm -gUj "$file" | LC_ALL=C sort -u)"
+    if [ "$expected_exports" != "$actual_exports" ]; then
+        echo "  expected (<) vs exported (>):" >&2
+        diff <(printf '%s\n' "$expected_exports") <(printf '%s\n' "$actual_exports") >&2 || true
+        fail "$file's exports differ from $EXPORTS"
+    fi
+    # And every C function the header declares is among them.
+    for declared in $(grep -oE '\bhkdfguard_[a-z0-9_]+\(' "$HEADER" | tr -d '(' | LC_ALL=C sort -u); do
+        grep -qx "_$declared" <<<"$actual_exports" || fail "hkdfguard.h declares $declared, which $file does not export"
+    done
 }
 
 # Asserts a signature verifies strictly and carries the hardened-runtime
@@ -476,9 +513,7 @@ build_arch() {
     # HKDFGUARD_RELEASE_BUILD makes the library refuse to compile alongside
     # DEBUG, HKDFGUARD_FUZZING or HKDFGUARD_BENCH; this checks the result
     # too, before anything is stripped: no test seam's symbol is in it.
-    if nm "$dylib_dir/$DYLIB_NAME" | grep -qE 'TestSeam|TestOverrides|ForTests|auditCapture|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'; then
-        fail "$dylib_dir/$DYLIB_NAME contains test seams; it was built with DEBUG or another test condition"
-    fi
+    assert_no_test_seams "$dylib_dir/$DYLIB_NAME"
 
     echo "==> Building hkdfguard for $arch (release)"
     # A dedicated --scratch-path: SwiftPM caches the evaluated manifest (and
@@ -521,22 +556,7 @@ build_arch() {
     strip -no_code_signature_warning "$out/hkdfguard"
 
     echo "==> Checking $rid/$DYLIB_NAME's exports against $(basename "$EXPORTS")"
-    # Exactly the checked-in list (security review B6): a function made
-    # public by mistake, or an entry point dropped, stops the release here.
-    # Update the list with the change that adds or removes an export.
-    local expected_exports actual_exports
-    expected_exports="$(grep -v '^#' "$EXPORTS" | LC_ALL=C sort -u)"
-    actual_exports="$(nm -gUj "$out/$DYLIB_NAME" | LC_ALL=C sort -u)"
-    if [ "$expected_exports" != "$actual_exports" ]; then
-        echo "  expected (<) vs exported (>):" >&2
-        diff <(printf '%s\n' "$expected_exports") <(printf '%s\n' "$actual_exports") >&2 || true
-        fail "$rid/$DYLIB_NAME's exports differ from $EXPORTS"
-    fi
-    # And every C function the header declares is among them.
-    local declared
-    for declared in $(grep -oE '\bhkdfguard_[a-z0-9_]+\(' "$HEADER" | tr -d '(' | LC_ALL=C sort -u); do
-        grep -qx "_$declared" <<<"$actual_exports" || fail "hkdfguard.h declares $declared, which $rid/$DYLIB_NAME does not export"
-    done
+    assert_exports "$out/$DYLIB_NAME"
 
     echo "==> Making $rid/hkdfguard self-contained"
     # As linked (see Package.swift), the CLI finds the dylib via an -rpath
@@ -734,14 +754,30 @@ build_app() {
     info="$(codesign -dv "$embedded_dylib" 2>&1)"
     grep -q "^TeamIdentifier=$TEAM_ID\$" <<<"$info" || fail "$embedded_dylib: not signed by team $TEAM_ID"
 
+    # The embedded copy is a build of its own, not dist/osx-arm64's, so it
+    # gets the same checks. The archive strips it (STRIP_STYLE in the
+    # project), so its symbols are read from the dSYM made just before that,
+    # which the UUID ties to this very build.
+    local dsym="$archive/dSYMs/$DYLIB_NAME.dSYM/Contents/Resources/DWARF/$DYLIB_NAME"
+    [ -f "$dsym" ] || fail "expected the embedded dylib's dSYM at $dsym"
+    local built_uuid dsym_uuid
+    built_uuid="$(dwarfdump --uuid "$embedded_dylib" | awk '{print $2}')"
+    dsym_uuid="$(dwarfdump --uuid "$dsym" | awk '{print $2}')"
+    [ -n "$built_uuid" ] && [ "$built_uuid" = "$dsym_uuid" ] \
+        || fail "$dsym (UUID $dsym_uuid) is not of the embedded dylib (UUID $built_uuid)"
+    assert_no_test_seams "$dsym"
+    assert_stripped "$embedded_dylib"
+    assert_stripped "$exe"
+    assert_exports "$embedded_dylib"
+
     # The app's own keychain identity and nothing more. A development
     # export may also be debuggable (get-task-allow: older Xcodes add it
     # to a "debugging" export, Xcode 27 does not); either way it holds only
     # the test-only access group (checked below) and is never packaged:
     # build-pkg.sh accepts only the developer-id set.
     local app_entitlements=(com.apple.application-identifier com.apple.developer.team-identifier keychain-access-groups)
-    if [ "$APP_EXPORT" != "developer-id" ] \
-        && codesign -d --entitlements - "$exe" 2>/dev/null | grep -q 'com\.apple\.security\.get-task-allow'; then
+    info="$(codesign -d --entitlements - "$exe" 2>/dev/null)"
+    if [ "$APP_EXPORT" != "developer-id" ] && grep -q 'com\.apple\.security\.get-task-allow' <<<"$info"; then
         app_entitlements+=(com.apple.security.get-task-allow)
         echo "    note: this export is debuggable (get-task-allow)"
     fi

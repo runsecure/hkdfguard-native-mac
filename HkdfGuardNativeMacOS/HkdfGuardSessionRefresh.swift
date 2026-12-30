@@ -31,29 +31,54 @@ private let refreshLog = Logger(subsystem: "com.hkdfguard", category: "session")
 private let refresherMaxWaitNs: UInt64 = 5 * nanosecondsPerSecond
 
 final class SessionRefresher: @unchecked Sendable {
-    // @unchecked: `started` and `kicked` are guarded by `lock`.
+    // @unchecked: `started`, `kicked` and `retryAt` are guarded by `lock`.
     private let lock = PThreadMutex()
     private let wake = PThreadCondition()
     private var started = false
     private var kicked = false
+    /// After a failed start, when `ensureStarted` may next try; nil: the
+    /// last start didn't fail.
+    private var retryAt: UInt64?
 
     /// Starts the scheduler if it isn't running (a forked child's cache
     /// starts its own), and wakes it to look at a new session.
     func kick(_ cache: SessionCache) {
         lock.withLock {
             kicked = true
-            if !started && !refresherIsManual() {
-                started = spawnDetachedThread(name: "hkdfguard-refresh") { [self] in
-                    run(cache)
-                }
-                if !started {
-                    // Sessions still work and still expire (hard expiry); the
-                    // next open tries again.
-                    refreshLog.error("could not start the session refresher thread")
-                }
-            }
+            startLocked(cache)
             wake.broadcast()
         }
+    }
+
+    /// Tries again to start a scheduler that could not be started when a
+    /// session was opened, at most once a second. Every call that reuses a
+    /// session makes this one: a process that keeps using the sessions it
+    /// has may never open another, and without the scheduler nothing
+    /// re-reads the policy or the key file for them before they expire.
+    func ensureStarted(_ cache: SessionCache) {
+        lock.withLock {
+            if let retryAt, sessionClockNow() >= retryAt {
+                startLocked(cache)
+            }
+        }
+    }
+
+    /// The caller holds `lock`.
+    private func startLocked(_ cache: SessionCache) {
+        guard !started, !refresherIsManual() else { return }
+        started = spawnRefresher { [self] in run(cache) }
+        if started {
+            retryAt = nil
+        } else {
+            // Sessions still work and still expire (hard expiry).
+            retryAt = sessionClockNow() &+ nanosecondsPerSecond
+            refreshLog.error("could not start the session refresher thread")
+        }
+    }
+
+    /// Whether the scheduler is running, for the tests.
+    var isStarted: Bool {
+        lock.withLock { started }
     }
 
     private func run(_ cache: SessionCache) {
@@ -79,6 +104,15 @@ final class SessionRefresher: @unchecked Sendable {
             }
         }
     }
+}
+
+private func spawnRefresher(_ body: @escaping @Sendable () -> Void) -> Bool {
+    #if DEBUG || HKDFGUARD_FUZZING
+    if SessionTestSeams.refresherStartFails {
+        return false
+    }
+    #endif
+    return spawnDetachedThread(name: "hkdfguard-refresh", body)
 }
 
 private func refresherIsManual() -> Bool {

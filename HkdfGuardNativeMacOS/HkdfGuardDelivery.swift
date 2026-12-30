@@ -616,10 +616,15 @@ private func wrapEnvelopeUnderPolicy(
     case .failure(let failure): return .failure(DeliveryFailure(failure))
     case .success(let read): state = read
     }
-    guard state.floor <= saturatingTime(now, plus: skew) else {
+    // Neither the floor nor any entry may be further ahead than an envelope
+    // could have been when it was accepted. One entry dated years ahead
+    // would otherwise refuse every later envelope until that date, as older
+    // than the latest accepted.
+    let latest = state.entries.reduce(state.floor) { max($0, $1.createdAt) }
+    guard latest <= saturatingTime(now, plus: skew) else {
         return .failure(DeliveryFailure(
             .fileMalformed,
-            "\(whose)'s replay state in \(folder.path) says one created at \(state.floor) was accepted, which is ahead of this Mac's clock (\(now)): check the clock and, if it is right, delete \(DeliveryStateFolder.stateName(service, secret: secretName)) there"))
+            "\(whose)'s replay state in \(folder.path) says one created at \(latest) was accepted, which is ahead of this Mac's clock (\(now)): check the clock and, if it is right, delete \(DeliveryStateFolder.stateName(service, secret: secretName)) there"))
     }
     if case .replayed(let why) = state.verdict(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: now, whose: whose) {
         return .failure(DeliveryFailure(.envelopeReplayed, "the \(noun) was refused as a replay: \(why)"))

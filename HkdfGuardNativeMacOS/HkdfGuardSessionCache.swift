@@ -508,7 +508,6 @@ final class SessionCache: @unchecked Sendable {
     private var wrapped: [SessionCacheKey: SessionEntry] = [:]
     private let slabLock = PThreadMutex()
     private var slabValue: SessionSlab?
-    /// Wrapped-key sessions' slots (§16.8), mapped as they are needed.
     /// Wrapped-key sessions' slots (§16.8). Replaced only by
     /// `dropSlabForTests`; guarded by `slabLock`.
     private var chunksValue = WrappedSlotChunks()
@@ -616,6 +615,7 @@ final class SessionCache: @unchecked Sendable {
                     end(session) // spec §5.5: never used past its idle timeout
                     continue
                 }
+                refresher.ensureStarted(self)
                 return (HKDFGuardStatus.success.rawValue, session)
             case .opening(let opening):
                 let result = opening.wait()
