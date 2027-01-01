@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 script=$work/postinstall
 sed -e "s/^trusted_uid=0\$/trusted_uid=$(id -u)/" \
     -e "s/^new_owner=root:wheel\$/new_owner=$(id -u):$(id -g)/" "$source" >"$script"
-[ "$(diff "$source" "$script" | grep -c '^>' || true)" = 2 ] \
+[[ "$(diff "$source" "$script" | grep -c '^>' || true)" = 2 ]] \
     || { echo "test-postinstall: $source does not have the two constants to replace" >&2; exit 2; }
 
 support="Library/Application Support"
@@ -32,10 +32,10 @@ check() { # <what> <command...>
         failures=$((failures + 1))
     fi
 }
-absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+absent() { [[ ! -e "$1" ]] && [[ ! -L "$1" ]]; }
 logged() { grep -q "$1" "$work/log"; }
-empty() { [ -z "$(ls -A "$1")" ]; }
-mode_is() { [ "$(stat -f '%Lp' "$1")" = "$2" ]; }
+empty() { [[ -z "$(ls -A "$1")" ]]; }
+mode_is() { [[ "$(stat -f '%Lp' "$1")" = "$2" ]]; }
 
 # A volume as the package's payload leaves it, and a folder of someone else's.
 volume() {
@@ -128,5 +128,5 @@ rm "$v/$support/HkdfGuard/v1/hkdfguard"
 run
 check "links nothing without the CLI" absent "$v/usr/local"
 
-[ "$failures" = 0 ] || { echo "test-postinstall: $failures checks failed" >&2; exit 1; }
+[[ "$failures" = 0 ]] || { echo "test-postinstall: $failures checks failed" >&2; exit 1; }
 echo "test-postinstall: all checks passed"

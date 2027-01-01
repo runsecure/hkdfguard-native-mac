@@ -25,7 +25,7 @@ git -C "$work/src" remote add origin https://github.com/llvm/llvm-project
 git -C "$work/src" sparse-checkout set compiler-rt/lib/fuzzer
 git -C "$work/src" fetch -q --depth 1 --filter=blob:none origin "$LLVM_COMMIT"
 git -C "$work/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
-[ "$(git -C "$work/src" rev-parse HEAD)" = "$LLVM_COMMIT" ] || { echo "build-libfuzzer: fetched another commit than $LLVM_COMMIT" >&2; exit 1; }
+[[ "$(git -C "$work/src" rev-parse HEAD)" = "$LLVM_COMMIT" ]] || { echo "build-libfuzzer: fetched another commit than $LLVM_COMMIT" >&2; exit 1; }
 
 mkdir -p "$work/obj"
 for source in "$work"/src/compiler-rt/lib/fuzzer/*.cpp; do
