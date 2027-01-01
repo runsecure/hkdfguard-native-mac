@@ -64,43 +64,43 @@ fail() { echo "error: $*" >&2; exit 1; }
 
 # The release version lives in one place: MARKETING_VERSION in the Xcode
 # project, which build-dist.sh bakes into the app as CFBundleShortVersionString.
-[ -f "$APP_SRC/Contents/Info.plist" ] || fail "missing $APP_SRC -- run build-dist.sh first"
+[[ -f "$APP_SRC/Contents/Info.plist" ]] || fail "missing $APP_SRC -- run build-dist.sh first"
 APP_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP_SRC/Contents/Info.plist" 2>/dev/null)" \
     || fail "$APP_SRC has no CFBundleShortVersionString"
 VERSION="${HKDFGUARD_PKG_VERSION:-$APP_VERSION}"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     || fail "the package version must be MAJOR.MINOR.PATCH (got '${VERSION}')"
-[ "$VERSION" = "$APP_VERSION" ] \
+[[ "$VERSION" = "$APP_VERSION" ]] \
     || fail "HKDFGUARD_PKG_VERSION=$VERSION does not match the built app's version $APP_VERSION (MARKETING_VERSION); rebuild dist/ or drop the override"
 
 UNSIGNED="${HKDFGUARD_PKG_UNSIGNED:-}"
 NOTARY_PROFILE="${HKDFGUARD_NOTARY_PROFILE:-}"
 
 TEAM_ID="${HKDFGUARD_TEAM_ID:-}"
-if [ -z "$TEAM_ID" ]; then
+if [[ -z "$TEAM_ID" ]]; then
     TEAM_ID="$(grep -o 'DEVELOPMENT_TEAM = [A-Z0-9]*;' "$ROOT/HkdfGuardNativeMacOS.xcodeproj/project.pbxproj" \
         | sort -u | sed 's/DEVELOPMENT_TEAM = //; s/;//')"
-    [ "$(wc -l <<<"$TEAM_ID" | tr -d ' ')" = 1 ] && [ -n "$TEAM_ID" ] \
+    [[ "$(wc -l <<<"$TEAM_ID" | tr -d ' ')" = 1 ]] && [[ -n "$TEAM_ID" ]] \
         || fail "could not determine a single DEVELOPMENT_TEAM from the project; set HKDFGUARD_TEAM_ID"
 fi
 
-if [ "$UNSIGNED" = 1 ]; then
+if [[ "$UNSIGNED" = 1 ]]; then
     OUT_NAME="hkdfguard-native-macos-$VERSION-osx-arm64-UNSIGNED.pkg"
     echo "note: HKDFGUARD_PKG_UNSIGNED=1 -- unsigned, unnotarized; for local layout testing only" >&2
 else
     OUT_NAME="hkdfguard-native-macos-$VERSION-osx-arm64.pkg"
-    [ -n "$NOTARY_PROFILE" ] || fail "set HKDFGUARD_NOTARY_PROFILE (or HKDFGUARD_PKG_UNSIGNED=1 for a local test build)"
+    [[ -n "$NOTARY_PROFILE" ]] || fail "set HKDFGUARD_NOTARY_PROFILE (or HKDFGUARD_PKG_UNSIGNED=1 for a local test build)"
     IDENTITY="${HKDFGUARD_INSTALLER_IDENTITY:-}"
     identities="$(security find-identity -v)"
-    if [ -z "$IDENTITY" ]; then
+    if [[ -z "$IDENTITY" ]]; then
         # Exactly one for this team, or stop -- never guess between two, as
         # build-release.sh does for the Developer ID Application identity.
         matches="$(grep -o "\"Developer ID Installer: [^\"]*($TEAM_ID)\"" <<<"$identities" | tr -d '"' | LC_ALL=C sort -u)" || true
         count="$(printf '%s' "$matches" | grep -c . || true)"
-        [ "$count" -le 1 ] || fail "found $count \"Developer ID Installer\" identities for team $TEAM_ID; set HKDFGUARD_INSTALLER_IDENTITY to the one to use"
+        [[ "$count" -le 1 ]] || fail "found $count \"Developer ID Installer\" identities for team $TEAM_ID; set HKDFGUARD_INSTALLER_IDENTITY to the one to use"
         IDENTITY="$matches"
     fi
-    [ -n "$IDENTITY" ] && grep -qF "\"$IDENTITY\"" <<<"$identities" || fail "$(cat <<EOF
+    [[ -n "$IDENTITY" ]] && grep -qF "\"$IDENTITY\"" <<<"$identities" || fail "$(cat <<EOF
 no "Developer ID Installer" certificate for team $TEAM_ID in your keychain.
 Create one in Xcode > Settings > Accounts > (your team) > Manage Certificates
 > + > Developer ID Installer, then check with: security find-identity -v
@@ -129,35 +129,35 @@ assert_entitlements() {
     actual="$(codesign -d --entitlements - "$file" 2>/dev/null \
         | awk '/^\t\[Key\] /{sub(/^\t\[Key\] /, ""); print}' | sort)"
     expected="$(printf '%s\n' "$@" | sed '/^$/d' | sort)"
-    [ "$actual" = "$expected" ] \
+    [[ "$actual" = "$expected" ]] \
         || fail "$file: entitlements are [$(tr '\n' ' ' <<<"$actual")], expected [$(tr '\n' ' ' <<<"$expected")]"
 }
 
 echo "==> Checking dist/ input"
 for f in "$DYLIB_NAME" "$HEADER_NAME" "$CLI_NAME" SHA256SUMS; do
-    [ -f "$LIB_DIR/$f" ] || fail "missing $LIB_DIR/$f -- run build-dist.sh first"
+    [[ -f "$LIB_DIR/$f" ]] || fail "missing $LIB_DIR/$f -- run build-dist.sh first"
 done
-[ -d "$APP_SRC" ] || fail "missing $APP_SRC -- run build-dist.sh first"
+[[ -d "$APP_SRC" ]] || fail "missing $APP_SRC -- run build-dist.sh first"
 (cd "$LIB_DIR" && shasum -a 256 -c -s SHA256SUMS) || fail "$LIB_DIR does not match its SHA256SUMS"
 
 for f in "$LIB_DIR/$DYLIB_NAME" "$LIB_DIR/$CLI_NAME" "$APP_SRC"; do
     codesign --verify --strict --deep "$f" || fail "$f: signature does not verify"
-    [ "$(lipo -archs "$( [ -d "$f" ] && echo "$f/Contents/MacOS/$CLI_NAME" || echo "$f")")" = arm64 ] \
+    [[ "$(lipo -archs "$( [[ -d "$f" ]] && echo "$f/Contents/MacOS/$CLI_NAME" || echo "$f")")" = arm64 ]] \
         || fail "$f is not an arm64 build"
     info="$(codesign -dvv "$f" 2>&1)"
     grep -q "^TeamIdentifier=$TEAM_ID\$" <<<"$info" || fail "$f: not signed by team $TEAM_ID"
     # Hardened runtime: library validation and no DYLD_* overrides, as
     # build-dist.sh signed it. Re-checked here in case dist/ was touched.
     grep -q 'flags=0x10000(runtime)' <<<"$info" || fail "$f: hardened runtime flag missing"
-    if [ "$f" = "$LIB_DIR/$CLI_NAME" ]; then
+    if [[ "$f" = "$LIB_DIR/$CLI_NAME" ]]; then
         # The bare CLI must look for its dylib in its own folder and nowhere
         # else: any other rpath (a toolchain path under /Applications, say,
         # which the admin group can write) would be searched first.
         rpaths="$(otool -l "$f" | awk '/LC_RPATH/{r=1} r && /path /{print $2; r=0}')"
-        [ "$rpaths" = "@executable_path" ] \
+        [[ "$rpaths" = "@executable_path" ]] \
             || fail "$f must have exactly one rpath, @executable_path; found: $(tr '\n' ' ' <<<"$rpaths")"
     fi
-    if [ "$UNSIGNED" != 1 ]; then
+    if [[ "$UNSIGNED" != 1 ]]; then
         grep -q '^Authority=Developer ID Application:' <<<"$info" \
             || fail "$f: not Developer ID signed -- package only a HKDFGUARD_RELEASE=1 build"
     fi
@@ -170,24 +170,24 @@ assert_entitlements "$LIB_DIR/$DYLIB_NAME"
 assert_entitlements "$LIB_DIR/$CLI_NAME"
 assert_entitlements "$APP_SRC/Contents/Frameworks/$DYLIB_NAME"
 app_entitlements=(com.apple.application-identifier com.apple.developer.team-identifier keychain-access-groups)
-if [ "$UNSIGNED" = 1 ] && codesign -d --entitlements - "$APP_SRC" 2>/dev/null | grep -q 'get-task-allow'; then
+if [[ "$UNSIGNED" = 1 ]] && codesign -d --entitlements - "$APP_SRC" 2>/dev/null | grep -q 'get-task-allow'; then
     app_entitlements+=(com.apple.security.get-task-allow) # a local layout test of a development build only
 fi
 assert_entitlements "$APP_SRC/Contents/MacOS/$CLI_NAME" "${app_entitlements[@]}"
-if [ "$UNSIGNED" != 1 ]; then
+if [[ "$UNSIGNED" != 1 ]]; then
     # The bare dylib and CLI can't carry a stapled ticket; check that Apple's
     # ticket service publishes theirs, as build-dist.sh does, rather than
     # trust this Mac's Gatekeeper, which caches lookups by cdhash.
     ticket_url="https://api.apple-cloudkit.com/database/1/com.apple.gk.ticket-delivery/production/public/records/lookup"
     for f in "$LIB_DIR/$DYLIB_NAME" "$LIB_DIR/$CLI_NAME"; do
         cdhash="$(codesign -dvvv "$f" 2>&1 | sed -n 's/^CDHash=//p')"
-        [ -n "$cdhash" ] || fail "$f: could not read its cdhash"
+        [[ -n "$cdhash" ]] || fail "$f: could not read its cdhash"
         response="$STAGE/ticket-$cdhash.json"
         curl -fsS -m 20 -X POST -H 'Content-Type: application/json' \
             -d "{\"records\":[{\"recordName\":\"2/2/$cdhash\"}]}" "$ticket_url" -o "$response" \
             || fail "could not reach Apple's ticket service to check $f"
-        [ "$(plutil -extract records.0.recordType raw -o - "$response" 2>/dev/null)" = DeveloperIDTicket ] \
-            && [ -n "$(plutil -extract records.0.fields.signedTicket.value raw -o - "$response" 2>/dev/null)" ] \
+        [[ "$(plutil -extract records.0.recordType raw -o - "$response" 2>/dev/null)" = DeveloperIDTicket ]] \
+            && [[ -n "$(plutil -extract records.0.fields.signedTicket.value raw -o - "$response" 2>/dev/null)" ]] \
             || fail "$f (cdhash $cdhash) is not notarized -- package only a HKDFGUARD_RELEASE=1 build"
     done
     xcrun stapler validate "$APP_SRC" >/dev/null || fail "$APP_SRC has no valid stapled ticket"
@@ -234,7 +234,7 @@ count=0
 while plutil -extract "$count" xml1 -o /dev/null "$COMPONENT_PLIST" 2>/dev/null; do
     count=$((count + 1))
 done
-[ "$count" -ge 1 ] || fail "pkgbuild --analyze found no bundle in the payload"
+[[ "$count" -ge 1 ]] || fail "pkgbuild --analyze found no bundle in the payload"
 for ((i = 0; i < count; i++)); do
     plutil -replace "$i.BundleIsRelocatable" -bool NO "$COMPONENT_PLIST"
     plutil -replace "$i.BundleIsVersionChecked" -bool NO "$COMPONENT_PLIST"
@@ -279,7 +279,7 @@ EOF
 
 OUT="$STAGE/$OUT_NAME"
 echo "==> Building product archive"
-if [ "$UNSIGNED" = 1 ]; then
+if [[ "$UNSIGNED" = 1 ]]; then
     productbuild --distribution "$DIST_XML" --package-path "$STAGE/component" "$OUT" >/dev/null
 else
     productbuild --distribution "$DIST_XML" --package-path "$STAGE/component" \
@@ -290,13 +290,13 @@ fi
 # Notarize and staple
 # ---------------------------------------------------------------------------
 
-if [ "$UNSIGNED" != 1 ]; then
+if [[ "$UNSIGNED" != 1 ]]; then
     echo "==> Notarizing with keychain profile \"$NOTARY_PROFILE\""
     result="$STAGE/notary-result.json"
     xcrun notarytool submit "$OUT" --keychain-profile "$NOTARY_PROFILE" \
         --wait --output-format json >"$result" \
         || fail "notarytool submit failed: $(cat "$result")"
-    [ "$(plutil -extract status raw -o - "$result" 2>/dev/null)" = Accepted ] \
+    [[ "$(plutil -extract status raw -o - "$result" 2>/dev/null)" = Accepted ]] \
         || fail "notarization not accepted: $(cat "$result") -- run 'xcrun notarytool log <id> --keychain-profile $NOTARY_PROFILE'"
     xcrun stapler staple "$OUT" >/dev/null || fail "stapling the package failed"
 fi
@@ -306,7 +306,7 @@ fi
 # ---------------------------------------------------------------------------
 
 echo "==> Verifying $OUT_NAME"
-if [ "$UNSIGNED" != 1 ]; then
+if [[ "$UNSIGNED" != 1 ]]; then
     sig="$(pkgutil --check-signature "$OUT" 2>&1)" || fail "pkgutil --check-signature failed: $sig"
     grep -q 'Status: signed by a developer certificate issued by Apple for distribution' <<<"$sig" \
         || fail "package is not signed with a Developer ID certificate: $sig"
@@ -324,12 +324,12 @@ fi
 EXPANDED="$STAGE/expanded"
 pkgutil --expand-full "$OUT" "$EXPANDED" >/dev/null
 CPKG="$EXPANDED/component.pkg"
-[ -d "$CPKG/Payload" ] || fail "expanded package has no component payload"
+[[ -d "$CPKG/Payload" ]] || fail "expanded package has no component payload"
 
 # Exactly the expected top-level files, nothing more.
 expected="$(printf '%s\n' v1 "v1/$APP_NAME" "v1/$CLI_NAME" "v1/$DYLIB_NAME" "v1/$HEADER_NAME" v1/SHA256SUMS v1/uninstall.sh | sort)"
 actual="$(cd "$CPKG/Payload" && find . -mindepth 1 -not -path "./v1/$APP_NAME/*" | sed 's|^\./||' | sort)"
-[ "$expected" = "$actual" ] || fail "unexpected payload contents:
+[[ "$expected" = "$actual" ]] || fail "unexpected payload contents:
 $actual"
 
 # The bytes that ship are the bytes build-dist.sh verified.
@@ -337,7 +337,7 @@ for f in "$DYLIB_NAME" "$HEADER_NAME" "$CLI_NAME"; do
     cmp -s "$LIB_DIR/$f" "$CPKG/Payload/v1/$f" || fail "packaged $f differs from $LIB_DIR/$f"
 done
 codesign --verify --strict --deep "$CPKG/Payload/v1/$APP_NAME" || fail "packaged app does not verify"
-if [ "$UNSIGNED" != 1 ]; then
+if [[ "$UNSIGNED" != 1 ]]; then
     xcrun stapler validate "$CPKG/Payload/v1/$APP_NAME" >/dev/null \
         || fail "packaged app lost its stapled notarization ticket"
 fi
@@ -347,17 +347,17 @@ fi
 # the fourth digit from the right holds those bits).
 bom="$(lsbom -p fugm "$CPKG/Bom")"
 bad_owner="$(awk -F'\t' '$2 != 0 || $3 != 0' <<<"$bom")"
-[ -z "$bad_owner" ] || fail "payload entries not owned by root:wheel:
+[[ -z "$bad_owner" ]] || fail "payload entries not owned by root:wheel:
 $bad_owner"
 bad_mode="$(awk -F'\t' '{ m = substr($4, length($4) - 2); g = substr(m, 2, 1); o = substr(m, 3, 1); if (g ~ /[2367]/ || o ~ /[2367]/) print }' <<<"$bom")"
-[ -z "$bad_mode" ] || fail "payload entries writable by group or others:
+[[ -z "$bad_mode" ]] || fail "payload entries writable by group or others:
 $bad_mode"
 bad_special="$(awk -F'\t' '{ if (length($4) >= 4 && substr($4, length($4) - 3, 1) != "0") print }' <<<"$bom")"
-[ -z "$bad_special" ] || fail "payload entries with setuid, setgid, or sticky bits:
+[[ -z "$bad_special" ]] || fail "payload entries with setuid, setgid, or sticky bits:
 $bad_special"
 grep -q "\./v1/$CLI_NAME	0	0	100755" <<<"$bom" || fail "CLI is not root:wheel 0755 in the payload"
 
-[ -x "$CPKG/Scripts/postinstall" ] || fail "postinstall missing from the package"
+[[ -x "$CPKG/Scripts/postinstall" ]] || fail "postinstall missing from the package"
 grep -q 'hostArchitectures="arm64"' "$EXPANDED/Distribution" || fail "Distribution lacks the arm64 restriction"
 
 # ---------------------------------------------------------------------------

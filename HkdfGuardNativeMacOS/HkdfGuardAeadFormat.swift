@@ -283,10 +283,27 @@ func aeadOpen(_ algorithm: AeadAlgorithm, key: UnsafeRawBufferPointer, aad: Unsa
 /// 2^28 -- .NET's `EncryptionBudget` numbers. Random 96-bit nonces; 2^32 is
 /// NIST SP 800-38D's bound, and the margin is deliberate.
 final class EncryptionBudget: @unchecked Sendable {
-    // @unchecked: `count` and `limitReported` are guarded by `lock`.
+    // @unchecked: `own`, `warned` and `limitReported` are guarded by `lock`.
     private let lock = PThreadMutex()
-    private var count: UInt64 = 0
-    private var limitReported = false
+    /// What earlier, dropped entries of this key's carry slot counted.
+    private let base: UInt64
+    /// What this entry has counted itself.
+    private var own: UInt64 = 0
+    private var warned: Bool
+    private var limitReported: Bool
+
+    init(_ carried: Carried = Carried()) {
+        base = carried.count
+        warned = carried.warned
+        limitReported = carried.limitReported
+    }
+
+    /// What an entry starts from, and leaves behind when it is dropped.
+    struct Carried {
+        var count: UInt64 = 0
+        var warned = false
+        var limitReported = false
+    }
 
     static let warnAt: UInt64 = 1 << 28
     static let limit: UInt64 = 1 << 31
@@ -303,15 +320,16 @@ final class EncryptionBudget: @unchecked Sendable {
 
     enum Consumed: Equatable {
         case ok
-        /// This encryption reached the warning threshold exactly (event 1011).
+        /// The first encryption at or past the warning threshold (event 1011).
         case warning(count: UInt64, limit: UInt64)
-        /// At the limit: refused. `first` once per key (event 2010).
+        /// At the limit: refused. `first` once (event 2010).
         case refused(first: Bool, limit: UInt64)
     }
 
-    /// The encryptions counted so far.
-    var used: UInt64 {
-        lock.withLock { count }
+    /// The encryptions this entry counted itself, without its base, and
+    /// what has been reported.
+    var counted: (own: UInt64, warned: Bool, limitReported: Bool) {
+        lock.withLock { (own, warned, limitReported) }
     }
 
     /// Takes one unit, before encrypting. Not refunded if the encryption
@@ -319,27 +337,43 @@ final class EncryptionBudget: @unchecked Sendable {
     func consume() -> Consumed {
         let (warnAt, limit) = Self.limits
         return lock.withLock {
-            guard count < limit else {
+            let used = saturatingSum(base, own)
+            guard used < limit else {
                 defer { limitReported = true }
                 return .refused(first: !limitReported, limit: limit)
             }
-            count += 1
-            return count == warnAt ? .warning(count: count, limit: limit) : .ok
+            own += 1
+            guard used + 1 >= warnAt, !warned else {
+                return .ok
+            }
+            warned = true
+            return .warning(count: used + 1, limit: limit)
         }
     }
+}
+
+private func saturatingSum(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    return overflow ? .max : sum
 }
 
 /// Budgets by registry index, `HMAC-SHA-256(budget_key, key)`, so the index
 /// is no stable fingerprint of the key; two path spellings of one key file
 /// share one. An entry is taken at a session's first encryption with that
 /// key and algorithm, and given back when the session ends: then, if no
-/// other live session holds it and its count is below the keep threshold
-/// (2^16), it is removed, so a process using one wrapped key per object
-/// does not grow the registry for its whole life. An entry that reached the
-/// threshold is kept, and its count survives every later session of that
-/// key (spec §8, §16.9).
+/// other live session holds it and it has itself counted fewer than the
+/// keep threshold (2^16), it is removed, so a process using one wrapped key
+/// per object does not grow the registry for its whole life. An entry that
+/// reached the threshold is kept (spec §8, §16.9).
+///
+/// A removed entry's count is not lost: it is added to its slot of a table
+/// of fixed size, and the next entry made for that key starts from what the
+/// slot holds. So a caller that opens and releases a session for every
+/// value still reaches the warning and the limit. Keys that share a slot
+/// share its count, which can only make a key's count too high, never too
+/// low.
 final class EncryptionBudgets: @unchecked Sendable {
-    // @unchecked: `budgets` is guarded by `lock`. Lock order: a session's
+    // @unchecked: `budgets` and `carried` are guarded by `lock`. Lock order: a session's
     // budget lock, then this one, then an EncryptionBudget's.
     private let lock = PThreadMutex()
     private struct Entry {
@@ -347,6 +381,16 @@ final class EncryptionBudgets: @unchecked Sendable {
         var holders: Int
     }
     private var budgets: [[UInt8]: Entry] = [:]
+    /// What removed entries counted, by `slot(of:)`.
+    private var carried = [EncryptionBudget.Carried](repeating: .init(), count: carrySlots)
+
+    static let carrySlots = 4096
+
+    /// `index`'s slot: its first 12 bits. The index is keyed with a random
+    /// key of this process's, so which keys share one can't be chosen.
+    static func slot(of index: [UInt8]) -> Int {
+        Int(index[0]) << 4 | Int(index[1]) >> 4
+    }
 
     static let keepAt: UInt64 = 1 << 16
 
@@ -368,7 +412,7 @@ final class EncryptionBudgets: @unchecked Sendable {
                 budgets[index] = existing
                 return existing.budget
             }
-            let budget = EncryptionBudget()
+            let budget = EncryptionBudget(carried[Self.slot(of: index)])
             budgets[index] = Entry(budget: budget, holders: 1)
             return budget
         }
@@ -380,17 +424,29 @@ final class EncryptionBudgets: @unchecked Sendable {
         lock.withLock {
             guard var entry = budgets[index] else { return }
             entry.holders -= 1
-            if entry.holders <= 0 && entry.budget.used < Self.keepThreshold {
-                budgets.removeValue(forKey: index)
-            } else {
+            // Its own count, not the total with its base: past a full slot,
+            // every later key's entry would otherwise be kept for good.
+            let counted = entry.budget.counted
+            guard entry.holders <= 0, counted.own < Self.keepThreshold else {
                 budgets[index] = entry
+                return
             }
+            budgets.removeValue(forKey: index)
+            let slot = Self.slot(of: index)
+            carried[slot].count = saturatingSum(carried[slot].count, counted.own)
+            carried[slot].warned = carried[slot].warned || counted.warned
+            carried[slot].limitReported = carried[slot].limitReported || counted.limitReported
         }
     }
 
     #if DEBUG || HKDFGUARD_FUZZING
     func removeAllForTests() {
         lock.withLock { budgets.removeAll() }
+        resetCarriedForTests()
+    }
+
+    func resetCarriedForTests() {
+        lock.withLock { carried = [EncryptionBudget.Carried](repeating: .init(), count: Self.carrySlots) }
     }
 
     var countForTests: Int {

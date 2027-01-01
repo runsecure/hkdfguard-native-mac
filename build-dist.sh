@@ -54,7 +54,7 @@ set -euo pipefail
 # Signing needs this user's login keychain, which root can't use: under sudo,
 # codesign fails with errSecInternalComponent and root-owned files are left
 # in the build folders. Run as yourself; nothing here needs root.
-if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+if [[ "$(/usr/bin/id -u)" -eq 0 ]]; then
     echo "error: don't run $(basename "$0") with sudo -- run it as yourself; nothing here needs root" >&2
     exit 1
 fi
@@ -80,16 +80,16 @@ environment_is_clean() {
         esac
         allowed=0
         for keep in "${BUILD_DIST_ENVIRONMENT[@]}"; do
-            [ "$name" = "$keep" ] && { allowed=1; break; }
+            [[ "$name" = "$keep" ]] && { allowed=1; break; }
         done
-        [ "$allowed" -eq 1 ] || return 1
+        [[ "$allowed" -eq 1 ]] || return 1
     done < <(compgen -e)
     return 0
 }
 if ! environment_is_clean; then
     kept=()
     for name in "${BUILD_DIST_ENVIRONMENT[@]}"; do
-        [ -n "${!name+set}" ] && kept+=("$name=${!name}")
+        [[ -n "${!name+set}" ]] && kept+=("$name=${!name}")
     done
     exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${kept[@]+"${kept[@]}"} "$BASH" "${BASH_SOURCE[0]}" "$@"
 fi
@@ -202,12 +202,12 @@ NOTARY_PROFILE="${HKDFGUARD_NOTARY_PROFILE:-}"
 APP_PROFILE="${HKDFGUARD_APP_PROFILE:-}"
 
 XCODE_AUTH_ARGS=()
-if [ -n "${HKDFGUARD_ASC_KEY_PATH:-}" ]; then
-    if [ -z "${HKDFGUARD_ASC_KEY_ID:-}" ] || [ -z "${HKDFGUARD_ASC_ISSUER_ID:-}" ]; then
+if [[ -n "${HKDFGUARD_ASC_KEY_PATH:-}" ]]; then
+    if [[ -z "${HKDFGUARD_ASC_KEY_ID:-}" ]] || [[ -z "${HKDFGUARD_ASC_ISSUER_ID:-}" ]]; then
         echo "error: HKDFGUARD_ASC_KEY_PATH requires HKDFGUARD_ASC_KEY_ID and HKDFGUARD_ASC_ISSUER_ID" >&2
         exit 2
     fi
-    [ -f "$HKDFGUARD_ASC_KEY_PATH" ] || { echo "error: HKDFGUARD_ASC_KEY_PATH does not exist: $HKDFGUARD_ASC_KEY_PATH" >&2; exit 2; }
+    [[ -f "$HKDFGUARD_ASC_KEY_PATH" ]] || { echo "error: HKDFGUARD_ASC_KEY_PATH does not exist: $HKDFGUARD_ASC_KEY_PATH" >&2; exit 2; }
     XCODE_AUTH_ARGS=(
         -authenticationKeyPath "$HKDFGUARD_ASC_KEY_PATH"
         -authenticationKeyID "$HKDFGUARD_ASC_KEY_ID"
@@ -215,7 +215,7 @@ if [ -n "${HKDFGUARD_ASC_KEY_PATH:-}" ]; then
     )
 fi
 
-if [ -n "$NOTARY_PROFILE" ] && [ "$APP_EXPORT" != "developer-id" ]; then
+if [[ -n "$NOTARY_PROFILE" ]] && [[ "$APP_EXPORT" != "developer-id" ]]; then
     echo "error: HKDFGUARD_NOTARY_PROFILE is set, but notarization requires HKDFGUARD_APP_EXPORT=developer-id (got $APP_EXPORT)" >&2
     exit 2
 fi
@@ -227,28 +227,28 @@ is_developer_id() { [[ "$SIGN_IDENTITY" == "Developer ID Application"* ]]; }
 
 # Notarization covers the dylib and bare CLI as well as the app bundle, so it
 # needs Developer ID on them too, not only on the app export.
-if [ -n "$NOTARY_PROFILE" ] && ! is_developer_id; then
+if [[ -n "$NOTARY_PROFILE" ]] && ! is_developer_id; then
     echo "error: HKDFGUARD_NOTARY_PROFILE is set, but HKDFGUARD_SIGN_IDENTITY is '$SIGN_IDENTITY'; notarization requires a \"Developer ID Application\" identity" >&2
     exit 2
 fi
 
 # A Developer ID profile only works with a Developer ID certificate and a
 # developer-id export.
-if [ -n "$APP_PROFILE" ]; then
+if [[ -n "$APP_PROFILE" ]]; then
     is_developer_id \
         || { echo "error: HKDFGUARD_APP_PROFILE is set, but HKDFGUARD_SIGN_IDENTITY is '$SIGN_IDENTITY'; a Developer ID profile needs a \"Developer ID Application\" identity" >&2; exit 2; }
-    [ "$APP_EXPORT" = "developer-id" ] \
+    [[ "$APP_EXPORT" = "developer-id" ]] \
         || { echo "error: HKDFGUARD_APP_PROFILE is set, but HKDFGUARD_APP_EXPORT is $APP_EXPORT; it requires developer-id" >&2; exit 2; }
 fi
 
-if [ "${HKDFGUARD_RELEASE:-}" = "1" ]; then
+if [[ "${HKDFGUARD_RELEASE:-}" = "1" ]]; then
     is_developer_id \
         || { echo "error: HKDFGUARD_RELEASE=1 requires HKDFGUARD_SIGN_IDENTITY to be a \"Developer ID Application\" identity (got '$SIGN_IDENTITY')" >&2; exit 2; }
-    [ "$APP_EXPORT" = "developer-id" ] \
+    [[ "$APP_EXPORT" = "developer-id" ]] \
         || { echo "error: HKDFGUARD_RELEASE=1 requires HKDFGUARD_APP_EXPORT=developer-id (got $APP_EXPORT)" >&2; exit 2; }
-    [ -n "$NOTARY_PROFILE" ] \
+    [[ -n "$NOTARY_PROFILE" ]] \
         || { echo "error: HKDFGUARD_RELEASE=1 requires HKDFGUARD_NOTARY_PROFILE: an unnotarized dylib or CLI is blocked by Gatekeeper once downloaded" >&2; exit 2; }
-elif ! is_developer_id || [ -z "$NOTARY_PROFILE" ]; then
+elif ! is_developer_id || [[ -z "$NOTARY_PROFILE" ]]; then
     echo "note: this is NOT a release build (signing: $SIGN_IDENTITY; notarization: ${NOTARY_PROFILE:-off})." >&2
     echo "      Gatekeeper will reject its dylib and CLI on other Macs. Use HKDFGUARD_RELEASE=1 for releases." >&2
 fi
@@ -265,7 +265,7 @@ fail() { echo "error: $*" >&2; exit 1; }
 assert_arch() {
     local file="$1" expected="$2" actual
     actual="$(lipo -archs "$file")"
-    [ "$actual" = "$expected" ] || fail "$file is built for '$actual', expected '$expected'"
+    [[ "$actual" = "$expected" ]] || fail "$file is built for '$actual', expected '$expected'"
 }
 
 # Tool output is captured into a variable before grepping, in every check
@@ -279,7 +279,7 @@ assert_arch() {
 assert_only_rpath() {
     local file="$1" expected="$2" rpaths
     rpaths="$(otool -l "$file" | awk '/LC_RPATH/{r=1} r && /path /{print $2; r=0}')"
-    [ "$rpaths" = "$expected" ] \
+    [[ "$rpaths" = "$expected" ]] \
         || fail "$file must have exactly one rpath, $expected; found: $(tr '\n' ' ' <<<"$rpaths")"
 }
 
@@ -295,7 +295,7 @@ assert_entitlements() {
     actual="$(codesign -d --entitlements - "$file" 2>/dev/null \
         | awk '/^\t\[Key\] /{sub(/^\t\[Key\] /, ""); print}' | sort)"
     expected="$(printf '%s\n' "$@" | sed '/^$/d' | sort)"
-    [ "$actual" = "$expected" ] \
+    [[ "$actual" = "$expected" ]] \
         || fail "$file: entitlements are [$(tr '\n' ' ' <<<"$actual")], expected [$(tr '\n' ' ' <<<"$expected")]"
 }
 
@@ -306,14 +306,51 @@ assert_stripped() {
     local file="$1" symbols
     # strip itself leaves one marker entry behind ("OPT radr://5614542"),
     # which names nothing.
-    symbols="$(nm -a "$file" | grep -v ' OPT radr://5614542$' || true)"
+    # --no-dyldinfo: only the symbol table is asked about. nm otherwise adds
+    # entries it makes up from the function starts dyld needs ("<redacted
+    # function 0>"), to a file whose Swift symbols the archive stripped.
+    symbols="$(nm -a --no-dyldinfo "$file" | grep -v ' OPT radr://5614542$' || true)"
     if grep -q -E '^[0-9a-f]* +- ' <<<"$symbols"; then
         fail "$file: still carries debug symbol entries (build-machine paths)"
     fi
-    symbols="$(nm -U "$file")"
+    symbols="$(nm -U --no-dyldinfo "$file")"
     if grep -q -E ' [a-z] ' <<<"$symbols"; then
         fail "$file: still carries local symbols"
     fi
+}
+
+# Asserts a build of the library, not yet stripped, has no test seam in it.
+# `symbols_file` is the library itself, or its dSYM's copy of the symbol table.
+TEST_SEAM_SYMBOLS='TestSeam|TestOverrides|ForTests|auditCapture|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'
+assert_no_test_seams() {
+    local symbols_file="$1" symbols
+    symbols="$(nm "$symbols_file")" || fail "$symbols_file: could not list its symbols"
+    # A name every build has, and stripping removes: without it, this file
+    # could not have shown a seam either.
+    grep -q 'EncryptionBudgets' <<<"$symbols" \
+        || fail "$symbols_file: has no internal symbols, so it can't be checked for test seams"
+    if grep -qE "$TEST_SEAM_SYMBOLS" <<<"$symbols"; then
+        fail "$symbols_file contains test seams; it was built with DEBUG or another test condition"
+    fi
+}
+
+# Asserts the library's exports are exactly the checked-in list (security
+# review B6): a function made public by mistake, or an entry point dropped,
+# stops the release here. Update the list with the change that adds or
+# removes an export.
+assert_exports() {
+    local file="$1" expected_exports actual_exports declared
+    expected_exports="$(grep -v '^#' "$EXPORTS" | LC_ALL=C sort -u)"
+    actual_exports="$(nm -gUj "$file" | LC_ALL=C sort -u)"
+    if [[ "$expected_exports" != "$actual_exports" ]]; then
+        echo "  expected (<) vs exported (>):" >&2
+        diff <(printf '%s\n' "$expected_exports") <(printf '%s\n' "$actual_exports") >&2 || true
+        fail "$file's exports differ from $EXPORTS"
+    fi
+    # And every C function the header declares is among them.
+    for declared in $(grep -oE '\bhkdfguard_[a-z0-9_]+\(' "$HEADER" | tr -d '(' | LC_ALL=C sort -u); do
+        grep -qx "_$declared" <<<"$actual_exports" || fail "hkdfguard.h declares $declared, which $file does not export"
+    done
 }
 
 # Asserts a signature verifies strictly and carries the hardened-runtime
@@ -352,11 +389,11 @@ assert_identity() {
 assert_in_ticket() {
     local file="$1" log="$2" cdhash i entry
     cdhash="$(codesign -dvvv "$file" 2>&1 | sed -n 's/^CDHash=//p')"
-    [ -n "$cdhash" ] || fail "$file: could not read its cdhash"
+    [[ -n "$cdhash" ]] || fail "$file: could not read its cdhash"
     for ((i = 0; ; i++)); do
         entry="$(plist_value "$log" "ticketContents.$i.cdhash")"
-        [ -n "$entry" ] || break
-        [ "$entry" = "$cdhash" ] && return 0
+        [[ -n "$entry" ]] || break
+        [[ "$entry" = "$cdhash" ]] && return 0
     done
     fail "$file (cdhash $cdhash) is not in the notarization ticket: $(cat "$log")"
 }
@@ -377,14 +414,14 @@ TICKET_LOOKUP_URL="https://api.apple-cloudkit.com/database/1/com.apple.gk.ticket
 assert_ticket_published() {
     local file="$1" cdhash response attempt
     cdhash="$(codesign -dvvv "$file" 2>&1 | sed -n 's/^CDHash=//p')"
-    [ -n "$cdhash" ] || fail "$file: could not read its cdhash"
+    [[ -n "$cdhash" ]] || fail "$file: could not read its cdhash"
     response="$WORK/ticket-$cdhash.json"
     for attempt in $(seq 1 12); do
         if curl -fsS -m 20 -X POST -H 'Content-Type: application/json' \
                 -d "{\"records\":[{\"recordName\":\"2/2/$cdhash\"}]}" \
                 "$TICKET_LOOKUP_URL" -o "$response" 2>/dev/null \
-            && [ "$(plist_value "$response" records.0.recordType)" = DeveloperIDTicket ] \
-            && [ -n "$(plist_value "$response" records.0.fields.signedTicket.value)" ]; then
+            && [[ "$(plist_value "$response" records.0.recordType)" = DeveloperIDTicket ]] \
+            && [[ -n "$(plist_value "$response" records.0.fields.signedTicket.value)" ]]; then
             return 0
         fi
         sleep 15
@@ -420,7 +457,7 @@ notarize_arch() {
     xcrun notarytool submit "$submission" --keychain-profile "$NOTARY_PROFILE" \
         --wait --output-format json >"$result" \
         || fail "notarytool submit failed for $rid: $(cat "$result")"
-    [ "$(plist_value "$result" status)" = "Accepted" ] \
+    [[ "$(plist_value "$result" status)" = "Accepted" ]] \
         || fail "notarization of $rid not accepted: $(cat "$result") -- run 'xcrun notarytool log <id> --keychain-profile $NOTARY_PROFILE' for details"
     id="$(plist_value "$result" id)"
     xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" "$log" >/dev/null \
@@ -472,13 +509,11 @@ build_arch() {
         DEVELOPMENT_TEAM="$TEAM_ID" \
         'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_RELEASE_BUILD' \
         build
-    [ -f "$dylib_dir/$DYLIB_NAME" ] || fail "expected $dylib_dir/$DYLIB_NAME after the xcodebuild above"
+    [[ -f "$dylib_dir/$DYLIB_NAME" ]] || fail "expected $dylib_dir/$DYLIB_NAME after the xcodebuild above"
     # HKDFGUARD_RELEASE_BUILD makes the library refuse to compile alongside
     # DEBUG, HKDFGUARD_FUZZING or HKDFGUARD_BENCH; this checks the result
     # too, before anything is stripped: no test seam's symbol is in it.
-    if nm "$dylib_dir/$DYLIB_NAME" | grep -qE 'TestSeams|DeliveryCounters|MemoryDeliveryKeyStore|SoftwareDeliveryKeyProvider'; then
-        fail "$dylib_dir/$DYLIB_NAME contains test seams; it was built with DEBUG or another test condition"
-    fi
+    assert_no_test_seams "$dylib_dir/$DYLIB_NAME"
 
     echo "==> Building hkdfguard for $arch (release)"
     # A dedicated --scratch-path: SwiftPM caches the evaluated manifest (and
@@ -504,7 +539,7 @@ build_arch() {
         --scratch-path "$scratch" \
         -Xswiftc -DHKDFGUARD_STRICT_HARDENING \
         --show-bin-path)"
-    [ -f "$cli_bin_dir/hkdfguard" ] || fail "expected CLI at $cli_bin_dir/hkdfguard"
+    [[ -f "$cli_bin_dir/hkdfguard" ]] || fail "expected CLI at $cli_bin_dir/hkdfguard"
 
     echo "==> Assembling $out"
     cp "$dylib_dir/$DYLIB_NAME" "$out/"
@@ -521,22 +556,7 @@ build_arch() {
     strip -no_code_signature_warning "$out/hkdfguard"
 
     echo "==> Checking $rid/$DYLIB_NAME's exports against $(basename "$EXPORTS")"
-    # Exactly the checked-in list (security review B6): a function made
-    # public by mistake, or an entry point dropped, stops the release here.
-    # Update the list with the change that adds or removes an export.
-    local expected_exports actual_exports
-    expected_exports="$(grep -v '^#' "$EXPORTS" | LC_ALL=C sort -u)"
-    actual_exports="$(nm -gUj "$out/$DYLIB_NAME" | LC_ALL=C sort -u)"
-    if [ "$expected_exports" != "$actual_exports" ]; then
-        echo "  expected (<) vs exported (>):" >&2
-        diff <(printf '%s\n' "$expected_exports") <(printf '%s\n' "$actual_exports") >&2 || true
-        fail "$rid/$DYLIB_NAME's exports differ from $EXPORTS"
-    fi
-    # And every C function the header declares is among them.
-    local declared
-    for declared in $(grep -oE '\bhkdfguard_[a-z0-9_]+\(' "$HEADER" | tr -d '(' | LC_ALL=C sort -u); do
-        grep -qx "_$declared" <<<"$actual_exports" || fail "hkdfguard.h declares $declared, which $rid/$DYLIB_NAME does not export"
-    done
+    assert_exports "$out/$DYLIB_NAME"
 
     echo "==> Making $rid/hkdfguard self-contained"
     # As linked (see Package.swift), the CLI finds the dylib via an -rpath
@@ -557,7 +577,7 @@ build_arch() {
     local cli="$out/hkdfguard"
     local rpath
     while read -r rpath; do
-        [ -n "$rpath" ] && install_name_tool -delete_rpath "$rpath" "$cli"
+        [[ -n "$rpath" ]] && install_name_tool -delete_rpath "$rpath" "$cli"
     done < <(otool -l "$cli" | awk '/LC_RPATH/{r=1} r && /path /{print $2; r=0}')
     install_name_tool -add_rpath "@executable_path" "$cli"
     assert_only_rpath "$cli" "@executable_path"
@@ -593,7 +613,7 @@ build_arch() {
     help="$("$cli" --help 2>&1)" || fail "$cli --help exited non-zero: $help"
     grep -qi usage <<<"$help" || fail "$cli --help did not print usage"
 
-    if [ -n "$NOTARY_PROFILE" ]; then
+    if [[ -n "$NOTARY_PROFILE" ]]; then
         notarize_arch "$rid" "$out"
     fi
 
@@ -628,11 +648,11 @@ build_app() {
     # script names the production file.
     local expected_group="$TEAM_ID.$ACCESS_GROUP_SUFFIX"
     local entitlements_file="hkdfguard.entitlements"
-    if [ "$APP_EXPORT" != "developer-id" ]; then
+    if [[ "$APP_EXPORT" != "developer-id" ]]; then
         expected_group="$TEAM_ID.$TEST_ACCESS_GROUP_SUFFIX"
         entitlements_file="hkdfguard.tests.entitlements"
     fi
-    [ -f "$CLI_PKG/$entitlements_file" ] || fail "missing $CLI_PKG/$entitlements_file"
+    [[ -f "$CLI_PKG/$entitlements_file" ]] || fail "missing $CLI_PKG/$entitlements_file"
 
     echo
     echo "==================== osx-arm64-app ($APP_NAME, export: $APP_EXPORT) ===================="
@@ -644,7 +664,7 @@ build_app() {
     # HKDFGUARD_RELEASE_BUILD always (see the library's
     # HkdfGuardSessionTestSeams.swift): this archive is what ships.
     local strict_conditions=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_RELEASE_BUILD')
-    if [ "$APP_EXPORT" = "developer-id" ]; then
+    if [[ "$APP_EXPORT" = "developer-id" ]]; then
         strict_conditions=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HKDFGUARD_RELEASE_BUILD HKDFGUARD_STRICT_HARDENING')
     fi
 
@@ -657,7 +677,7 @@ build_app() {
     # every other target gets an empty specifier.
     local provisioning_args=(-allowProvisioningUpdates ${XCODE_AUTH_ARGS[@]+"${XCODE_AUTH_ARGS[@]}"})
     local manual_signing=()
-    if [ -n "$APP_PROFILE" ]; then
+    if [[ -n "$APP_PROFILE" ]]; then
         provisioning_args=()
         local profile_key
         profile_key="HKDFGUARD_PROFILE_FOR_$(tr -c 'A-Za-z0-9_\n' '_' <<<"$APP_TARGET")"
@@ -691,7 +711,7 @@ build_app() {
     plutil -create xml1 "$options"
     plutil -insert method -string "$APP_EXPORT" "$options"
     plutil -insert teamID -string "$TEAM_ID" "$options"
-    if [ -n "$APP_PROFILE" ]; then
+    if [[ -n "$APP_PROFILE" ]]; then
         plutil -insert signingStyle -string manual "$options"
         plutil -insert signingCertificate -string "$SIGN_IDENTITY" "$options"
         # PlistBuddy, not plutil: the bundle ID's dots would read as a key path.
@@ -711,8 +731,8 @@ build_app() {
     local app="$export_dir/$APP_NAME"
     local exe="$app/Contents/MacOS/$APP_EXECUTABLE"
     local embedded_dylib="$app/Contents/Frameworks/$DYLIB_NAME"
-    [ -x "$exe" ] || fail "expected $exe after export"
-    [ -f "$embedded_dylib" ] || fail "expected the dylib embedded at $embedded_dylib"
+    [[ -x "$exe" ]] || fail "expected $exe after export"
+    [[ -f "$embedded_dylib" ]] || fail "expected the dylib embedded at $embedded_dylib"
 
     echo "==> Verifying $APP_NAME"
     codesign --verify --strict --deep --verbose=1 "$app" \
@@ -724,7 +744,7 @@ build_app() {
     info="$(codesign -dvv "$app" 2>&1)"
     grep -q 'flags=0x10000(runtime)' <<<"$info" || fail "$app: hardened runtime flag missing"
     grep -q "^TeamIdentifier=$TEAM_ID\$" <<<"$info" || fail "$app: not signed by team $TEAM_ID"
-    if [ "$APP_EXPORT" = "developer-id" ]; then
+    if [[ "$APP_EXPORT" = "developer-id" ]]; then
         grep -q '^Timestamp=' <<<"$info" || fail "$app: secure timestamp missing"
         grep -q '^Authority=Developer ID Application:' <<<"$info" || fail "$app: not signed with a Developer ID Application certificate"
     fi
@@ -734,14 +754,30 @@ build_app() {
     info="$(codesign -dv "$embedded_dylib" 2>&1)"
     grep -q "^TeamIdentifier=$TEAM_ID\$" <<<"$info" || fail "$embedded_dylib: not signed by team $TEAM_ID"
 
+    # The embedded copy is a build of its own, not dist/osx-arm64's, so it
+    # gets the same checks. The archive strips it (STRIP_STYLE in the
+    # project), so its symbols are read from the dSYM made just before that,
+    # which the UUID ties to this very build.
+    local dsym="$archive/dSYMs/$DYLIB_NAME.dSYM/Contents/Resources/DWARF/$DYLIB_NAME"
+    [[ -f "$dsym" ]] || fail "expected the embedded dylib's dSYM at $dsym"
+    local built_uuid dsym_uuid
+    built_uuid="$(dwarfdump --uuid "$embedded_dylib" | awk '{print $2}')"
+    dsym_uuid="$(dwarfdump --uuid "$dsym" | awk '{print $2}')"
+    [[ -n "$built_uuid" ]] && [[ "$built_uuid" = "$dsym_uuid" ]] \
+        || fail "$dsym (UUID $dsym_uuid) is not of the embedded dylib (UUID $built_uuid)"
+    assert_no_test_seams "$dsym"
+    assert_stripped "$embedded_dylib"
+    assert_stripped "$exe"
+    assert_exports "$embedded_dylib"
+
     # The app's own keychain identity and nothing more. A development
     # export may also be debuggable (get-task-allow: older Xcodes add it
     # to a "debugging" export, Xcode 27 does not); either way it holds only
     # the test-only access group (checked below) and is never packaged:
     # build-pkg.sh accepts only the developer-id set.
     local app_entitlements=(com.apple.application-identifier com.apple.developer.team-identifier keychain-access-groups)
-    if [ "$APP_EXPORT" != "developer-id" ] \
-        && codesign -d --entitlements - "$exe" 2>/dev/null | grep -q 'com\.apple\.security\.get-task-allow'; then
+    info="$(codesign -d --entitlements - "$exe" 2>/dev/null)"
+    if [[ "$APP_EXPORT" != "developer-id" ]] && grep -q 'com\.apple\.security\.get-task-allow' <<<"$info"; then
         app_entitlements+=(com.apple.security.get-task-allow)
         echo "    note: this export is debuggable (get-task-allow)"
     fi
@@ -757,16 +793,16 @@ build_app() {
         || fail "$app: could not read entitlements"
     local first_group
     first_group="$(plist_value "$entitlements" keychain-access-groups.0)"
-    [ "$first_group" = "$expected_group" ] \
+    [[ "$first_group" = "$expected_group" ]] \
         || fail "$app: first keychain-access-groups entry is '$first_group', expected '$expected_group'"
     # Exactly that one group: a second entry would be readable too.
-    [ -z "$(plist_value "$entitlements" keychain-access-groups.1)" ] \
+    [[ -z "$(plist_value "$entitlements" keychain-access-groups.1)" ]] \
         || fail "$app: carries more than one keychain access group"
     # The test-only group belongs to the unhardened test host, the Debug
     # builds and a debugging export; a shipped bundle carrying it would
     # share KEKs with them. And the reverse: nothing debuggable may hold the
     # production group.
-    if [ "$APP_EXPORT" = "developer-id" ]; then
+    if [[ "$APP_EXPORT" = "developer-id" ]]; then
         if grep -q 'com\.hkdfguard\.tests\.keys' "$entitlements"; then
             fail "$app: carries the test-only com.hkdfguard.tests.keys access group"
         fi
@@ -778,36 +814,36 @@ build_app() {
     fi
 
     local profile="$app/Contents/embedded.provisionprofile"
-    [ -f "$profile" ] || fail "$app: no embedded provisioning profile (the access-group entitlement requires one)"
+    [[ -f "$profile" ]] || fail "$app: no embedded provisioning profile (the access-group entitlement requires one)"
     local profile_plist="$WORK/profile.plist"
     security cms -D -i "$profile" >"$profile_plist" 2>/dev/null || fail "$profile: could not decode"
-    [ "$(plist_value "$profile_plist" TeamIdentifier.0)" = "$TEAM_ID" ] \
+    [[ "$(plist_value "$profile_plist" TeamIdentifier.0)" = "$TEAM_ID" ]] \
         || fail "$profile: not issued for team $TEAM_ID"
-    if [ -n "$APP_PROFILE" ]; then
-        [ "$(plist_value "$profile_plist" Name)" = "$APP_PROFILE" ] \
+    if [[ -n "$APP_PROFILE" ]]; then
+        [[ "$(plist_value "$profile_plist" Name)" = "$APP_PROFILE" ]] \
             || fail "$profile: is '$(plist_value "$profile_plist" Name)', expected HKDFGUARD_APP_PROFILE '$APP_PROFILE'"
     fi
     local profile_group
     profile_group="$(plist_value "$profile_plist" Entitlements.keychain-access-groups.0)"
-    [ "$profile_group" = "$expected_group" ] || [ "$profile_group" = "$TEAM_ID.*" ] \
+    [[ "$profile_group" = "$expected_group" ]] || [[ "$profile_group" = "$TEAM_ID.*" ]] \
         || fail "$profile: does not grant '$expected_group' (grants '$profile_group')"
-    if [ "$APP_EXPORT" = "developer-id" ]; then
-        [ "$(plist_value "$profile_plist" ProvisionsAllDevices)" = "true" ] \
+    if [[ "$APP_EXPORT" = "developer-id" ]]; then
+        [[ "$(plist_value "$profile_plist" ProvisionsAllDevices)" = "true" ]] \
             || fail "$profile: not a Developer ID profile (it does not provision all devices)"
     else
-        [ -n "$(plist_value "$profile_plist" ProvisionedDevices.0)" ] \
+        [[ -n "$(plist_value "$profile_plist" ProvisionedDevices.0)" ]] \
             || fail "$profile: expected a development profile with registered devices"
         echo "    note: development-signed; launches only on Macs registered in this profile"
     fi
 
-    if [ -n "$NOTARY_PROFILE" ]; then
+    if [[ -n "$NOTARY_PROFILE" ]]; then
         echo "==> Notarizing with keychain profile \"$NOTARY_PROFILE\""
         local submission="$WORK/notarize.zip" result="$WORK/notary-result.json"
         ditto -c -k --keepParent "$app" "$submission"
         xcrun notarytool submit "$submission" --keychain-profile "$NOTARY_PROFILE" \
             --wait --output-format json >"$result" \
             || fail "notarytool submit failed: $(cat "$result")"
-        [ "$(plist_value "$result" status)" = "Accepted" ] \
+        [[ "$(plist_value "$result" status)" = "Accepted" ]] \
             || fail "notarization not accepted: $(cat "$result") -- run 'xcrun notarytool log <id> --keychain-profile $NOTARY_PROFILE' for details"
         xcrun stapler staple "$app" || fail "stapling the notarization ticket failed"
         xcrun stapler validate "$app" || fail "stapled ticket does not validate"
@@ -816,7 +852,7 @@ build_app() {
             || fail "Gatekeeper rejects $app: $assessment"
         grep -q 'source=Notarized Developer ID' <<<"$assessment" \
             || fail "Gatekeeper does not report $app as notarized: $assessment"
-    elif [ "$APP_EXPORT" = "developer-id" ]; then
+    elif [[ "$APP_EXPORT" = "developer-id" ]]; then
         echo "    note: not notarized (HKDFGUARD_NOTARY_PROFILE unset); Gatekeeper will block it on other Macs"
     fi
 
@@ -847,17 +883,17 @@ preflight_app() {
     # The hardware, not this shell: hw.optional.arm64 is 1 on Apple silicon
     # even under Rosetta, and does not exist on Intel. The arm64 smoke tests
     # below have to launch what was just built.
-    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] \
+    [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]] \
         || fail "build-dist.sh builds arm64 only and must run on an Apple silicon Mac"
 
-    if [ -z "$TEAM_ID" ]; then
+    if [[ -z "$TEAM_ID" ]]; then
         TEAM_ID="$(xcodebuild -project "$ROOT/HkdfGuardNativeMacOS.xcodeproj" \
             -scheme "$APP_SCHEME" -configuration Release -showBuildSettings 2>/dev/null \
             | awk -F' = ' '/ DEVELOPMENT_TEAM /{print $2; exit}')"
     fi
-    [ -n "$TEAM_ID" ] || fail "could not determine the Team ID; set HKDFGUARD_TEAM_ID"
+    [[ -n "$TEAM_ID" ]] || fail "could not determine the Team ID; set HKDFGUARD_TEAM_ID"
 
-    if [ "$APP_EXPORT" = "developer-id" ]; then
+    if [[ "$APP_EXPORT" = "developer-id" ]]; then
         local identities
         identities="$(security find-identity -v -p codesigning)"
         grep -q "\"Developer ID Application: .*($TEAM_ID)\"" <<<"$identities" || fail "$(cat <<EOF
@@ -870,7 +906,7 @@ EOF
 )"
     fi
 
-    [ -z "$APP_PROFILE" ] || preflight_profile
+    [[ -z "$APP_PROFILE" ]] || preflight_profile
 }
 
 # Finds the installed profile named HKDFGUARD_APP_PROFILE -- where Xcode 16
@@ -882,34 +918,34 @@ preflight_profile() {
     local dir file name matches=()
     for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
                "$HOME/Library/MobileDevice/Provisioning Profiles"; do
-        [ -d "$dir" ] || continue
+        [[ -d "$dir" ]] || continue
         for file in "$dir"/*.provisionprofile; do
-            [ -f "$file" ] || continue
+            [[ -f "$file" ]] || continue
             name="$(security cms -D -i "$file" 2>/dev/null | plutil -extract Name raw -o - - 2>/dev/null)" || continue
-            [ "$name" = "$APP_PROFILE" ] && matches+=("$file")
+            [[ "$name" = "$APP_PROFILE" ]] && matches+=("$file")
         done
     done
-    [ "${#matches[@]}" -gt 0 ] || fail "$(cat <<EOF
+    [[ "${#matches[@]}" -gt 0 ]] || fail "$(cat <<EOF
 no installed provisioning profile named "$APP_PROFILE" (HKDFGUARD_APP_PROFILE).
 Install it with Xcode > Settings > Accounts > (your team) > Download Manual
 Profiles; double-clicking the file does not put it where Xcode looks.
 EOF
 )"
-    [ "${#matches[@]}" -eq 1 ] \
+    [[ "${#matches[@]}" -eq 1 ]] \
         || fail "found ${#matches[@]} installed profiles named \"$APP_PROFILE\"; remove the stale ones: ${matches[*]}"
 
     local plist="$WORK/preflight-profile.plist"
     security cms -D -i "${matches[0]}" >"$plist" 2>/dev/null || fail "${matches[0]}: could not decode"
     echo "==> Provisioning profile: $APP_PROFILE (${matches[0]})"
-    [ "$(plist_value "$plist" TeamIdentifier.0)" = "$TEAM_ID" ] \
+    [[ "$(plist_value "$plist" TeamIdentifier.0)" = "$TEAM_ID" ]] \
         || fail "profile \"$APP_PROFILE\" is not issued for team $TEAM_ID"
-    [ "$(plist_value "$plist" ProvisionsAllDevices)" = "true" ] \
+    [[ "$(plist_value "$plist" ProvisionsAllDevices)" = "true" ]] \
         || fail "profile \"$APP_PROFILE\" is not a Developer ID profile (it does not provision all devices)"
-    [ "$(plist_value "$plist" Entitlements.com\\.apple\\.application-identifier)" = "$TEAM_ID.$APP_BUNDLE_ID" ] \
+    [[ "$(plist_value "$plist" Entitlements.com\\.apple\\.application-identifier)" = "$TEAM_ID.$APP_BUNDLE_ID" ]] \
         || fail "profile \"$APP_PROFILE\" is for '$(plist_value "$plist" Entitlements.com\\.apple\\.application-identifier)', expected '$TEAM_ID.$APP_BUNDLE_ID'"
     local group
     group="$(plist_value "$plist" Entitlements.keychain-access-groups.0)"
-    [ "$group" = "$TEAM_ID.$ACCESS_GROUP_SUFFIX" ] || [ "$group" = "$TEAM_ID.*" ] \
+    [[ "$group" = "$TEAM_ID.$ACCESS_GROUP_SUFFIX" ]] || [[ "$group" = "$TEAM_ID.*" ]] \
         || fail "profile \"$APP_PROFILE\" does not grant the keychain access group '$TEAM_ID.$ACCESS_GROUP_SUFFIX' (grants '$group')"
     local expires
     expires="$(plist_value "$plist" ExpirationDate)"

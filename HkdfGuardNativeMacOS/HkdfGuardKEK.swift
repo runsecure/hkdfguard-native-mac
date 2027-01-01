@@ -114,9 +114,9 @@ enum KEK {
     /// buffer here. The header holds the suite byte, so the two suites'
     /// keys are separated through `info`. Throws if the enclave refuses
     /// (CRYPTO_ERROR); nil only if the salt hashes to the point at infinity.
-    func wrappingKey(service: String, header: Data) throws -> SymmetricKey? {
+    func wrappingKey(service: String, header: Data, kind: PayloadKind = .dek) throws -> SymmetricKey? {
         let salt = header[hkdfguardSaltOffset..<hkdfguardNonceOffset]
-        let info = wrappingKeyInfo(service: service, header: header)
+        let info = wrappingKeyInfo(service: service, header: header, kind: kind)
         switch self {
         case .p256(let key):
             guard let point = payloadECDHPoint(salt: Data(salt)) else {

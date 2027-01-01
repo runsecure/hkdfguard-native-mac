@@ -90,6 +90,20 @@ extension HkdfGuardSessionTests {
         #expect(unreadable.directory == KeyFileID(device: 0, inode: 0))
     }
 
+    /// A `chdir` on another thread between the session key and the read: the
+    /// file is read from the folder the key names, or not at all.
+    @Test func aRelativePathIsReadOnlyFromItsSessionsDirectory() throws {
+        guard #available(macOS 26.0, *) else { return }
+        let (_, a, b, _) = try twoFolders()
+        let name = Array("k.key".utf8)
+        let path = name.map { CChar(bitPattern: $0) } + [0]
+        let inA = try inDirectory(a) { workingDirectoryID() }
+        let same = try inDirectory(a) { readSessionKeyFile(.encrypt, path: path, pathBytes: name, workingDirectory: inA) }
+        #expect(same.status == 0 && same.payload != nil)
+        let moved = try inDirectory(b) { readSessionKeyFile(.encrypt, path: path, pathBytes: name, workingDirectory: inA) }
+        #expect(moved.status == HKDFGuardStatus.fileIO.rawValue && moved.payload == nil)
+    }
+
     @Test func anAuditRecordForARelativePathNamesItsWorkingDirectory() throws {
         guard #available(macOS 26.0, *) else { return }
         let (service, a, _, _) = try twoFolders()

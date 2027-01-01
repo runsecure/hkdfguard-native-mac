@@ -56,7 +56,7 @@ TARGET="hkdfguard-app"
 SERVICE_NAME="com.hkdfguard.fixture.hostedtests"
 CONFIGURATION="Debug"
 
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --service-name)
             SERVICE_NAME="${2:?--service-name requires a value}"
@@ -132,7 +132,7 @@ BUILT_PRODUCTS_DIR="$(xcodebuild -project "$PROJECT" -target "$TARGET" -configur
     -showBuildSettings 2>/dev/null | awk -F' = ' '/ CONFIGURATION_BUILD_DIR /{print $2; exit}')"
 CLI="$BUILT_PRODUCTS_DIR/hkdfguard.app/Contents/MacOS/hkdfguard"
 
-if [ ! -x "$CLI" ]; then
+if [[ ! -x "$CLI" ]]; then
     echo "error: build reported success but $CLI is not there -- looked in: $BUILT_PRODUCTS_DIR" >&2
     exit 1
 fi

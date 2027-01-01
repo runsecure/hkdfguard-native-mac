@@ -7,8 +7,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 binary=$here/build/hkdfguard-fuzz
-[ -x "$binary" ] || { echo "make-seeds: no $binary; run fuzz/build.sh first" >&2; exit 2; }
-if [ $# -eq 0 ]; then
+[[ -x "$binary" ]] || { echo "make-seeds: no $binary; run fuzz/build.sh first" >&2; exit 2; }
+if [[ $# -eq 0 ]]; then
     set -- $(HKDFGUARD_FUZZ_LIST=1 "$binary")
 fi
 for target in "$@"; do

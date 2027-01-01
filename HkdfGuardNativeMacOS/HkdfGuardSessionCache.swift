@@ -125,8 +125,8 @@ enum SessionSource: Hashable, Sendable {
 
 /// The working directory's device and inode, for a relative path's session
 /// key. Zeroes if it can't be read: no session is ever opened under them,
-/// since reading the key file then fails too (it resolves the path from the
-/// same directory).
+/// since the key file is read only from the directory its key names
+/// (`openKeyFileFolder`), and none has these.
 func workingDirectoryID() -> KeyFileID {
     var info = stat()
     #if DEBUG || HKDFGUARD_FUZZING
@@ -311,6 +311,42 @@ final class Session: @unchecked Sendable {
             lastUsed = max(lastUsed, now)
             return true
         }
+    }
+
+    /// Takes on the policy a refresh attempt that started at `attemptStart`
+    /// has just read (spec §5.4 step 2.1), before the attempt goes on to the
+    /// key file and the provider: an attempt that then hangs must not keep a
+    /// tightened age limit, or an end to fail-open, from the session
+    /// (security review 2026-12-18, L1a).
+    ///
+    /// A shorter refresh interval also brings the next attempt, and this
+    /// one's deadline, forward to it: scheduled under the old interval, the
+    /// next would come after the session had expired under the new one. The
+    /// interval hard expiry measures by (`refreshNs`) waits for the attempt's
+    /// result (`adoptRefreshIntervalLocked`): the last reveal can be older
+    /// than the new window allows only because the old interval said it could.
+    func adopt(_ settings: SessionPolicy, attemptStart: UInt64) {
+        schedule.withLock {
+            guard !ended else { return }
+            scheduleRefreshNs = UInt64(settings.refreshSeconds) * nanosecondsPerSecond
+            // Never in the past: one overdue tick, not one per interval missed.
+            nextDue = min(nextDue, max(attemptStart &+ scheduleRefreshNs, sessionClockNow()))
+            deadline = min(deadline, attemptStart &+ scheduleRefreshNs)
+            keys.writeLock()
+            maxFailures = settings.maxRefreshFailures
+            ages = settings.ages
+            keys.unlock()
+        }
+        setIdle(seconds: settings.idleSeconds)
+    }
+
+    /// Hard expiry now measures by the interval in the policy last read: an
+    /// attempt has finished, or run out of time, without a new reveal. The
+    /// caller holds `schedule`.
+    func adoptRefreshIntervalLocked() {
+        keys.writeLock()
+        refreshNs = scheduleRefreshNs
+        keys.unlock()
     }
 
     func setIdle(seconds: UInt32) {
@@ -508,7 +544,6 @@ final class SessionCache: @unchecked Sendable {
     private var wrapped: [SessionCacheKey: SessionEntry] = [:]
     private let slabLock = PThreadMutex()
     private var slabValue: SessionSlab?
-    /// Wrapped-key sessions' slots (§16.8), mapped as they are needed.
     /// Wrapped-key sessions' slots (§16.8). Replaced only by
     /// `dropSlabForTests`; guarded by `slabLock`.
     private var chunksValue = WrappedSlotChunks()
@@ -616,6 +651,7 @@ final class SessionCache: @unchecked Sendable {
                     end(session) // spec §5.5: never used past its idle timeout
                     continue
                 }
+                refresher.ensureStarted(self)
                 return (HKDFGuardStatus.success.rawValue, session)
             case .opening(let opening):
                 let result = opening.wait()
@@ -697,7 +733,7 @@ final class SessionCache: @unchecked Sendable {
         switch key.source {
         case .keyFile(let path):
             let pathCString = path.map { CChar(bitPattern: $0) } + [0]
-            return readSessionKeyFile(op, path: pathCString, pathBytes: path)
+            return readSessionKeyFile(op, path: pathCString, pathBytes: path, workingDirectory: key.directory)
         case .payload(let bytes):
             let none = KeyFileID(device: 0, inode: 0)
             let code: HKDFGuardStatus
@@ -861,7 +897,7 @@ final class SessionCache: @unchecked Sendable {
 /// Reads a session's key file with every check `hkdfguard_open_file` makes,
 /// audited under `op` (spec §10: 2006 for a plaintext key, 2003 for one that
 /// could have been replaced or is malformed).
-func readSessionKeyFile(_ op: AuditOp, path: [CChar], pathBytes: [UInt8]) -> (status: Int32, payload: Data?, fileID: KeyFileID) {
+func readSessionKeyFile(_ op: AuditOp, path: [CChar], pathBytes: [UInt8], workingDirectory: KeyFileID? = nil) -> (status: Int32, payload: Data?, fileID: KeyFileID) {
     #if DEBUG || HKDFGUARD_FUZZING
     SessionTestSeams.noteKeyFileRead()
     #endif
@@ -869,7 +905,7 @@ func readSessionKeyFile(_ op: AuditOp, path: [CChar], pathBytes: [UInt8]) -> (st
         guard let base = buffer.baseAddress, buffer.count == pathBytes.count + 1 else {
             return (.unexpectedOutputLength, nil, KeyFileID(device: 0, inode: 0))
         }
-        return readKeyFileForSession(path: base, length: pathBytes.count)
+        return readKeyFileForSession(path: base, length: pathBytes.count, workingDirectory: workingDirectory)
     }
     guard status == .success else {
         sessionLog.error("\(op.rawValue, privacy: .public) refused key file \(auditQuote(pathBytes), privacy: .public): \(status.auditName, privacy: .public)")

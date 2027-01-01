@@ -21,7 +21,7 @@ cd "$(dirname "$0")/.."
 
 engine=""
 sanitizer=address
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --engine) engine=$2; shift 2 ;;
         --sanitizer) sanitizer=$2; shift 2 ;;
@@ -29,8 +29,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 libfuzzer=fuzz/libfuzzer/libFuzzer.a
-if [ -z "$engine" ]; then
-    if [ -f "$libfuzzer" ]; then engine=libfuzzer; else engine=standalone; fi
+if [[ -z "$engine" ]]; then
+    if [[ -f "$libfuzzer" ]]; then engine=libfuzzer; else engine=standalone; fi
 fi
 
 flags=(
@@ -54,7 +54,7 @@ case "$engine" in
         sources+=(fuzz/Sources/Engine/Standalone.swift)
         ;;
     libfuzzer)
-        [ -f "$libfuzzer" ] || { echo "build: no $libfuzzer; run fuzz/build-libfuzzer.sh first" >&2; exit 2; }
+        [[ -f "$libfuzzer" ]] || { echo "build: no $libfuzzer; run fuzz/build-libfuzzer.sh first" >&2; exit 2; }
         # What libFuzzer reads: a counter per edge, the table of them, and
         # the operands of comparisons (so it can find magic values).
         flags+=(-sanitize-coverage=edge,inline-8bit-counters,pc-table,trace-cmp)

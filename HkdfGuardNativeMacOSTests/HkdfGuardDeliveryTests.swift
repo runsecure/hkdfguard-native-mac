@@ -185,12 +185,14 @@ struct DeliveryFixture: Sendable {
 
     func policy(
         pinned: [[UInt8]], lifetime: UInt32 = 3_600, skew: UInt32 = 300,
-        requireSigned: DeliveryPolicy.RequireSigned = .nobody, forService other: String? = nil
+        requireSigned: DeliveryPolicy.RequireSigned = .nobody, requireSignedSecrets: DeliveryPolicy.RequireSigned = .nobody,
+        forService other: String? = nil
     ) -> PolicyLoad {
         var delivery = DeliveryPolicy()
         delivery.maxEnvelopeLifetimeSeconds = lifetime
         delivery.clockSkewSeconds = skew
         delivery.requireSigned = requireSigned
+        delivery.requireSignedSecrets = requireSignedSecrets
         if !pinned.isEmpty {
             delivery.pinnedSigners[other ?? service] = pinned.map { Data($0) }
         }
@@ -219,10 +221,11 @@ struct DeliveryFixture: Sendable {
         }
     }
 
-    /// The status a delivery ended with: the failure's, or success.
-    func deliver(_ envelope: [UInt8], now: UInt64, policy: PolicyLoad, service other: String? = nil) -> HKDFGuardStatus {
+    /// The status a delivery ended with: the failure's, or success. With
+    /// `secret`, the bytes are a sealed secret for that name.
+    func deliver(_ envelope: [UInt8], now: UInt64, policy: PolicyLoad, service other: String? = nil, secret: String? = nil) -> HKDFGuardStatus {
         run(now: now, policy: policy) {
-            switch deliveryWrapEnvelope(service: other ?? service, envelopeBytes: envelope) {
+            switch deliveryWrapEnvelope(service: other ?? service, secretName: secret, envelopeBytes: envelope) {
             case .success: return .success
             case .failure(let failure): return failure.status
             }
@@ -230,10 +233,10 @@ struct DeliveryFixture: Sendable {
     }
 
     /// Writes the service's replay state as a delivery would have left it.
-    func writeState(_ state: ReplayState) throws {
+    func writeState(_ state: ReplayState, secret: String? = nil) throws {
         try run(now: 0, policy: PolicyLoad.none) {
             let folder = try openDeliveryStateFolder().get()
-            #expect(folder.writeState(state, service: service) == nil)
+            #expect(folder.writeState(state, service: service, secret: secret) == nil)
         }
     }
 
@@ -242,7 +245,7 @@ struct DeliveryFixture: Sendable {
 
 /// Seals envelopes for the tests, with CryptoKit's software keys, from the
 /// specification's byte layout and not from the library's own encoder.
-/// Nothing that ships seals: pipelines do that on Linux or Windows.
+/// Nothing that ships seals: pipelines do that on Linux.
 @available(macOS 26.0, *)
 struct TestSealer {
     var signer: MLDSA87.PrivateKey
@@ -265,9 +268,30 @@ struct TestSealer {
         envelopeID: [UInt8] = (0..<16).map { _ in UInt8.random(in: .min ... .max) },
         faults: Faults = Faults()
     ) throws -> [UInt8] {
+        let names = Self.littleEndian(UInt64(service.utf8.count), 2) + Array(service.utf8)
+        return try seal(magic: "HKDE", kdfLabel: "hkdfguard-delivery-v1", signatureLabel: "hkdfguard-dek-delivery-v1", names: names,
+                        content: dek, createdAt: createdAt, expiresAt: expiresAt, envelopeID: envelopeID, faults: faults)
+    }
+
+    /// A secret sealed under `name` (docs/specs/secret-delivery-v1.md §4).
+    /// `block`: what to encrypt in place of the padded secret.
+    func sealSecret(
+        service: String, name: String, secret: [UInt8], createdAt: UInt64, expiresAt: UInt64,
+        envelopeID: [UInt8] = (0..<16).map { _ in UInt8.random(in: .min ... .max) },
+        block: [UInt8]? = nil, faults: Faults = Faults()
+    ) throws -> [UInt8] {
+        let names = Self.littleEndian(UInt64(service.utf8.count), 2) + Array(service.utf8) + [UInt8(name.utf8.count)] + Array(name.utf8)
+        let padded = Self.littleEndian(UInt64(secret.count), 2) + secret + [UInt8](repeating: 0, count: max(0, 256 - secret.count))
+        return try seal(magic: "HKSE", kdfLabel: "hkdfguard-sealed-secret-v1", signatureLabel: "hkdfguard-secret-delivery-v1", names: names,
+                        content: block ?? padded, createdAt: createdAt, expiresAt: expiresAt, envelopeID: envelopeID, faults: faults)
+    }
+
+    private func seal(
+        magic: String, kdfLabel: String, signatureLabel: String, names: [UInt8], content: [UInt8],
+        createdAt: UInt64, expiresAt: UInt64, envelopeID: [UInt8], faults: Faults
+    ) throws -> [UInt8] {
         let encapsulated = try recipient.encapsulate()
-        var bytes: [UInt8] = Array("HKDE".utf8) + [0x01, 0x01]
-        bytes += Self.littleEndian(UInt64(service.utf8.count), 2) + Array(service.utf8)
+        var bytes: [UInt8] = Array(magic.utf8) + [0x01, 0x01] + names
         bytes += faults.deliveryKeyID ?? Array(SHA256.hash(data: recipient.rawRepresentation))
         bytes += [UInt8](signer.publicKey.rawRepresentation)
         bytes += envelopeID
@@ -277,15 +301,15 @@ struct TestSealer {
         let nonce = (0..<12).map { _ in UInt8.random(in: .min ... .max) }
         bytes += nonce
 
-        var kdfInput: [UInt8] = [0, 0, 0, 1] + Array("hkdfguard-delivery-v1".utf8) + [0]
+        var kdfInput: [UInt8] = [0, 0, 0, 1] + Array(kdfLabel.utf8) + [0]
         kdfInput += Array(SHA256.hash(data: header)) + [0, 0, 1, 0]
         let key = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: kdfInput, using: encapsulated.sharedSecret))
-        let box = try AES.GCM.seal(dek, using: key, nonce: AES.GCM.Nonce(data: nonce), authenticating: bytes)
+        let box = try AES.GCM.seal(content, using: key, nonce: AES.GCM.Nonce(data: nonce), authenticating: bytes)
         var encrypted = [UInt8](box.ciphertext) + [UInt8](box.tag)
         if faults.damageEncryptedDek { encrypted[0] ^= 0x01 }
         bytes += encrypted
 
-        let message = Array("hkdfguard-dek-delivery-v1".utf8) + [0] + bytes
+        let message = Array(signatureLabel.utf8) + [0] + bytes
         var signature = [UInt8](try (faults.signWith ?? signer).signature(for: Data(message)))
         if faults.damageSignature { signature[100] ^= 0x01 }
         return bytes + signature
@@ -346,7 +370,7 @@ struct HkdfGuardDeliveryFormatTests {
             let encoded = encodeDeliveryEnvelope(
                 service: envelope.service, deliveryKeyID: envelope.deliveryKeyID, signerPublicKey: envelope.signerPublicKey,
                 envelopeID: envelope.envelopeID, createdAt: envelope.createdAt, expiresAt: envelope.expiresAt,
-                kemCiphertext: envelope.kemCiphertext, nonce: envelope.nonce, encryptedDek: envelope.encryptedDek,
+                kemCiphertext: envelope.kemCiphertext, nonce: envelope.nonce, encryptedDek: envelope.encryptedContent,
                 signature: envelope.signature)
             #expect(encoded == vector.envelope, "\(vector.name)")
             #expect(vector.envelope.count == deliveryEnvelopeFixedLength + vector.service.utf8.count, "\(vector.name)")
@@ -751,15 +775,22 @@ struct HkdfGuardDeliveryCheckTests {
         // now < expires_at.
         #expect(try deliver(created: now - 100, expires: now + 1) == accepted)
         #expect(try deliver(created: now - 100, expires: now) == .envelopeExpired)
-        // expires_at - created_at <= T.
-        #expect(try deliver(created: now - 100, expires: now + 500) == accepted)
-        #expect(try deliver(created: now - 100, expires: now + 501) == .envelopeExpired)
+        // now < created_at + T, whatever the sender allowed; a lifetime over T
+        // is no reason to refuse by itself.
+        #expect(try deliver(created: now - 599, expires: now + 1) == accepted)
+        #expect(try deliver(created: now - 600, expires: now + 1) == .envelopeExpired)
+        #expect(try deliver(created: now - 599, expires: now + 1_000_000) == accepted)
+        #expect(try deliver(created: now - 600, expires: now + 1_000_000) == .envelopeExpired)
+        // The additions stop at the largest time instead of wrapping round.
+        #expect(deliveryTimeProblem("envelope", createdAt: .max - 1, expiresAt: .max, now: .max - 1, skew: 300, maxAge: 600) == nil)
+        #expect(saturatingTime(.max - 1, plus: 300) == .max)
+        #expect(saturatingTime(1_000, plus: 300) == 1_300)
 
         // With no skew allowed, an envelope of this very second is accepted and the next second's is not.
         let strict = fixture.policy(pinned: [fingerprint], lifetime: 600, skew: 0)
         #expect(fixture.deliver(try sealer.seal(service: service, dek: Self.dek, createdAt: now, expiresAt: now + 60), now: now, policy: strict) == accepted)
         #expect(fixture.deliver(try sealer.seal(service: service, dek: Self.dek, createdAt: now + 1, expiresAt: now + 60), now: now, policy: strict) == .envelopeExpired)
-        #expect(fixture.counters.kekUses == 4)
+        #expect(fixture.counters.kekUses == 5)
     }
 
     // MARK: Replay state on disk (spec §7.1 step 7)
@@ -799,6 +830,18 @@ struct HkdfGuardDeliveryCheckTests {
         try fixture.writeState(ReplayState(floor: now + 301, entries: [.init(createdAt: now + 301, envelopeID: [UInt8](repeating: 3, count: 16))]))
         #expect(fixture.deliver(try envelope(created: now - 5, id: 4), now: now, policy: policy) == .fileMalformed)
         #expect(Self.record(service).hasPrefix("[warning] event=2003 op=wrap_envelope result=FILE_MALFORMED(-38) "), "\(Self.record(service))")
+        // An entry that far ahead, above a floor that isn't: the same, or it
+        // would refuse every envelope until its date.
+        func ahead(_ seconds: UInt64) -> ReplayState {
+            ReplayState(floor: now - 50, entries: [
+                .init(createdAt: now + seconds, envelopeID: [UInt8](repeating: 3, count: 16)),
+                .init(createdAt: now - 50, envelopeID: [UInt8](repeating: 1, count: 16)),
+            ])
+        }
+        try fixture.writeState(ahead(300))
+        #expect(fixture.deliver(try envelope(created: now + 300, id: 4), now: now, policy: policy) == accepted, "an entry exactly S ahead")
+        try fixture.writeState(ahead(301))
+        #expect(fixture.deliver(try envelope(created: now + 300, id: 4), now: now, policy: policy) == .fileMalformed)
 
         // A file that is not a replay state.
         try Data("not a replay state".utf8).write(to: URL(fileURLWithPath: fixture.statePath))
@@ -815,7 +858,7 @@ struct HkdfGuardDeliveryCheckTests {
         #expect(fixture.deliver(try envelope(created: now - 5, id: 4), now: now, policy: policy) == .fileInsecure)
 
         // None of the state failures reached the delivery key.
-        #expect(fixture.counters.decapsulations == 4)
+        #expect(fixture.counters.decapsulations == 5)
     }
 
     @available(macOS 26.0, *)
@@ -1241,7 +1284,7 @@ struct HkdfGuardDeliveryCheckTests {
             #expect(!symbol.contains("delivery") && !symbol.contains("envelope"), "\(symbol)")
         }
         let entryPoints = Set(exported.filter { $0.hasPrefix("_hkdfguard.") })
-        #expect(entryPoints == Set(["plaintext_allowed", "key_create", "key_rotate", "key_retire", "key_show", "remove_service",
+        #expect(entryPoints == Set(["plaintext_allowed", "plaintext_secret_allowed", "wrap_sealed_secret", "key_create", "key_rotate", "key_retire", "key_show", "remove_service",
                                     "wrap_envelope", "commit", "abandon", "detail"].map { "_hkdfguard.delivery.\($0)" }
                                    + ["_hkdfguard.rewrap.key_file", "_hkdfguard.rewrap.replaced", "_hkdfguard.rewrap.not_replaced"]))
         #expect(!header.contains("hkdfguard.delivery") && !header.contains("hkdfguard_delivery") && !header.contains("wrap_envelope"),
@@ -1409,6 +1452,31 @@ struct HkdfGuardDeliveryPolicyTests {
             .contains("DeliveryRequireSigned true would cover the machine-scoped services"))
         // Machine services beside user-scoped delivery settings are fine.
         #expect(Self.validWhereEnvelopesOpen(with(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": ["svc"]])))
+    }
+
+    /// `DeliveryRequireSignedSecrets` follows `DeliveryRequireSigned`'s rules
+    /// under its own name, and neither says anything about the other.
+    @Test func requireSignedSecretsIsASettingOfItsOwnWithTheSameRules() throws {
+        let setting = "DeliveryRequireSignedSecrets"
+        let pins: [String: Any] = ["svc": [Self.fingerprint]]
+        #expect(DeliveryPolicy().requireSignedSecrets == .nobody)
+        #expect(Self.delivery([setting: false])?.requireSignedSecrets == .nobody)
+        #expect(Self.reason(["DeliveryPinnedSigners": pins, setting: ["unpinned.svc"]])
+            .contains("\(setting) names \"unpinned.svc\", which has no entry in DeliveryPinnedSigners"))
+        #expect(Self.reason([setting: true]).contains("\(setting) true needs DeliveryPinnedSigners"))
+        #expect(Self.reason(["DeliveryPinnedSigners": pins, setting: ["bad name"]]).contains("\"bad name\" is not a valid service name"))
+        #expect(Self.reason(["DeliveryPinnedSigners": pins, setting: ["svc", "SVC"]]).contains("\(setting) names \"svc\" twice"))
+        #expect(Self.reason(["DeliveryPinnedSigners": pins, setting: "svc"]).contains("\(setting) must be a boolean or an array"))
+        #expect(Self.reason(["DeliveryPinnedSigners": pins, setting: ["svc"]], withoutMLKEM: true).contains("\(setting) is set, but"))
+        #expect(Self.reason(["MachineServices": ["daemon.svc": [String: Any]()], "DeliveryPinnedSigners": pins, setting: true])
+            .contains("\(setting) true would cover the machine-scoped services"))
+        guard Self.envelopesOpenHere else { return }
+        let secrets = try #require(Self.delivery(["DeliveryPinnedSigners": pins, setting: ["SVC"]]))
+        #expect(secrets.requiresSigned("svc", .secret) && !secrets.requiresSigned("other.svc", .secret))
+        #expect(!secrets.requiresSigned("svc"), "a DEK is the other setting's")
+        let deks = try #require(Self.delivery(["DeliveryPinnedSigners": pins, "DeliveryRequireSigned": true]))
+        #expect(deks.requiresSigned("svc") && !deks.requiresSigned("svc", .secret))
+        #expect(try #require(Self.delivery(["DeliveryPinnedSigners": pins, setting: true])).requiresSigned("never.heard.of", .secret))
     }
 
     @Test func theDeliverySettingsAreKnownSettings() {

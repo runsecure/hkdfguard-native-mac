@@ -198,7 +198,12 @@ enum MachineKeyRead {
 }
 
 func machineKeyFolder() -> String {
-    MachineScopeTestOverrides.keyFolder ?? machineKeyFolderPath
+    #if DEBUG || HKDFGUARD_FUZZING
+    if let forced = MachineScopeTestOverrides.keyFolder {
+        return forced
+    }
+    #endif
+    return machineKeyFolderPath
 }
 
 /// Reads a machine KEK file. It must be root's, writable by root alone,
@@ -237,7 +242,7 @@ func readMachineKeyFile(service: String, settings: MachineServiceSettings) -> Ma
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0,
           info.st_mode & (S_IWGRP | S_IROTH | S_IWOTH | S_IXOTH) == 0,
-          !onVolumeIgnoringOwnership(fd) else {
+          !onUntrustedVolume(fd, rootOnly: true) else {
         return .untrusted("the machine KEK file for \(service) is not a root-owned file that only root can change and only its runner group can read")
     }
     // Its mode says who may read it, and nothing else may widen that: an

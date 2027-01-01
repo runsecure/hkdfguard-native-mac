@@ -86,6 +86,8 @@ jobs:
           - session_states
           - aead_format
           - envelope
+          - sealed_secret
+          - wrap_secret
           - delivery_key_file
           - delivery_state_file
     steps:
@@ -226,6 +228,11 @@ jobs:
             rm -rf "$work"; mkdir -p "$work"
             openssl smime -decrypt -binary -inform DER -in "$p7m" -inkey "$key" -out "$work/finding.tar"
             tar -C "$work" -xf "$work/finding.tar" ./finding.sarif ./finding.env
+            # The archive came from the fuzzed branch's job: a link in it would
+            # have the steps below read, and rewrite, whatever it points at.
+            for file in finding.sarif finding.env; do
+              [ "$(stat -c '%F %h' "$work/$file")" = "regular file 1" ] || { echo "::error::$p7m: $file is not a plain file"; exit 1; }
+            done
             # finding.env came from the fuzzed branch's job: read as data,
             # each value checked for the form it must have, never sourced.
             category="$(sed -n 's/^category=//p' "$work/finding.env")"

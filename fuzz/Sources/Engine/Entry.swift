@@ -28,6 +28,8 @@ let fuzzTargets: [FuzzTarget] = [
     sessionStatesTarget,
     aeadFormatTarget,
     envelopeTarget,
+    sealedSecretTarget,
+    wrapSecretTarget,
     deliveryKeyFileTarget,
     deliveryStateFileTarget,
     decryptWrappedTarget,

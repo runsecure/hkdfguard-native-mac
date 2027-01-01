@@ -24,7 +24,7 @@ set -euo pipefail
 # Signing needs this user's login keychain, which root can't use: under sudo,
 # codesign fails with errSecInternalComponent and root-owned files are left
 # in the build folders. Run as yourself; --install asks for sudo itself, only for the install step.
-if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+if [[ "$(/usr/bin/id -u)" -eq 0 ]]; then
     echo "error: don't run $(basename "$0") with sudo -- run it as yourself; --install asks for sudo itself, only for the install step" >&2
     exit 1
 fi
@@ -50,15 +50,15 @@ case "${1:-}" in
 esac
 
 TEAM_ID="$(grep -o 'DEVELOPMENT_TEAM = [A-Z0-9]*' HkdfGuardNativeMacOS.xcodeproj/project.pbxproj | head -n 1 | awk '{print $3}')"
-[ -n "$TEAM_ID" ] || fail "could not read DEVELOPMENT_TEAM from the Xcode project"
+[[ -n "$TEAM_ID" ]] || fail "could not read DEVELOPMENT_TEAM from the Xcode project"
 
-if [ -z "${HKDFGUARD_SIGN_IDENTITY:-}" ]; then
+if [[ -z "${HKDFGUARD_SIGN_IDENTITY:-}" ]]; then
     # Exactly one Developer ID Application identity for this team, or stop:
     # never guess between two.
     matches="$(security find-identity -v -p codesigning \
         | sed -n "s/.*\"\(Developer ID Application: .* ($TEAM_ID)\)\".*/\1/p" | sort -u)"
     count="$(printf '%s' "$matches" | grep -c . || true)"
-    [ "$count" -eq 1 ] || fail "found $count \"Developer ID Application\" identities for team $TEAM_ID; set HKDFGUARD_SIGN_IDENTITY to the one to use"
+    [[ "$count" -eq 1 ]] || fail "found $count \"Developer ID Application\" identities for team $TEAM_ID; set HKDFGUARD_SIGN_IDENTITY to the one to use"
     HKDFGUARD_SIGN_IDENTITY="$matches"
 fi
 export HKDFGUARD_RELEASE=1
@@ -76,18 +76,18 @@ echo
 # The package build-pkg.sh just wrote: the newest signed (not -UNSIGNED) one.
 # Any "-macos-v1-" package in dist/ is skipped.
 PKG="$(ls -t dist/hkdfguard-native-macos-*-osx-arm64.pkg 2>/dev/null | grep -v -e '-UNSIGNED' -e '-macos-v1-' | head -n 1 || true)"
-[ -n "$PKG" ] || fail "build-pkg.sh finished but no package was found in dist/"
+[[ -n "$PKG" ]] || fail "build-pkg.sh finished but no package was found in dist/"
 
 echo
 echo "==> Built $PKG"
 cat "$PKG.sha256"
 pkgutil --check-signature "$PKG" | sed -n '1,4p'
 
-[ "$INSTALL" -eq 1 ] || exit 0
+[[ "$INSTALL" -eq 1 ]] || exit 0
 
 UNINSTALLER="/Library/Application Support/HkdfGuard/v1/uninstall.sh"
 echo
-if [ -x "$UNINSTALLER" ]; then
+if [[ -x "$UNINSTALLER" ]]; then
     installed="$(pkgutil --pkg-info com.hkdfguard.native 2>/dev/null || true)"
     echo "==> Removing the installed version ($(printf '%s\n' "$installed" | sed -n 's/^version: //p'))"
     sudo "$UNINSTALLER"

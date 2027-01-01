@@ -636,9 +636,15 @@ struct HkdfGuardOpenFileTests {
         #expect(refused.status == -39, "the link's folder is writable by its group")
         #expect(refused.zeroed)
 
-        // Sticky: others can't remove or replace this user's link.
+        // Sticky: others can't replace this user's link, but whenever the
+        // name is free anyone can hard-link a root-owned link to it.
         try FileManager.default.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: app.path)
-        #expect(Self.openFile(viaLink).status == 0, "a sticky folder protects this user's link")
+        #expect(Self.openFile(viaLink).status == -39, "a sticky folder holding the link")
+        // Further up than the folder holding the link, sticky is excused.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: dir.path)
+        #expect(Self.openFile(viaLink).status == 0, "a sticky ancestor protects the subtree beneath it")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
         // A link whose ACL lets others delete it is refused even there.
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.path)
@@ -946,7 +952,11 @@ struct HkdfGuardOpenFileTests {
         // so it is not trusted.
         #expect(!keyFileFoldersAreTrusted(folderFd: -1))
         #expect(!keyFileFoldersAreTrusted(folderFd: -1, rootOnly: true))
-        #expect(onVolumeIgnoringOwnership(-1), "a volume that can't be examined is treated as one that ignores ownership")
+        #expect(onUntrustedVolume(-1), "a volume that can't be examined is untrusted")
+        #expect(!volumeMounterIsTrusted(502, rootOnly: false, user: 501), "mounted by another user")
+        #expect(!volumeMounterIsTrusted(501, rootOnly: false, user: 0), "mounted by a user, read by root")
+        #expect(volumeMounterIsTrusted(501, rootOnly: false, user: 501) && !volumeMounterIsTrusted(501, rootOnly: true, user: 501))
+        #expect(volumeMounterIsTrusted(0, rootOnly: true, user: 501))
     }
 
     @Test func copyOutRefusesWhatItCannotCopyWhole() {

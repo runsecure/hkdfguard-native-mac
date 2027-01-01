@@ -180,13 +180,20 @@ public func hkdfguard_rewrap_dek(
         return HKDFGuardStatus.outputBufferTooSmall.rawValue
     }
     // From here on every failure zeroes `out`.
-    let (status, payload) = rewrapPayload(service: service, old: Data(bytes: payloadPtr, count: Int(payloadLen)), auditSuccess: true)
+    let (status, payload) = rewrapPayload(service: service, old: copiedPayload(payloadPtr, payloadLen), auditSuccess: true)
     guard let payload, copyOut(payload, to: outPtr, count: hkdfguardWrappedLength) else {
         _ = memset_s(outPtr, Int(capacity), 0, Int(capacity))
         return status == HKDFGuardStatus.success.rawValue ? HKDFGuardStatus.unexpectedOutputLength.rawValue : status
     }
     outLen.pointee = Int32(hkdfguardWrappedLength)
     return HKDFGuardStatus.success.rawValue
+}
+
+/// The caller's payload, copied once. One of any length but a payload's is
+/// not read at all -- the length is the caller's claim, up to 2 GiB of it --
+/// and comes back empty, which `rewrapPayload` refuses as PAYLOAD_MALFORMED.
+private func copiedPayload(_ payload: UnsafePointer<UInt8>, _ length: Int32) -> Data {
+    length == Int32(hkdfguardWrappedLength) ? Data(bytes: payload, count: hkdfguardWrappedLength) : Data()
 }
 
 /// Spec §17.5 steps 4-9 for a payload already copied, under a service
@@ -295,7 +302,7 @@ public func hkdfguardRewrapKeyFile(
     guard let servicePtr, let service = normalizedService(from: servicePtr) else {
         return HKDFGuardStatus.invalidServiceIdentifier.rawValue
     }
-    let (status, payload) = rewrapPayload(service: service, old: Data(bytes: payloadPtr, count: Int(payloadLen)), auditSuccess: false)
+    let (status, payload) = rewrapPayload(service: service, old: copiedPayload(payloadPtr, payloadLen), auditSuccess: false)
     guard let payload, copyOut(payload, to: outPtr, count: hkdfguardWrappedLength) else {
         return status == HKDFGuardStatus.success.rawValue ? HKDFGuardStatus.unexpectedOutputLength.rawValue : status
     }

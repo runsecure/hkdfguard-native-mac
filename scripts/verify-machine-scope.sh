@@ -15,11 +15,17 @@
 #     `wrap --force` over that key file refused for the same admin; a key
 #     file outside the policy's KeyFileRoots refused, and with none set,
 #     one outside the default /Library/Application Support/HkdfGuard/keys
+#   - protect: refused for the same admin, then done in the system job, the
+#     file given to the runner group; a sealed secret refused; the secret
+#     unwrapped by the same LaunchDaemon
 #   - as root: `__system-job` refused outside the system context, and an
 #     inserted library root doesn't control stops the tool
 #   - unwrap: works for a LaunchDaemon running as a RunnerGroup member
 #     (nobody); refused from this Terminal (root, via sudo) and for an
 #     account outside the group
+#   - decrypt and `__system-job`: refused for an admin behind `sudo` in a
+#     job outside every login session (cron's, say), imitated by a root
+#     LaunchDaemon with SUDO_UID set; decrypt not refused so without it
 #   - RequirePostQuantum (P-256 only): the KEK is reported as refused, can't
 #     be provisioned or wrap, and its payload doesn't unwrap -- but it can
 #     still be retired
@@ -162,7 +168,8 @@ cat > "$STAGE/consumer.c" <<'C'
 #include <bsm/audit.h>
 #include <stdio.h>
 #include <unistd.h>
-/* consumer <key-file> <service>: what a service does at startup. */
+/* consumer <key-file> <service>: what a service does at startup. With a
+   wrapped secret "verify.secret" in <key-file>.secret, that too. */
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     auditinfo_addr_t a; unsigned long long flags = 0;
@@ -178,6 +185,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n; i++) printf("%s%d", i ? "," : "", (int)groups[i]);
     printf(" session_flags=0x%llx open=%d unwrap=%d dek=", flags, open_status, unwrap_status);
     if (unwrap_status == 0) for (int i = 0; i < 32; i++) printf("%02x", dek[i]);
+    char secret_path[1024];
+    snprintf(secret_path, sizeof secret_path, "%s.secret", argv[1]);
+    uint8_t blob[HKDFGUARD_SECRET_WRAPPED_MAX_LEN]; int blob_len = sizeof blob;
+    uint8_t secret[HKDFGUARD_SECRET_MAX_LEN]; int secret_len = sizeof secret;
+    int secret_status = hkdfguard_open_secret_file(secret_path, blob, &blob_len);
+    if (secret_status == 0) secret_status = hkdfguard_unwrap_secret(argv[2], "verify.secret", blob, blob_len, secret, &secret_len);
+    printf(" secret_status=%d secret=%.*s", secret_status, secret_status == 0 ? secret_len : 0, (const char *)secret);
     printf("\n");
     return 0;
 }
@@ -273,6 +287,36 @@ PLIST
     cat "$out" 2>/dev/null || echo "(no output)"
 }
 
+# Runs the tool as root in a LaunchDaemon, outside every login session, and
+# prints what it said. With a <sudo uid>, SUDO_UID is set as `sudo` sets it:
+# what the tool sees when a cron job runs it through `sudo`.
+tool_daemon() { # tool_daemon <tag> <sudo uid, or ""> <tool arguments...>
+    local out="$STAGE/out/$1.txt" environment="" arguments="" argument
+    [[ -n "$2" ]] && environment="<key>EnvironmentVariables</key><dict><key>SUDO_UID</key><string>$2</string></dict>"
+    shift 2
+    for argument in "$@"; do arguments="$arguments<string>$argument</string>"; done
+    rm -f "$out"
+    ( set -o noclobber; umask 077; : > "$out" ) 2>/dev/null || { echo "(could not create $out)"; return; }
+    launchctl bootout system/$LABEL 2>/dev/null
+    cat > "$JOBPLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>$CLI</string>$arguments</array>
+$environment
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>$out</string>
+<key>StandardErrorPath</key><string>$out</string>
+</dict></plist>
+PLIST
+    chown root:wheel "$JOBPLIST"; chmod 0644 "$JOBPLIST"
+    launchctl bootstrap system "$JOBPLIST"
+    for _ in $(seq 1 40); do [[ -s "$out" ]] && break; sleep 0.25; done
+    launchctl bootout system/$LABEL 2>/dev/null; rm -f "$JOBPLIST"
+    [[ -s "$out" ]] && cat "$out" || echo "(no output)"
+}
+
 # When the runner-group daemon can't even open the key file (-33), show what
 # decides that: the file, the folders above it, and the account's groups.
 explain_open_denied() { # explain_open_denied <consumer output>
@@ -336,6 +380,19 @@ verify_suite() { # verify_suite <tag> <suite name> <suite byte> <KEK file format
         || fail "the payload names suite $(byte_at 32 "$KEYFILE"), not $suite_byte"
     expect "the key file goes to the runner group by default" "root:$GROUP 640" "$(stat -f '%Su:%Sg %Lp' "$KEYFILE" 2>&1)"
 
+    # A secret takes the same way: the deployment role, then the system job.
+    local SECRET="verify-$tag-secret"
+    write_policy admin "$GROUP"
+    OUT=$(printf '%s\n' "$SECRET" | "$CLI" protect -kf "$KEYFILE.secret" -sn $SERVICE -sid verify.secret --secret-stdin 2>&1)
+    expect "protect by an admin outside DeploymentAdminGroup is refused" "not a member of $GROUP, the policy's DeploymentAdminGroup" "$OUT"
+    write_policy admin admin
+    OUT=$(printf 'x' | "$CLI" protect -kf "$KEYFILE.secret" -sn $SERVICE -sid verify.secret --secret-envelope-stdin 2>&1)
+    expect "a sealed secret is refused for a machine-scoped service" "ERR_DELIVERY_UNSUPPORTED, -128" "$OUT"
+    [[ ! -e "$KEYFILE.secret" ]] && pass "and nothing was written" || fail "a secret file was written despite the refusals"
+    OUT=$(printf '%s\n' "$SECRET" | "$CLI" protect -kf "$KEYFILE.secret" -sn $SERVICE -sid verify.secret --secret-stdin -fp "$FP" 2>&1)
+    expect "protect succeeds in the system job" "protected secret written" "$OUT"
+    expect "its file is 359 bytes and goes to the runner group" "root:$GROUP 640 359" "$(stat -f '%Su:%Sg %Lp %z' "$KEYFILE.secret" 2>&1)"
+
     # Security review 2026-12-18, M1: a user-scoped name on the command line
     # doesn't make replacing the machine service's key file a user-scoped
     # wrap. Root replacing a file sealed to another KEK takes the deployment
@@ -369,12 +426,24 @@ verify_suite() { # verify_suite <tag> <suite name> <suite byte> <KEK file format
     echo "        nobody daemon: $OUT"
     expect "a LaunchDaemon in the runner group unwraps the DEK" "unwrap=0 dek=$DEK_HEX" "$OUT"
     explain_open_denied "$OUT"
+    expect "and the secret" "secret_status=0 secret=$SECRET" "$OUT"
     OUT=$("$STAGE/bin/consumer" "$KEYFILE" $SERVICE)
     echo "        root via sudo (this Terminal): $OUT"
     expect "root in a login session is refused (-18)" "unwrap=-18" "$OUT"
     OUT=$(consumer_daemon "$SUDO_USER" "$tag-$SUDO_USER")
     echo "        $SUDO_USER daemon (not in the group): $OUT"
     if grep -q 'unwrap=0' <<<"$OUT"; then fail "an account outside the runner group unwrapped"; else pass "an account outside the runner group can't unwrap"; fi
+
+    # Security review 2026-12-30: `sudo` from a job outside every login
+    # session passes the library's session test, so the tool itself refuses
+    # to decrypt, or to act as the system job, for the admin behind it. The
+    # value is not a real one: a run that isn't refused fails on it instead.
+    OUT=$(tool_daemon "$tag-decrypt-sudo" "$SUDO_UID" decrypt -kf "$KEYFILE" -sn $SERVICE -alg aesgcm256 --purpose none --value AAAA)
+    expect "decrypt through sudo outside a login session is refused" "may decrypt with its key" "$OUT"
+    OUT=$(tool_daemon "$tag-decrypt-root" "" decrypt -kf "$KEYFILE" -sn $SERVICE -alg aesgcm256 --purpose none --value AAAA)
+    expect "root's own job gets past that, to the value" "value is not a valid encrypted value" "$OUT"
+    OUT=$(tool_daemon "$tag-job-sudo" "$SUDO_UID" __system-job "$HG/jobs/job.verify")
+    expect "and __system-job through sudo is refused" "never through sudo" "$OUT"
 
     if [[ "$tag" = p256 ]]; then
         echo "== $suite: RequirePostQuantum"
