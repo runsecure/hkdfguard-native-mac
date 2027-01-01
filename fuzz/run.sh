@@ -9,11 +9,11 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 binary=$here/build/hkdfguard-fuzz
-[ -x "$binary" ] || { echo "run: no $binary; run fuzz/build.sh first" >&2; exit 2; }
-if [ "${1:-}" = "--list" ]; then
+[[ -x "$binary" ]] || { echo "run: no $binary; run fuzz/build.sh first" >&2; exit 2; }
+if [[ "${1:-}" = "--list" ]]; then
     HKDFGUARD_FUZZ_LIST=1 exec "$binary"
 fi
-[ $# -ge 1 ] || { echo "usage: $0 <target> [arguments...]   ($0 --list names the targets)" >&2; exit 2; }
+[[ $# -ge 1 ]] || { echo "usage: $0 <target> [arguments...]   ($0 --list names the targets)" >&2; exit 2; }
 target=$1
 shift
 # A sanitizer report is a finding like any other: abort, so the engine

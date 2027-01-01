@@ -246,6 +246,32 @@ func requireAdminRole(_ role: AdminRole, policy: CLIPolicy, service: String, com
     }
 }
 
+/// `decrypt` for a machine-scoped service: only for the service's own
+/// processes and for root itself, never for an admin behind `sudo`.
+///
+/// It reveals what the key protects, which neither role covers. The library
+/// refuses a login session, so `sudo hkdfguard decrypt` from Terminal or SSH
+/// fails there; but a job started outside one -- from cron, say -- that runs
+/// it through `sudo` passes that test, and would hand the plaintext to anyone
+/// whose sudoers rule lets them run this tool. So whoever is behind this
+/// process must be the account it runs as, or nobody (launchd's own).
+func requireOwnSession(policy: CLIPolicy, service: String) throws {
+    let owner = sessionOwner()
+    let refusal: String
+    switch owner {
+    case .root, .system:
+        return
+    case .user(let uid, _) where uid == geteuid():
+        return
+    case .user(_, let name):
+        refusal = "\(name) is running this through sudo"
+    case .unknown(let reason):
+        refusal = "can't tell who is behind this session -- \(reason)"
+    }
+    auditDecryptDenied(owner: owner, service: service)
+    throw CLIError("service \"\(service)\" is machine-scoped (policy \(policy.source ?? "?")): only the service's own processes, or root itself, may decrypt with its key -- \(refusal); nothing was decrypted")
+}
+
 // MARK: - Root's own code only
 
 /// Whether an access control list on `fd` could grant anyone anything: any
@@ -270,7 +296,7 @@ func aclAllowsAnything(_ fd: Int32) -> Bool {
 
 /// Whether `path` (absolute, with no `.` or `..`) and every folder above
 /// it are root's and writable by root alone, by mode and by ACL, on volumes
-/// that honor ownership (see `ownershipIgnored`). Walked
+/// whose owners can be trusted (see `onUntrustedVolume`). Walked
 /// down from "/", each step opened from the one before without following a
 /// symbolic link and judged through its descriptor, so what is checked is
 /// what is there: nothing can be swapped between a check and the next
@@ -290,7 +316,7 @@ func rootControls(_ path: String, privateFolder: Bool = false) -> Bool {
         // so "root's" proves nothing there: refused, as the library refuses
         // it.
         guard fstat(fd, &info) == 0, info.st_uid == 0, info.st_mode & (S_IWGRP | S_IWOTH) == 0,
-              !ownershipIgnored(fd) else {
+              !onUntrustedVolume(fd) else {
             return false
         }
         let type = info.st_mode & S_IFMT
@@ -381,9 +407,20 @@ func rootOwnedSelf() throws -> String {
 enum SystemJobOperation: String {
     case provision
     case wrap
+    case protect
     /// `retire --corrupt`: judges the machine KEK file's content where its
     /// key can be loaded. Changes nothing.
     case inspectKek
+
+    /// How many bytes go to the job through its FIFO: the DEK, or a secret's
+    /// block. nil: none.
+    var keyMaterialLength: Int? {
+        switch self {
+        case .wrap: return dekLen
+        case .protect: return secretBlockLength
+        case .provision, .inspectKek: return nil
+        }
+    }
 }
 
 struct SystemJobResult {
@@ -446,6 +483,33 @@ private func prepareSystemJobsFolder() throws {
     }
 }
 
+/// The signals that end a command from outside -- Ctrl-C, Ctrl-\, a TERM, a
+/// closed terminal -- blocked from when this is made until `release`, which
+/// lets a pending one through with its usual effect. For work that must clean
+/// up after itself.
+struct HeldSignals {
+    private static let signals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+    private var previous = sigset_t()
+
+    init() {
+        var held = sigset_t()
+        sigemptyset(&held)
+        Self.signals.forEach { sigaddset(&held, $0) }
+        pthread_sigmask(SIG_BLOCK, &held, &previous)
+    }
+
+    var arePending: Bool {
+        var pending = sigset_t()
+        sigpending(&pending)
+        return Self.signals.contains { sigismember(&pending, $0) == 1 }
+    }
+
+    func release() {
+        var previous = previous
+        pthread_sigmask(SIG_SETMASK, &previous, nil)
+    }
+}
+
 private func launchctl(_ arguments: [String]) -> Int32 {
     var pid: pid_t = 0
     let argv = (["/bin/launchctl"] + arguments).map { strdup($0) } + [nil]
@@ -472,26 +536,19 @@ private func xmlEscaped(_ text: String) -> String {
 
 /// Runs `operation` for `service` in the system context: a one-off
 /// LaunchDaemon job running this executable, removed as soon as it has
-/// answered. For `wrap`, `dek` goes to it through a FIFO.
-func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeRawBufferPointer? = nil) throws -> SystemJobResult {
+/// answered. For `wrap`, `dek` goes to it through a FIFO; for `protect`, it is
+/// the block of the secret named `secretName`.
+func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeRawBufferPointer? = nil, secretName: String? = nil) throws -> SystemJobResult {
     let executable = try rootOwnedSelf()
 
-    // Ctrl-C or a TERM while the job runs would end this process before the
-    // job is booted out and its folder removed (security review C7). Both
-    // are held back instead: the waits below notice them and give up, the
-    // cleanup runs, and only then is the mask restored and the signal
-    // delivered, with its usual effect. Declared first, so it runs last.
-    var held = sigset_t(), previous = sigset_t()
-    sigemptyset(&held)
-    sigaddset(&held, SIGINT)
-    sigaddset(&held, SIGTERM)
-    pthread_sigmask(SIG_BLOCK, &held, &previous)
-    defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
-    func interrupted() -> Bool {
-        var pending = sigset_t()
-        sigpending(&pending)
-        return sigismember(&pending, SIGINT) == 1 || sigismember(&pending, SIGTERM) == 1
-    }
+    // Ctrl-C, a TERM or a closed terminal while the job runs would end this
+    // process before the job is booted out and its folder removed (security
+    // review C7). They are held back instead: the waits below notice them
+    // and give up, the cleanup runs, and only then is the signal delivered.
+    // Declared first, so it runs last.
+    let signals = HeldSignals()
+    defer { signals.release() }
+    func interrupted() -> Bool { signals.arePending }
     let interruptedMessage = "interrupted; the system job was stopped and its folder removed"
 
     try prepareSystemJobsFolder()
@@ -509,12 +566,13 @@ func runSystemJob(_ operation: SystemJobOperation, service: String, dek: UnsafeR
         try? FileManager.default.removeItem(atPath: folder)
     }
 
-    let request: [String: Any] = ["operation": operation.rawValue, "service": service]
+    var request: [String: Any] = ["operation": operation.rawValue, "service": service]
+    request["secretName"] = secretName
     let requestData = try PropertyListSerialization.data(fromPropertyList: request, format: .xml, options: 0)
     guard FileManager.default.createFile(atPath: "\(folder)/request.plist", contents: requestData, attributes: [.posixPermissions: 0o600]) else {
         throw CLIError("can't write the system job's request")
     }
-    if operation == .wrap {
+    if operation.keyMaterialLength != nil {
         guard mkfifo("\(folder)/dek.fifo", 0o600) == 0 else {
             throw CLIError("can't create the system job's DEK channel: \(String(cString: strerror(errno)))")
         }
@@ -612,6 +670,14 @@ func runSystemJobSide(folder: String) throws {
     guard runningInSystemContext() else {
         throw CLIError("__system-job is internal to hkdfguard and runs only as the LaunchDaemon job it makes, never from a login session")
     }
+    // Nor through `sudo` from a job outside every login session, cron's say:
+    // launchd's job has no admin behind it.
+    switch sessionOwner() {
+    case .root, .system:
+        break
+    case .user, .unknown:
+        throw CLIError("__system-job is internal to hkdfguard and runs only as the LaunchDaemon job it makes, never through sudo")
+    }
     // Only a folder the CLI made in the jobs folder: root's alone, as is
     // every folder above it.
     guard (folder as NSString).deletingLastPathComponent == systemJobsFolder,
@@ -625,29 +691,37 @@ func runSystemJobSide(folder: String) throws {
         throw CLIError("__system-job: no readable request")
     }
 
-    var result: [String: Any]
-    switch operation {
-    case .provision:
-        result = ["status": Int(service.withCString { hkdfguard_create_kek($0) })]
-    case .wrap:
-        // The library's own status goes back to the CLI, which explains it.
-        result = try withDekFromFifo("\(folder)/dek.fifo", timeout: systemJobTimeout, abandon: {
+    // A wrap in the job: the library's own status goes back to the CLI, which
+    // explains it.
+    func wrapFromFifo(_ wrap: (UnsafeRawBufferPointer, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<Int32>?) -> Int32) throws -> [String: Any] {
+        try withDekFromFifo("\(folder)/dek.fifo", count: operation.keyMaterialLength ?? 0, timeout: systemJobTimeout, abandon: {
             // The CLI never sent the DEK, so it died or gave up: nobody will
             // read an answer, and this folder would only be left behind.
             try? FileManager.default.removeItem(atPath: folder)
-        }) { dek -> [String: Any] in
+        }) { material -> [String: Any] in
             var out = [UInt8](repeating: 0, count: initialWrappedCapacity)
             var length = Int32(out.count)
-            let status = service.withCString { servicePtr in
-                out.withUnsafeMutableBufferPointer { buffer in
-                    hkdfguard_wrap_dek(servicePtr, dek.bindMemory(to: UInt8.self).baseAddress, Int32(dek.count), buffer.baseAddress, &length)
-                }
-            }
+            let status = out.withUnsafeMutableBufferPointer { wrap(material, $0.baseAddress, &length) }
             guard status == HKDFGuardStatus.success.rawValue else {
                 return ["status": Int(status)]
             }
             return ["status": 0, "payload": Data(out.prefix(Int(length)))]
         }
+    }
+
+    var result: [String: Any]
+    switch operation {
+    case .provision:
+        result = ["status": Int(service.withCString { hkdfguard_create_kek($0) })]
+    case .wrap:
+        result = try wrapFromFifo { dek, out, length in
+            service.withCString { hkdfguard_wrap_dek($0, dek.bindMemory(to: UInt8.self).baseAddress, Int32(dek.count), out, length) }
+        }
+    case .protect:
+        guard let secretName = request["secretName"] as? String else {
+            throw CLIError("__system-job: no readable request")
+        }
+        result = try wrapFromFifo { callWrapSecret(service: service, name: secretName, block: $0, $1, $2) }
     case .inspectKek:
         // The verdict, and the digest of the bytes it is about: the CLI
         // deletes only a file that still holds exactly those.
@@ -666,10 +740,10 @@ func runSystemJobSide(folder: String) throws {
     }
 }
 
-/// Reads the 32-byte DEK from the FIFO into a locked, zeroed-after buffer,
+/// Reads the DEK, or a secret's block -- exactly `count` bytes -- from the FIFO into a locked, zeroed-after buffer,
 /// waiting at most `timeout` for the CLI to send it. If the CLI died before
 /// sending, the job runs `abandon` and fails instead of blocking for ever.
-func withDekFromFifo<T>(_ path: String, timeout: TimeInterval, abandon: () -> Void = {},
+func withDekFromFifo<T>(_ path: String, count expected: Int, timeout: TimeInterval, abandon: () -> Void = {},
                         _ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
     let pageSize = Int(getpagesize())
     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: pageSize, alignment: pageSize)
@@ -695,23 +769,23 @@ func withDekFromFifo<T>(_ path: String, timeout: TimeInterval, abandon: () -> Vo
     defer { close(fd) }
     let deadline = Date().addingTimeInterval(timeout)
     var filled = 0
-    while filled < dekLen {
+    while filled < expected {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { break }
         var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         let ready = poll(&pollFd, 1, Int32(min(remaining * 1000, Double(Int32.max))))
         if ready < 0 && errno == EINTR { continue }
         if ready <= 0 { break }
-        let count = read(fd, base + filled, dekLen - filled)
+        let count = read(fd, base + filled, expected - filled)
         if count < 0 && errno == EINTR { continue }
         if count <= 0 { break }
         filled += count
     }
-    guard filled == dekLen else {
+    guard filled == expected else {
         abandon()
-        throw CLIError("__system-job: the DEK channel delivered \(filled) bytes, not \(dekLen), within \(Int(timeout)) s")
+        throw CLIError("__system-job: the DEK channel delivered \(filled) bytes, not \(expected), within \(Int(timeout)) s")
     }
-    return try body(UnsafeRawBufferPointer(start: base, count: dekLen))
+    return try body(UnsafeRawBufferPointer(start: base, count: expected))
 }
 
 // MARK: - Retiring a machine KEK
@@ -751,8 +825,8 @@ private func withMachineKeyFile<T>(policy: CLIPolicy, service: String, _ body: (
     }
     defer { close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0, !ownershipIgnored(fd) else {
-        throw CLIError("\(path) is not a root-owned regular file on a volume that honors ownership; nothing was deleted")
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0, !onUntrustedVolume(fd) else {
+        throw CLIError("\(path) is not a root-owned regular file on a volume root mounted with ownership honored; nothing was deleted")
     }
     return try body(folder, fd)
 }
@@ -949,6 +1023,13 @@ func auditKekRetired(service: String, fingerprint: [UInt8], scope: String) {
         ? "kek_fingerprint=none corrupt=1 actor=\"\(actor)\" uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) msg=\"corrupt KEK item retired (--corrupt): it could not be reconstructed into a key, so it has no fingerprint\""
         : "kek_fingerprint=\(hexString(fingerprint)) actor=\"\(actor)\" uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) msg=\"KEK retired: no DEK wrapped under it unwraps unless the KEK is restored from a backup or snapshot\""
     let line = "event=1004 op=retire result=OK service=\"\(service)\" provider=SECURE_ENCLAVE keychain=\(scope) \(what)"
+    auditLog.error("\(line, privacy: .public)")
+}
+
+/// Event 2008 for `decrypt` on a machine-scoped service by someone behind
+/// `sudo` (see `requireOwnSession`): no role allows it, so none is named.
+func auditDecryptDenied(owner: SessionOwner, service: String) {
+    let line = "event=2008 op=decrypt result=ROLE_DENIED reason=NOT_THE_SERVICE service=\"\(auditField(service))\" actor=\"\(auditField(owner.actor))\" uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) msg=\"refused: only a machine-scoped service's own processes, or root itself, may decrypt with its key\""
     auditLog.error("\(line, privacy: .public)")
 }
 

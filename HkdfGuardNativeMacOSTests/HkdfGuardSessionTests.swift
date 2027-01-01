@@ -246,6 +246,7 @@ final class HkdfGuardSessionTests {
         SessionTestSeams.clock = nil
         SessionTestSeams.budgetLimits = nil
         SessionTestSeams.budgetKeepThreshold = nil
+        SessionTestSeams.refresherStartFails = false
         SessionTestSeams.failWith = 0
         SessionTestSeams.substituteDek = false
         SessionTestSeams.lockFails = false
@@ -894,11 +895,11 @@ final class HkdfGuardSessionTests {
         #expect(Self.events(1008, service).count == 3)
     }
 
-    // Spec §8: an entry is dropped when its last session ends below the keep
-    // threshold, and kept once it reaches it.
+    // Spec §8: an entry is removed when its last session ends below the keep
+    // threshold, and kept once it reaches it. Either way the count goes on.
     @available(macOS 26.0, *)
-    @Test func aCountBelowTheKeepThresholdIsResetByAReopenAndOneAtItIsNot() throws {
-        SessionTestSeams.budgetLimits = (warnAt: 100, limit: 5)
+    @Test func aCountSurvivesAReopenBelowTheKeepThresholdAndAtIt() throws {
+        SessionTestSeams.budgetLimits = (warnAt: 100, limit: 9)
         SessionTestSeams.budgetKeepThreshold = 4
         SessionTestSeams.policy = Self.policy { $0.idleSeconds = 10 }
         SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
@@ -908,13 +909,72 @@ final class HkdfGuardSessionTests {
             #expect(Self.encrypt(service, path, Self.aes, [UInt8(i)]).status == 0)
         }
         #expect(budgets.countForTests == 1, "taken at the first encryption")
-        SessionTestSeams.advance(seconds: 11) // idle: the next call ends the session and opens another
-        for i in 1...5 {
-            #expect(Self.encrypt(service, path, Self.aes, [UInt8(i)]).status == 0, "3 < 4: reset, encryption \(i)")
+        sessionCache().end(try #require(sessionCache().peekForTests(service: service, path: path)))
+        #expect(budgets.countForTests == 0, "3 < 4: removed")
+        for i in 4...7 {
+            #expect(Self.encrypt(service, path, Self.aes, [UInt8(i)]).status == 0, "encryption \(i)")
         }
-        #expect(Self.encrypt(service, path, Self.aes, [6]).status == HKDFGuardStatus.encryptionLimitReached.rawValue)
-        SessionTestSeams.advance(seconds: 11)
-        #expect(Self.encrypt(service, path, Self.aes, [7]).status == HKDFGuardStatus.encryptionLimitReached.rawValue, "5 >= 4: kept")
+        SessionTestSeams.advance(seconds: 11) // idle: the next call ends the session and opens another
+        for i in 8...9 {
+            #expect(Self.encrypt(service, path, Self.aes, [UInt8(i)]).status == 0, "encryption \(i)")
+            #expect(budgets.countForTests == 1, "it counted 4 itself: kept")
+        }
+        #expect(Self.encrypt(service, path, Self.aes, [10]).status == HKDFGuardStatus.encryptionLimitReached.rawValue)
+    }
+
+    // Spec §8: a session opened and released for every value reaches the
+    // warning and the limit at the same encryption as one session would, and
+    // reports each once.
+    @available(macOS 26.0, *)
+    @Test func aSessionPerEncryptionStillReachesTheWarningAndTheLimit() throws {
+        SessionTestSeams.budgetLimits = (warnAt: 4, limit: 8)
+        let (service, kek) = try Self.plantedService("budget.released")
+        let payload = try Self.sealed(Self.randomDek(), kek, service: service, createdAt: wallClockNow())
+        for i in 1...12 {
+            let status = Self.encryptWrapped(service, payload, Self.aes, [1]).status
+            #expect(status == (i <= 8 ? 0 : HKDFGuardStatus.encryptionLimitReached.rawValue), "encryption \(i)")
+            #expect(Self.release(service, payload) == 0)
+            #expect(sessionCache().budgets.countForTests == 0)
+            #expect(Self.events(1011, service).count == (i >= 4 ? 1 : 0), "after encryption \(i)")
+            #expect(Self.events(2010, service).count == (i >= 9 ? 1 : 0), "after encryption \(i)")
+        }
+    }
+
+    // Spec §8: whether an entry is kept depends on what it counted itself,
+    // and keys share a carried count only with others of their slot.
+    @Test func carriedCountsAreSharedBySlotAndDoNotKeepAnEntry() {
+        SessionTestSeams.budgetLimits = (warnAt: 5, limit: 1_000)
+        SessionTestSeams.budgetKeepThreshold = 4
+        let budgets = EncryptionBudgets()
+        func index(_ first: UInt8, _ second: UInt8, _ last: UInt8) -> [UInt8] {
+            [first, second] + [UInt8](repeating: 0, count: 29) + [last]
+        }
+        #expect(EncryptionBudgets.slot(of: index(0xFF, 0xFF, 0)) == EncryptionBudgets.carrySlots - 1)
+        #expect(EncryptionBudgets.slot(of: index(0x12, 0x3F, 0)) == 0x123)
+        func use(_ index: [UInt8], times: Int) -> [EncryptionBudget.Consumed] {
+            let budget = budgets.acquire(index)
+            defer { budgets.release(index) }
+            return (0..<times).map { _ in budget.consume() }
+        }
+        let (a, sameSlot, otherSlot) = (index(0x12, 0x30, 1), index(0x12, 0x3F, 2), index(0x12, 0x40, 3))
+        #expect(use(a, times: 3) == [.ok, .ok, .ok])
+        #expect(use(sameSlot, times: 3) == [.ok, .warning(count: 5, limit: 1_000), .ok], "it starts from the 3 carried")
+        #expect(use(a, times: 1) == [.ok], "the slot has warned")
+        #expect(budgets.countForTests == 0, "7 in the slot, but no entry counted 4 itself")
+        #expect(use(otherSlot, times: 4) == [.ok, .ok, .ok, .ok], "another slot's count is its own")
+        #expect(budgets.countForTests == 1, "4 of its own: kept")
+        #expect(use(otherSlot, times: 1) == [.warning(count: 5, limit: 1_000)], "the kept entry carries on")
+        // At the limit, an entry that refuses everything leaves its report behind.
+        SessionTestSeams.budgetLimits = (warnAt: 5, limit: 7)
+        #expect(use(a, times: 2) == [.refused(first: true, limit: 7), .refused(first: false, limit: 7)])
+        #expect(use(sameSlot, times: 1) == [.refused(first: false, limit: 7)])
+        // Two holders: the first to leave removes nothing.
+        let shared = index(0x55, 0, 4)
+        let held = budgets.acquire(shared)
+        #expect(use(shared, times: 1) == [.ok])
+        #expect(budgets.countForTests == 2)
+        #expect(held.counted.own == 1)
+        budgets.release(shared)
         #expect(budgets.countForTests == 1)
     }
 
@@ -922,7 +982,7 @@ final class HkdfGuardSessionTests {
     // and an entry another live session holds stays.
     @available(macOS 26.0, *)
     @Test func endedSessionsLeaveNoBudgetEntriesAndASharedOneStays() throws {
-        SessionTestSeams.budgetLimits = (warnAt: 100, limit: 5)
+        SessionTestSeams.budgetLimits = (warnAt: 1_000, limit: 2_000) // past what 1,000 keys could carry in one slot
         let budgets = sessionCache().budgets
         let (service, kek) = try Self.plantedService("budget.registry")
         let now = wallClockNow()
@@ -938,6 +998,7 @@ final class HkdfGuardSessionTests {
         #expect(sessionCache().wrappedCountForTests == 0)
 
         // Two payloads of one DEK: two sessions, one count.
+        SessionTestSeams.budgetLimits = (warnAt: 100, limit: 6)
         let dek = Self.randomDek()
         let first = try Self.sealed(dek, kek, service: service, createdAt: now)
         let second = try Self.sealed(dek, kek, service: service, createdAt: now + 1)
@@ -960,7 +1021,7 @@ final class HkdfGuardSessionTests {
         #expect(budgets.countForTests == 1)
         #expect(Self.release(service, first) == 0)
         #expect(budgets.countForTests == 1, "the other session still holds it")
-        #expect(Self.encryptWrapped(service, second, Self.aes, [4]).status == 0, "the count carries on: 5 of 5")
+        #expect(Self.encryptWrapped(service, second, Self.aes, [4]).status == 0, "the count carries on: 6 of 6")
         #expect(Self.encryptWrapped(service, second, Self.aes, [5]).status == HKDFGuardStatus.encryptionLimitReached.rawValue)
         #expect(Self.release(service, second) == 0)
         #expect(budgets.countForTests == 0, "its last session ended below the keep threshold")
@@ -1049,12 +1110,12 @@ final class HkdfGuardSessionTests {
         Self.refreshRound(60)
         #expect(session.refreshNs == 10 * nanosecondsPerSecond)
         #expect(session.maxFailures == 1)
-        // The new R schedules from the next attempt on (as on Linux): the one
-        // already due at the old R runs first.
+        // The new R schedules the very next attempt: at the old one, 60 s
+        // away, the session would have expired under the new R x (F + 1).
         SessionTestSeams.failWith = HKDFGuardStatus.kekNotFound.rawValue
-        Self.refreshRound(10)
+        Self.refreshRound(9)
         #expect(session.failureState.failures == 0, "an attempt ran before its due time")
-        Self.refreshRound(50)
+        Self.refreshRound(1)
         #expect(session.status == .suspended, "F = 1 reached at once")
         SessionTestSeams.failWith = 0
         Self.refreshRound(10)
@@ -1235,6 +1296,35 @@ final class HkdfGuardSessionTests {
         // The parent's session is untouched.
         #expect(Self.decrypt(service, path, Self.aes, value).status == 0)
         #expect(sessionCache().countForTests == 1)
+    }
+
+    // MARK: Starting the refresher
+
+    // A process that keeps using the session it has never opens another, so
+    // reusing one must also retry a scheduler that could not start.
+    @available(macOS 26.0, *)
+    @Test func reusingASessionStartsARefresherThatCouldNotStartWhenItOpened() throws {
+        let (service, path, _) = try keyFile("refresher.retry")
+        let refresher = sessionCache().refresher
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        SessionTestSeams.refresherStartFails = true
+        SessionTestSeams.manual = false
+        defer {
+            SessionTestSeams.refresherStartFails = false
+            SessionTestSeams.manual = true
+            refresher.kick(sessionCache()) // wakes it to stop
+            for _ in 0..<200 where refresher.isStarted { usleep(10_000) }
+            _ = SessionTestSeams.settle()
+        }
+        #expect(Self.encrypt(service, path, Self.aes, [1]).status == 0, "a session works without it")
+        #expect(!refresher.isStarted)
+        SessionTestSeams.refresherStartFails = false
+        #expect(Self.encrypt(service, path, Self.aes, [2]).status == 0)
+        #expect(!refresher.isStarted, "tried at most once a second")
+        SessionTestSeams.advance(seconds: 1)
+        #expect(Self.encrypt(service, path, Self.aes, [3]).status == 0)
+        #expect(refresher.isStarted)
+        #expect(Self.events(1008, service).count == 1, "one session throughout")
     }
 
     // MARK: Concurrency

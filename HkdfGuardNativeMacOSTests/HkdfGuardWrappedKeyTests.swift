@@ -679,7 +679,7 @@ extension HkdfGuardSessionTests {
         let count = payload.count
         var out = [UInt8](repeating: 0, count: 32)
         var outLen: Int32 = 32
-        let status = UnwrapTestSeam.$afterOpen.withValue({
+        let status = DekCallTestSeam.$beforeRecord.withValue({
             UnsafeMutablePointer<UInt8>(bitPattern: address)!.update(repeating: 0xEE, count: count)
         }) {
             service.withCString { hkdfguard_unwrap_dek(servicePtr: $0, wrappedPtr: buffer, wrappedLen: Int32(count), outPtr: &out, outLen: &outLen) }
@@ -690,6 +690,113 @@ extension HkdfGuardSessionTests {
         let record = try #require(Self.events(1003, service).last)
         #expect(record.contains(" payload_sha256=\(hex(Array(SHA256.hash(data: payload)))) "), "\(record)")
         #expect(record.contains(" kek_fingerprint=\(hex(Array(kek.fingerprint))) "), "\(record)")
+    }
+
+    // The same for wrap, and for the service either names: a caller that
+    // rewrites its buffers can neither misname a record nor suppress one.
+    @available(macOS 26.0, *)
+    @Test func wrapAndFailureRecordsReadNothingFromTheCallerAgain() throws {
+        let (service, kek) = try Self.plantedService("wrap.audit")
+        let name = UnsafeMutablePointer<CChar>(mutating: strdup(service)!)
+        defer { free(name) }
+        let out = UnsafeMutablePointer<UInt8>.allocate(capacity: 133)
+        defer { out.deallocate() }
+        let outLen = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        defer { outLen.deallocate() }
+        let copy = UnsafeMutablePointer<UInt8>.allocate(capacity: 133)
+        defer { copy.deallocate() }
+        let (nameAt, outAt, lenAt, copyAt) = (UInt(bitPattern: name), UInt(bitPattern: out), UInt(bitPattern: outLen), UInt(bitPattern: copy))
+        let clobber: @Sendable () -> Void = {
+            UnsafeMutablePointer<CChar>(bitPattern: nameAt)![0] = 0x21 // '!': no valid service name
+            let out = UnsafeMutablePointer<UInt8>(bitPattern: outAt)!
+            UnsafeMutablePointer<UInt8>(bitPattern: copyAt)!.update(from: out, count: 133)
+            out.update(repeating: 0xEE, count: 133)
+            UnsafeMutablePointer<Int32>(bitPattern: lenAt)!.pointee = -1
+        }
+        let hex = { (bytes: [UInt8]) in bytes.map { String(format: "%02x", $0) }.joined() }
+
+        out.initialize(repeating: 0, count: 133)
+        copy.initialize(repeating: 0, count: 133)
+        outLen.initialize(to: 133)
+        let dek = Self.randomDek()
+        #expect(DekCallTestSeam.$beforeRecord.withValue(clobber) {
+            hkdfguard_wrap_dek(servicePtr: name, dekPtr: Array(dek), dekLen: 32, outPtr: out, outLen: outLen)
+        } == 0)
+        let record = try #require(Self.events(1002, service).last)
+        #expect(record.contains(" payload_sha256=\(hex(Array(SHA256.hash(data: Array(UnsafeBufferPointer(start: copy, count: 133)))))) "), "\(record)")
+
+        // A failure: an altered payload.
+        name[0] = service.utf8CString[0]
+        var altered = Array(try Self.sealed(dek, kek, service: service, createdAt: wallClockNow()))
+        altered[132] ^= 1
+        outLen.pointee = 32
+        #expect(DekCallTestSeam.$beforeRecord.withValue(clobber) {
+            hkdfguard_unwrap_dek(servicePtr: name, wrappedPtr: altered, wrappedLen: 133, outPtr: out, outLen: outLen)
+        } == HKDFGuardStatus.decryptionFailed.rawValue)
+        #expect(Self.events(2003, service).count == 1, "the failure is recorded, under the service that was used")
+    }
+
+    @available(macOS 26.0, *)
+    @Test func rewrapReadsNothingOfAPayloadOfTheWrongLength() throws {
+        // One readable byte, and a length claiming 2 GiB of them.
+        let byte: [UInt8] = [0]
+        var out = [UInt8](repeating: 0xAA, count: 133)
+        var outLen: Int32 = 133
+        #expect("com.hkdfguard.tests.rewrap.length".withCString {
+            hkdfguard_rewrap_dek(servicePtr: $0, payloadPtr: byte, payloadLen: Int32.max, outPtr: &out, outLen: &outLen)
+        } != 0)
+    }
+
+    // Security review L1a: an attempt that hangs once it has read the policy
+    // has already applied it, a fail-open session's included.
+    @available(macOS 26.0, *)
+    @Test func aTightenedAgeLimitReachesAFailOpenSessionWhoseRefreshHangs() throws {
+        SessionTestSeams.clock = 1_000 * nanosecondsPerSecond
+        let failOpen: (inout SessionPolicy) -> Void = { $0.maxRefreshFailures = 0; $0.allowFailOpen = true; $0.refreshSeconds = 60 }
+        SessionTestSeams.policy = Self.policy(failOpen)
+        let (service, kek) = try Self.plantedService("age.hang")
+        let old = try Self.sealed(Self.randomDek(), kek, service: service, createdAt: wallClockNow() - 1_000)
+        #expect(Self.encryptWrapped(service, old, Self.aes, [1]).status == 0)
+        SessionTestSeams.policy = Self.policy { failOpen(&$0); $0.ages = DekAgeLimits(encryptMaxAge: nil, maxAge: 60) }
+        SessionTestSeams.setHang(true)
+        defer { SessionTestSeams.setHang(false) }
+        SessionTestSeams.advance(seconds: 60)
+        sessionRefreshTick()
+        let session = try #require(sessionCache().peekForTests(service: service, source: .payload(old)))
+        let deadline = ContinuousClock.now + .seconds(10)
+        while session.ages.maxAge == nil && ContinuousClock.now < deadline { usleep(1_000) }
+        #expect(Self.encryptWrapped(service, old, Self.aes, [1]).status == HKDFGuardStatus.payloadExpired.rawValue)
+    }
+
+    // A shorter SessionRefreshSeconds must not expire a healthy session: not
+    // while the attempt that reads it runs, nor before the next one is due.
+    @available(macOS 26.0, *)
+    @Test func aShorterRefreshIntervalDoesNotExpireAHealthySession() throws {
+        SessionTestSeams.clock = 10_000 * nanosecondsPerSecond
+        SessionTestSeams.policy = Self.policy { $0.refreshSeconds = 3_600; $0.maxRefreshFailures = 3; $0.idleSeconds = 86_400 }
+        let (service, kek) = try Self.plantedService("refresh.shorter")
+        let payload = try Self.sealed(Self.randomDek(), kek, service: service, createdAt: wallClockNow())
+        #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == 0)
+        let session = try #require(sessionCache().peekForTests(service: service, source: .payload(payload)))
+
+        SessionTestSeams.policy = Self.policy { $0.refreshSeconds = 60; $0.maxRefreshFailures = 3; $0.idleSeconds = 86_400 }
+        SessionTestSeams.setHang(true)
+        SessionTestSeams.advance(seconds: 3_600)
+        sessionRefreshTick()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while session.schedule.withLock({ session.scheduleRefreshNs }) != 60 * nanosecondsPerSecond && ContinuousClock.now < deadline { usleep(1_000) }
+        #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == 0, "while the attempt runs")
+        SessionTestSeams.setHang(false)
+        #expect(SessionTestSeams.settle())
+        #expect(session.schedule.withLock { session.nextDue } == (10_000 + 3_600 + 60) * nanosecondsPerSecond)
+        for _ in 0..<6 {
+            Self.refreshRound(60)
+            #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == 0)
+        }
+        #expect(session.status == .active && Self.events(2009, service).isEmpty)
+        // And it is the new interval that expires it once refreshes stop.
+        SessionTestSeams.advance(seconds: 60 * 4 + 1)
+        #expect(Self.encryptWrapped(service, payload, Self.aes, [1]).status == HKDFGuardStatus.sessionSuspended.rawValue)
     }
 
     @available(macOS 26.0, *)

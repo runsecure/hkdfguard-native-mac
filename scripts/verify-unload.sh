@@ -19,9 +19,9 @@
 # Needs Xcode's command line tools (clang, python3). No signing, no KEK.
 set -euo pipefail
 
-[ $# -eq 1 ] || { echo "usage: $0 <path to libhkdfguard.dylib>" >&2; exit 2; }
+[[ $# -eq 1 ]] || { echo "usage: $0 <path to libhkdfguard.dylib>" >&2; exit 2; }
 dylib=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-[ -f "$dylib" ] || { echo "verify-unload: no such file: $dylib" >&2; exit 2; }
+[[ -f "$dylib" ]] || { echo "verify-unload: no such file: $dylib" >&2; exit 2; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

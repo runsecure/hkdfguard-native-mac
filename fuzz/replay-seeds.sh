@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 fuzz/build.sh --engine standalone
-if [ $# -eq 0 ]; then
+if [[ $# -eq 0 ]]; then
     set -- $(fuzz/run.sh --list)
 fi
 fuzz/make-seeds.sh "$@" >/dev/null
@@ -29,6 +29,6 @@ for target in "$@"; do
     # And the run must have been of these seeds, all of them.
     ran=$(sed -n 's/^.*: ran \([0-9]*\) inputs .*/\1/p' "$log")
     rm -f "$log"
-    [ "$ran" = "$count" ] || { echo "replay-seeds: FAIL: $target ran $ran of $count seeds" >&2; exit 1; }
+    [[ "$ran" = "$count" ]] || { echo "replay-seeds: FAIL: $target ran $ran of $count seeds" >&2; exit 1; }
 done
 echo "replay-seeds: every seed passed."

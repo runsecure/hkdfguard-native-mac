@@ -279,6 +279,13 @@ int hkdfguard_unwrap_dek(const char* service, const uint8_t* wrapped, int wrappe
                          uint8_t* out, int* out_len);
 int hkdfguard_generate_and_wrap_dek(const char* service, uint8_t* out, int* out_len);
 int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len); // reads a 133-byte payload file
+int hkdfguard_wrap_secret(const char* service, const char* secret_name,
+                          const uint8_t* secret, int secret_len,
+                          uint8_t* out, int* out_len);    // see "Wrapping a secret"
+int hkdfguard_unwrap_secret(const char* service, const char* secret_name,
+                            const uint8_t* wrapped, int wrapped_len,
+                            uint8_t* out, int* out_len);
+int hkdfguard_open_secret_file(const char* path, uint8_t* out, int* out_len); // reads a 359-byte wrapped secret
 int hkdfguard_harden_process(void);                           // opt-in; see below
 int hkdfguard_harden_process_with_flags(unsigned int flags);
 int hkdfguard_machine_policy(uint8_t* out, int* out_len); // macOS-only: the policy in effect, as JSON
@@ -302,7 +309,7 @@ int hkdfguard_rewrap_dek(const char* service, const uint8_t* payload, int payloa
 
 `*out_len` is the buffer capacity on entry and, on return, either the bytes
 written or — on `outputBufferTooSmall` — the required size (133 for wrap,
-32 for unwrap). Both wrap and unwrap check the capacity, and unwrap checks
+32 for unwrap; 359 and 256 for a secret). Both wrap and unwrap check the capacity, and unwrap checks
 `wrapped_len == 133`, **before** touching the keychain or the enclave, so a
 sizing call costs nothing and a DEK is never decrypted for a caller who
 cannot receive it. If `hkdfguard_unwrap_dek` or `hkdfguard_open_file` fails
@@ -373,8 +380,8 @@ Console.app shows the same records live.
 | ID | Level | When |
 |---|---|---|
 | 1000 | default | A KEK was created (not merely found). |
-| 1002 | default | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`). |
-| 1003 | default | A DEK was unwrapped. |
+| 1002 | default | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`), or a secret (`hkdfguard_wrap_secret`, with its name as `secret`). |
+| 1003 | default | A DEK, or a secret, was unwrapped. |
 | 1004 | error | A KEK was retired by the CLI's `retire` (written by the CLI, category `audit`); names its fingerprint, scope and the admin behind `sudo`. A corrupt item or file retired with `--corrupt` has no fingerprint: its record carries `kek_fingerprint=none corrupt=1`. |
 | 2000 | error | `KEK_ACCESS_DENIED`. |
 | 2002 | fault | `KEK_INVALID`. |
@@ -383,7 +390,7 @@ Console.app shows the same records live.
 | 2005 | fault | `PROVIDER_UNAVAILABLE`, `CRYPTO_ERROR`, `INTERNAL_ERROR`, or one of the macOS refinements of `PROVIDER_ERROR` (-96..-100). |
 | 2006 | fault | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
 | 2007 | warning | A process made more than 10 `hkdfguard_create_kek` / `hkdfguard_kek_exists` / `hkdfguard_kek_fingerprint` calls (each held to at least 1000 ms; see [Concurrency](#concurrency)). Logged once per process. |
-| 2008 | error | The CLI refused `provision`, `retire` or `wrap` on a machine-scoped service because the admin behind `sudo` is not in the role's group, or can't be identified (written by the CLI, category `audit`); names the command, service, role, group and admin. macOS only. |
+| 2008 | error | The CLI refused `provision`, `retire` or `wrap` on a machine-scoped service because the admin behind `sudo` is not in the role's group, or can't be identified (written by the CLI, category `audit`); names the command, service, role, group and admin. Also written, with `reason=NOT_THE_SERVICE` and no role, when it refused `decrypt` on one through `sudo`. macOS only. |
 | 1008 | default | An encrypt/decrypt session was opened (see [Encrypt and decrypt](#encrypt-and-decrypt)): `key_file` (or `key_source=payload` for a [wrapped-key session](#encrypting-with-a-wrapped-key)), `kek_fingerprint`, `payload_sha256`, `dek_created_at`, `refresh_seconds`, `max_refresh_failures`, `idle_seconds`, `memory_protection`. |
 | 1009 | default | A suspended session's refresh succeeded; `failures` before it. |
 | 1010 | error | A session was opened fail-open (`SessionMaxRefreshFailures` 0): its keys outlive a revoked KEK. Fields as 1008. |
@@ -394,8 +401,9 @@ Console.app shows the same records live.
 | 1013 | default | A delivery key was created (`delivery-key create`): `delivery_key_id`, `kek_fingerprint`, keychain mode. See [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope). |
 | 1014 | error | A delivery key was rotated or retired: `action`, `delivery_key_id`, and for a rotation `previous`. |
 | 1015 | default | A DEK was wrapped from an envelope (`op=wrap_envelope`, `delivery=envelope`): `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, and 1002's `kek_fingerprint` and `payload_sha256`. Written once the key file is in place. |
-| 2012 | error or fault | An envelope was refused: `reason` is one of the [reason codes](#status-codes) `-128` to `-137`, with the envelope's fields when it parsed. `fault` for an unpinned signer, a signature that does not verify, a replay, or a DEK that fails authentication; `error` for the rest. |
-| 2013 | error | The CLI refused a plaintext DEK for a service the policy's `DeliveryRequireSigned` covers. The DEK was not read. |
+| 1017 | default | A secret was wrapped from a sealed one (`op=protect_envelope`): 1015's fields, and the name as `secret`. |
+| 2012 | error or fault | An envelope or sealed secret was refused: `reason` is one of the [reason codes](#status-codes) `-128` to `-137` or `-139`, with its fields when it parsed. `fault` for an unpinned signer, a signature that does not verify, a replay, or a DEK that fails authentication; `error` for the rest. |
+| 2013 | error | The CLI refused a plaintext DEK for a service the policy's `DeliveryRequireSigned` covers, or a plaintext secret (`secret` names it) for one its `DeliveryRequireSignedSecrets` covers. It was not read. |
 | 2011 | error | `hkdfguard_decrypt` authentication failures: the first in a session, then at most once a minute per session, `failures` counting those since the last record. |
 | 1016 | default | A DEK was re-wrapped (`op=hkdfguard_rewrap_dek`; see [DEK age and re-wrapping](#dek-age-and-re-wrapping)): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and `key_file` when the CLI's `rewrap` did it, written once the file is replaced. On the Mac `old_provider` always equals `provider` (`SECURE_ENCLAVE`), since a re-wrap never changes provider, so the record is never at the warning level the shared spec gives a re-wrap across providers. |
 | 2014 | error | A payload was refused, or an open session ended, by a DEK age limit: `dek_created_at`, `limit` (`encrypt` or `max`), `future=true` for a payload dated ahead, and `key_file` or `payload_sha256`. Once per payload and limit per process. |
@@ -534,7 +542,10 @@ reach `out` only on success; on any failure the whole declared capacity of
 - **Volumes.** A file or folder on a volume mounted with ownership ignored
   (`noowners`, the default for disk images and removable media a user
   mounts) is `fileInsecure` (-39): there every item reports whoever asks as
-  its owner, so the owner checks above would prove nothing. A folder the `admin` group
+  its owner, so the owner checks above would prove nothing. So is one on a
+  volume mounted by anyone but root or this user, ownership honored or not:
+  whoever mounted it can have built it elsewhere, with files owned by anyone
+  they chose. Volumes macOS mounts at startup are root's. A folder the `admin` group
   can write, such as `/Applications`, is refused: every administrator could
   replace the key there without root. Keep key files in a folder per
   service under `/Library/Application Support/HkdfGuard/keys` (`0755`,
@@ -552,8 +563,8 @@ reach `out` only on success; on any failure the whole declared capacity of
   (see **Replay**). So the path is opened one component at a time, and a
   link is followed only if it is owned by this user or root, no ACL lets
   anyone else delete or change it, and the folder holding it passes the
-  folder checks above (a sticky folder is excused, since others cannot
-  remove or replace this user's link there). Otherwise the open fails
+  folder checks above, as the key file's own folder must (so not a sticky
+  folder: anyone can hard-link a root-owned link into one). Otherwise the open fails
   with `fileInsecure` (-39). A `current -> releases/41` link in a
   group-writable `/opt/app` is refused; the root-owned system links
   (`/tmp`, `/var`, `/etc`) pass. At most 32 links are followed.
@@ -593,7 +604,7 @@ reach `out` only on success; on any failure the whole declared capacity of
 The numbering is the shared HkdfGuard status table, the same on every
 platform; `hkdfguard.h` defines each as an `HKDFGUARD_*` constant. The source
 of record is `hkdfguard-native-linux/include/hkdfguard.h`. Codes not listed
-here are defined there but never returned on macOS. `-128` to `-138` are
+here are defined there but never returned on macOS. `-128` to `-139` are
 not returned by any function of the C ABI: they are the reason codes the
 CLI prints, and the audit trail records, for
 [envelope delivery](#delivering-a-dek-in-an-envelope).
@@ -623,7 +634,7 @@ CLI prints, and the audit trail records, for
 | `-36` | `ERR_FILE_TOO_LONG` | `fileTooLong` | more than 133 bytes |
 | `-37` | `ERR_FILE_PLAINTEXT_KEY` | `fileUnprotectedKey` | the file appears to hold a bare, unwrapped DEK (any 32-byte value as raw/base64/hex matches). **Treat the key as exposed** and rotate it |
 | `-38` | `ERR_FILE_MALFORMED` | `fileMalformed` | 133 bytes, but the fingerprint is all zeros |
-| `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed), or a path through a link to a folder that someone else could retarget; owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file is directly in), or has an ACL letting someone else add or remove entries |
+| `-39` | `ERR_FILE_UNTRUSTED` | `fileInsecure` | a symbolic link (refused, never followed), or a path through a link to a folder that someone else could retarget; owned by someone other than this user or root, or writable by group or others; or an ACL lets someone else change it; or it is on a volume that ignores ownership, or that someone other than this user or root mounted; or a folder above it is owned by someone else, writable by group or others (a sticky folder is excused unless it is the one the file, or a link in the path, is directly in), or has an ACL letting someone else add or remove entries |
 | `-40` | `ERR_FILE_OUTSIDE_ROOTS` | `fileOutsideRoots` | the file's folder (links followed) is not one of the folders key files may be in, nor beneath one: the policy's `KeyFileRoots`, by default `/Library/Application Support/HkdfGuard/keys`, and `~/.hkdfguard` in development mode. It was not opened (see [Where key files may be](#where-key-files-may-be)) |
 | `-96` | `ERR_MAC_ACCESS_CONTROL_CREATION_FAILED` | `accessControlCreationFailed` | refines `ERR_PROVIDER_ERROR` (-4) |
 | `-97` | `ERR_MAC_KEY_GENERATION_FAILED` | `keyGenerationFailed` | the enclave refused to generate a key; refines -4 |
@@ -641,15 +652,39 @@ CLI prints, and the audit trail records, for
 | `-120` | `ERR_PAYLOAD_EXPIRED` | `payloadExpired` | the DEK is older than the policy's `PayloadMaxAgeSeconds`, or, while an age limit is set, dated more than 300 seconds ahead of this Mac's clock; it can't be used at all. From unwrap, rewrap and every encrypt and decrypt |
 | `-128` | `ERR_DELIVERY_UNSUPPORTED` | `deliveryUnsupported` | CLI reason code. This macOS can't open envelopes (before 26), or the service is machine-scoped |
 | `-129` | `ERR_DELIVERY_KEY_NOT_FOUND` | `deliveryKeyNotFound` | CLI reason code. The service has no delivery key (or, for `delivery-key retire`, not that previous key) |
-| `-130` | `ERR_ENVELOPE_MALFORMED` | `envelopeMalformed` | CLI reason code. Not an envelope this version understands |
+| `-130` | `ERR_ENVELOPE_MALFORMED` | `envelopeMalformed` | CLI reason code. Not an envelope, or not a sealed secret, this version understands |
 | `-131` | `ERR_ENVELOPE_WRONG_SERVICE` | `envelopeWrongService` | CLI reason code. Sealed for another service |
 | `-132` | `ERR_ENVELOPE_WRONG_DELIVERY_KEY` | `envelopeWrongDeliveryKey` | CLI reason code. Sealed to a key that is not this service's current or previous delivery key |
 | `-133` | `ERR_ENVELOPE_SIGNER_UNTRUSTED` | `envelopeSignerUntrusted` | CLI reason code. The signer is not pinned for this service in `DeliveryPinnedSigners` |
 | `-134` | `ERR_ENVELOPE_SIGNATURE_INVALID` | `envelopeSignatureInvalid` | CLI reason code. The ML-DSA-87 signature does not verify |
-| `-135` | `ERR_ENVELOPE_EXPIRED` | `envelopeExpired` | CLI reason code. Expired, dated further ahead than `DeliveryClockSkewSeconds`, or a lifetime longer than `DeliveryMaxEnvelopeLifetimeSeconds` |
+| `-135` | `ERR_ENVELOPE_EXPIRED` | `envelopeExpired` | CLI reason code. Expired, dated further ahead than `DeliveryClockSkewSeconds`, or older than `DeliveryMaxEnvelopeLifetimeSeconds` |
 | `-136` | `ERR_ENVELOPE_REPLAYED` | `envelopeReplayed` | CLI reason code. Already delivered, or older than one that was |
 | `-137` | `ERR_ENVELOPE_AUTH_FAILED` | `envelopeAuthFailed` | CLI reason code. The DEK failed AES-GCM authentication after decapsulation |
-| `-138` | `ERR_SIGNED_DELIVERY_REQUIRED` | `signedDeliveryRequired` | CLI reason code. A plaintext DEK was refused by `DeliveryRequireSigned` |
+| `-138` | `ERR_SIGNED_DELIVERY_REQUIRED` | `signedDeliveryRequired` | CLI reason code. A plaintext DEK was refused by `DeliveryRequireSigned`, or a plaintext secret by `DeliveryRequireSignedSecrets` |
+| `-139` | `ERR_ENVELOPE_WRONG_SECRET` | `envelopeWrongSecret` | CLI reason code. Sealed under another secret name |
+
+## Wrapping a secret
+
+A password a program needs before it has a DEK, such as a certificate's or a
+vault's, can be wrapped under the service's KEK directly.
+`hkdfguard_wrap_secret` takes 1 to 256 bytes and a **secret name** (1 to 64
+lowercase letters, digits, `.`, `_` and `-`), and `hkdfguard_unwrap_secret`
+gives the secret back for the same service and the same name only:
+
+```c
+uint8_t wrapped[HKDFGUARD_SECRET_WRAPPED_MAX_LEN], secret[HKDFGUARD_SECRET_MAX_LEN];
+int wrapped_len = sizeof wrapped, secret_len = sizeof secret;
+int rc = hkdfguard_open_secret_file(path, wrapped, &wrapped_len);
+if (rc == HKDFGUARD_OK)
+    rc = hkdfguard_unwrap_secret("com.example.orders", "vault.password",
+                                 wrapped, wrapped_len, secret, &secret_len);
+/* use secret[0 .. secret_len), then zero it */
+```
+
+A wrapped secret is always 359 bytes, whatever the secret's length. It is not
+a wrapped DEK: neither kind opens as the other, and a DEK's age limits don't
+apply to it. The CLI's `protect` makes one, from a plaintext secret or from
+[one a pipeline sealed](#delivering-a-secret-sealed).
 
 ## Encrypt and decrypt
 
@@ -721,7 +756,9 @@ passed, so two spellings of one file are two sessions: use one spelling.
 A relative path's session is also its working directory's (its device and
 inode, from one `stat(".")` per call): the same spelling after a `chdir`
 names another file, and finds another session, never the DEK of the file
-it named before.
+it named before. The key file is read only from that directory: a `chdir` on
+another thread during the first call fails it with `fileIO` (`-34`), and a
+refresh made while the process is in another directory is a failed refresh.
 Threads that make the first call at once wait for one reveal, and a failed
 first call caches nothing. That wait has no time limit: the waiting threads
 return when the reveal does, with its result. A reveal that blocks -- in
@@ -805,8 +842,12 @@ What keeps a cached key honest, all set in the
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `-114` and event 2010). The count is per key and algorithm, shared by every
-session with that DEK and kept across idle evictions; decryption never uses
-it. It is not counted across processes or machines, and it starts again
+session with that DEK, and it outlives them: opening and releasing a session
+for each value does not reset it. A count below 2^16 is, when the key's last
+session ends, added to one of 4,096 running totals, which the key starts from
+if it is used again. Keys that land on the same total share it, so a count can
+read high but never low; it would take about 2^43 encryptions under such keys
+to refuse one early. Decryption never uses it. It is not counted across processes or machines, and it starts again
 at every restart and in every forked child: it bounds one process's use
 of a DEK, not the DEK's. Across a fleet, or over a DEK's life, nothing
 here counts the encryptions made. The bound that holds there is the DEK's
@@ -1322,7 +1363,9 @@ any DEK is read or any key used. As on Linux, where the setting is
 
 - **The default folder.** The installer package creates
   `/Library/Application Support/HkdfGuard/keys`, `root:wheel 0755`, and
-  leaves an existing one as it is. Inside it, make a folder per service.
+  leaves an existing one as it is. It makes none, and says so in
+  `/var/log/install.log`, if a folder above it is a symlink or can be
+  written by anyone but root. Inside it, make a folder per service.
   Installed some other way, create it yourself, the same way.
 - **`~/.hkdfguard`** is development mode's only: a developer's key files,
   in a folder of their own (`mkdir -m 700 ~/.hkdfguard`). The home folder
@@ -1502,7 +1545,8 @@ it, the Mac is in production mode (see
 
 ### Envelope delivery in the policy
 
-Four settings govern [envelope delivery](#delivering-a-dek-in-an-envelope).
+Five settings govern [envelope delivery](#delivering-a-dek-in-an-envelope)
+and [sealed secrets](#delivering-a-secret-sealed).
 They are the Linux policy's `[delivery]` table, with the same defaults and
 ranges, and they apply to user-scoped services only.
 
@@ -1510,7 +1554,8 @@ ranges, and they apply to user-scoped services only.
 |---|---|---|---|
 | `DeliveryPinnedSigners` | dictionary: service name → array of 1 to 16 fingerprints (64 hex characters) | none | The ML-DSA-87 keys that may sign envelopes for a service. `hkdfguard delivery-signer fingerprint --service-name` prints the entry. A service with no entry accepts no envelope |
 | `DeliveryRequireSigned` | boolean, or array of service names | `false` | The services for which `hkdfguard wrap` refuses `--dek-stdin` and `--dek-file`. `true` is every service |
-| `DeliveryMaxEnvelopeLifetimeSeconds` | integer, 60 to 86400 | 3600 | The longest `expires_at - created_at` accepted |
+| `DeliveryRequireSignedSecrets` | boolean, or array of service names | `false` | The same for `hkdfguard protect`: the services for which it refuses `--secret-stdin` and `--secret-file` |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | integer, 60 to 86400 | 3600 | The age, from `created_at`, at which an envelope or sealed secret is refused, even if its sender allowed longer. A longer lifetime is no reason to refuse by itself |
 | `DeliveryClockSkewSeconds` | integer, 0 to 3600 | 300 | How far ahead of this Mac's clock an envelope's `created_at` may be |
 
 ```xml
@@ -1531,11 +1576,13 @@ could then receive no DEK); when it is set on a Mac before macOS 26, which
 can't open an envelope; and when either setting names a machine-scoped
 service, or `DeliveryRequireSigned` is `true` while `MachineServices` lists
 any (they can't receive envelopes). Pinning signers alone is valid on any
-macOS.
+macOS. `DeliveryRequireSignedSecrets` follows `DeliveryRequireSigned`'s
+rules, and neither implies the other.
 
 Upgrade the library and CLI to 0.9.4 on every Mac **before** installing a
 profile with these settings: an older library treats them as unknown
-settings, and an unknown setting makes the policy invalid.
+settings, and an unknown setting makes the policy invalid. For
+`DeliveryRequireSignedSecrets` the version is 0.9.5.
 
 What the settings do not do:
 
@@ -1735,7 +1782,7 @@ keychain item itself, since the library deliberately exports no delete;
 `delivery-key` and `delivery-signer` are for
 [delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope);
 `rewrap` re-wraps a key file in place (see [DEK age and re-wrapping](#dek-age-and-re-wrapping)).
-Eight commands:
+Nine commands:
 
 ```
 hkdfguard provision --service-name|-sn <name>
@@ -1747,6 +1794,12 @@ hkdfguard wrap --key-file-path|-kf <path> \
                              ( --dek-stdin | --dek-file <path> |
                                --dek-envelope-stdin | --dek-envelope-file <path> ) \
                              [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
+
+hkdfguard protect --service-name|-sn <name> --secret-name|-sid <name> \
+                  ( --secret-stdin | --secret-file <path> |
+                    --secret-envelope-stdin | --secret-envelope-file <path> ) \
+                  ( --key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout ) \
+                  [--fingerprint|-fp <64 hex chars>] [--base64]
 
 hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]
 
@@ -1771,6 +1824,13 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
   and its **fingerprint** (see [KEK suites](#kek-suites)) — record it. On "already provisioned", compare it with the
   recorded value: a mismatch means the KEK under that name is not the one
   you provisioned.
+- **`protect`** is `wrap` for a [secret](#wrapping-a-secret), bound to
+  `--secret-name`. It makes every check `wrap` makes, and `--force` replaces
+  only a wrapped secret. One trailing newline of the input is ignored; give a
+  secret that is binary, or that ends in a newline, as `--base64`. `--stdout`
+  prints the payload as one line of base64 for you to store, and everything
+  else on standard error. Machine-scoped services take a plaintext secret,
+  with the deployment role, as `wrap` takes a plaintext DEK.
 - **`status`** reports the keychain mode, the suite the policy provisions,
   whether a KEK exists for `<name>` (`present`, `absent`, or `corrupt`), and
   its fingerprint and suite -- flagging a P-256 KEK the policy's
@@ -1863,7 +1923,8 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
     control list is refused too, whatever its mode bits: an ACL can grant
     read to anyone. So is a file whose ACL can't be read at all, and a file
     on a volume mounted with ownership ignored (a disk image or removable
-    media), where every file reports whoever asks as its owner.
+    media), where every file reports whoever asks as its owner, or on one
+    mounted by another user.
   - *No symbolic link above a path (same as the Linux tool).* Neither
     `--key-file-path` nor `--dek-file` may be reached through a symlinked
     folder: whoever could plant one where the operator writes could redirect
@@ -2004,12 +2065,12 @@ hkdfguard retire -sn com.example.ingest -fp <fingerprint printed by provision>
 carried it to this Mac (a CI variable, an SSH session, a file on the way)
 saw it. An **envelope** carries it encrypted to a key only this Mac's Secure
 Enclave holds, signed by a key the policy names, valid for minutes and
-accepted once. The format is the one the Linux and Windows tools use
+accepted once. The format is the one the Linux and Windows tools read
 (`docs/specs/dek-delivery-v1.md`): ML-KEM-1024, AES-256-GCM, ML-DSA-87.
 
 It is for **user-scoped services on macOS 26 or later**. A Mac opens
 envelopes and does not make them: a pipeline seals and signs with the Linux
-or Windows `hkdfguard`, and `seal-dek`, `signer-key` and `attach-signature`
+`hkdfguard`, and `seal-dek`, `signer-key` and `attach-signature`
 are refused here.
 
 ```
@@ -2020,7 +2081,7 @@ hkdfguard delivery-key show   --service-name|-sn <name> ( --public-key-out <path
 hkdfguard delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
 ```
 
-Once, on the pipeline's side (Linux or Windows), make the signer key and
+Once, on the pipeline's side (Linux), make the signer key and
 keep its private half where only the pipeline can use it:
 
 ```sh
@@ -2042,7 +2103,7 @@ hkdfguard delivery-signer fingerprint --public-key signer.pub -sn com.example.or
 For each delivery, the pipeline seals to that key and the Mac wraps:
 
 ```sh
-# Pipeline (Linux or Windows):
+# Pipeline (Linux):
 printf '%s' "$DEK_B64" | hkdfguard seal-dek --service-name com.example.orders \
     --to orders.ek --to-fingerprint <fingerprint from delivery-key create> \
     --expires-in 15m --dek-stdin --sign-key signer.key --out dek.envelope
@@ -2055,8 +2116,8 @@ hkdfguard wrap -kf ~/.hkdfguard/orders/orders.key -sn com.example.orders \
 `wrap` checks the envelope in a fixed order and stops at the first failure,
 naming it by reason code (exit 1, nothing written): well-formed; sealed for
 this service; sealed to this service's current or previous delivery key;
-signed by a pinned signer; the signature verifies; within its lifetime; not
-delivered before. Only then is the Secure Enclave asked to open it and the
+signed by a pinned signer; the signature verifies; neither past its sender's
+expiry nor older than the policy allows; not delivered before. Only then is the Secure Enclave asked to open it and the
 DEK wrapped under the KEK. The DEK is decrypted inside the library, into a
 locked page with guard pages either side, and is never in the CLI's own
 memory, on its command line or in a file. `--fingerprint`, `--group` and
@@ -2073,7 +2134,9 @@ and replay state with it.
 
 `--public-key-out` never replaces a file, and its folder is reached as
 `wrap` reaches a key file's: with no symbolic link on the way but macOS's
-own root-owned ones. The file is made 0644 within that folder.
+own root-owned ones. The file is made 0644 within that folder. Any folder the
+caller can write to will do, so a `sudoers` rule that allows `delivery-key`
+should fix the whole command line, the path included.
 
 Where things are kept: the delivery key is a Secure Enclave key whose
 handle is a keychain item beside the service's KEK (same service, accounts
@@ -2111,12 +2174,45 @@ What to know before relying on it:
   key and the cipher's key schedule live in CryptoKit's memory until it
   releases them. The DEK's own page is wiped before the call returns.
 
+### Delivering a secret sealed
+
+A secret for `protect` can arrive the same way, sealed to the same delivery
+key and signed by the same pinned signers (`docs/specs/secret-delivery-v1.md`):
+
+```sh
+# Pipeline (Linux); hosts.toml names each host's delivery key and its fingerprint:
+printf '%s' "$CERT_PASSWORD" | hkdfguard-pipeline seal-secret \
+    --service-name com.example.orders --secret-name ssl.certificate \
+    --hosts hosts.toml --expires-in 15m --value-stdin --sign-key signer.key --out sealed
+
+# Mac:
+hkdfguard protect -sn com.example.orders -sid ssl.certificate \
+    --secret-envelope-file ssl.certificate.sealed \
+    -kf ~/.hkdfguard/orders/ssl.certificate.key -fp <KEK fingerprint from provision>
+```
+
+Everything above holds for it, with these differences:
+
+- It is sealed for one service **and one secret name**, and is refused under
+  any other (`ERR_ENVELOPE_WRONG_SECRET`).
+- **Each secret has its own order.** An older version of a secret is refused
+  after a newer one, but different secrets, and the DEK, can arrive in any
+  order.
+- `DeliveryRequireSignedSecrets`, not `DeliveryRequireSigned`, makes it the
+  only way for a service.
+- A DEK's envelope given to `protect`, or a sealed secret given to `wrap`, is
+  refused with the command that takes it.
+
 ### Decrypting a value
 
 `decrypt` decrypts one value, as `hkdfguard_encrypt` or a port writes it,
 and prints the plaintext. It calls `hkdfguard_decrypt` like any
 application, so it needs only what the application needs: to read the key
-file and use the service's KEK, with no admin role. Its audit trail is the
+file and use the service's KEK, with no admin role. For a machine-scoped
+service that means the service's own processes, or root itself: an admin
+running it through `sudo` is refused whatever their role (event 2008),
+including from cron, where there is no login session for the library to
+refuse. Its audit trail is the
 library's: event 1008 with the CLI as `exe`, and 2011 on an authentication
 failure. Like the other commands it hardens itself before it parses
 anything.
@@ -2184,8 +2280,9 @@ All library targets build from the same Swift sources in
 | `HkdfGuardMachineKEK.swift` | Machine-scoped KEKs: the system context, the KEK file, runner groups |
 | `HkdfGuardAudit.swift` | The audit trail |
 | `HkdfGuardHardening.swift` | `hkdfguard_harden_process` |
-| `HkdfGuardKeyFile.swift` | `hkdfguard_open_file` and the file and folder trust checks |
+| `HkdfGuardKeyFile.swift` | `hkdfguard_open_file`, `hkdfguard_open_secret_file` and the file and folder trust checks |
 | `HkdfGuardAead.swift` | `hkdfguard_encrypt` and `hkdfguard_decrypt`, their wrapped-key forms and `hkdfguard_wrapped_key_release`, in the spec's order of checks |
+| `HkdfGuardSecret.swift` | `hkdfguard_wrap_secret` and `hkdfguard_unwrap_secret`, secret names and the padded block |
 | `HkdfGuardDekAge.swift` | `dek_created_at` and the wall clock, the DEK age limits, `hkdfguard_rewrap_dek`, and the Swift-only entry points the CLI's `rewrap` calls (not part of the C ABI) |
 | `HkdfGuardDelivery.swift` | Envelope delivery: delivery keys, the envelope checks in the spec's order, and the Swift-only entry points the CLI calls (not part of the C ABI) |
 | `HkdfGuardDeliveryFormat.swift` | The envelope, stored delivery key and replay state formats |
@@ -2269,11 +2366,13 @@ exactly, and every function `hkdfguard.h` declares must be among them: a
 symbol made `public` by mistake stops the release. A change that adds or
 removes an export updates that list too;
 `theReleaseDylibExportsNoDeliverySeamAndNoNewCFunction` checks the same
-list against `build/Release/libhkdfguard.dylib`.
+list against `build/Release/libhkdfguard.dylib`. The dylib embedded in
+`hkdfguard.app` is a build of its own and gets every one of these checks
+too; its symbols are read from the archive's dSYM, matched to it by UUID.
 
-The dylib and the bare CLI are stripped before signing: no debug entries
+The dylibs and the CLIs are stripped before signing: no debug entries
 (which record build-machine paths and file times) and no local symbols,
-only the dylib's exported C ABI. The script fails if either remains.
+only the dylib's exports. The script fails if either remains.
 
 ```sh
 ./build-dist.sh        # local testing only: "Apple Development", not notarized
@@ -2405,7 +2504,7 @@ job `macos-15`):
 | Workflow | Runs on | Does | Credentials |
 |---|---|---|---|
 | `ci.yml` | every push to `main`, every pull request, by hand, and as the first job of `release.yml` | the unhosted test suite and the shipped Release configurations, all ad-hoc signed; then, on macOS 15, those Release binaries run and the test suite | none |
-| `release.yml` | a pushed `vX.Y.Z` tag, or by hand | `ci.yml`, then `build-release.sh` — signed, notarized, stapled — and, for a tag, the GitHub Release | the `release` environment's secrets |
+| `release.yml` | by hand, from `main`: with a version to release it, without one for a dry run | `ci.yml`, then `build-release.sh` — signed, notarized, stapled — and, with a version, the signed tag, the `release/<version>` branch and the GitHub Release | the `release` environment's secrets |
 
 **macOS 15.** The library's deployment target is macOS 14, but ML-KEM is
 macOS 26 only. An ML-KEM API reached without an availability check would
@@ -2441,7 +2540,7 @@ that wraps or unwraps skips itself there (see [Tests](#tests)), and the
 hosted suite and `scripts/verify-machine-scope.sh` need a registered Mac,
 root and LaunchDaemons. A green CI run proves the build, the argument
 handling, the key file checks and the cross-platform ABI. It does not prove
-the cryptography. Before tagging a release, run the full suite on real
+the cryptography. Before starting a release, run the full suite on real
 Apple silicon:
 
 ```sh
@@ -2472,34 +2571,57 @@ checkout fails, the run shows a warning, and those tests skip themselves.
 ### Setting up `release.yml`
 
 The signing credentials are **environment** secrets, not repository
-secrets, so no other workflow or job can read them. Once, under
-*Settings > Environments*, create an environment named `release`:
+secrets, so no other workflow or job can read them. Set up once, in this
+order:
 
-- **Required reviewers:** the people who hold the Developer ID
-  certificates. Every run waits for one of them to approve it.
-- **Deployment branches and tags:** *Selected branches and tags*: the tag
-  pattern `v*`, and the branch `main` for manual dry runs.
+1. **`release` environment** (*Settings > Environments*), for signing:
+   - *Required reviewers*: you, as the holder of the Developer ID
+     certificates. Every run waits for approval here.
+   - *Deployment branches and tags*: *Selected branches and tags*, the
+     branch `main` only. Remove the tag pattern `v*` if it is there: with
+     it, an old commit's tag-triggered workflow could still sign.
+   - *Allow administrators to bypass configured protection rules*: off.
+2. **`publish` environment**, for the tag: the branch `main` only, no
+   administrator bypass, no secrets and **no required reviewers**. A run
+   gets here only after the approval above. A second approval would leave a
+   signed, notarized package waiting where it can be downloaded without
+   being a release; add a reviewer if you prefer that to a single approval.
+3. **Main ruleset** (*Settings > Rules > Rulesets*): require a pull request
+   and CI's status checks, block force pushes and deletion, and leave the
+   bypass list empty. The environments and the release app trust `main` and
+   the workflow file's *name*; this is what makes its contents reviewed.
+4. **Release app.** In the organization's settings (*Developer settings >
+   GitHub Apps*), register an app that can be installed only on this
+   account, with no webhook and one repository permission: *Contents*, read
+   and write. Give each repository its own app, and install this one only
+   here. Under *Credentials > Workload federation*, add a policy for this
+   repository, workflow file `.github/workflows/release.yml`, branch `main`,
+   event `workflow_dispatch`, and the extra claim `environment` = `publish`.
+   Set the repository variable `RELEASE_APP_CLIENT_ID` to its client ID.
+   Don't create a private key: the workflow signs in without one. (Workload
+   federation is in public preview, and needs the app to belong to an
+   organization.)
+5. **Tag rulesets** for `v*`, two of them: one that restricts creations,
+   with the release app alone on its bypass list, and one that restricts
+   updates and deletions and blocks force pushes, with an empty bypass list.
+   A bypass covers a whole ruleset, so with only one the app could also move
+   or delete a tag.
+6. **Release branch ruleset** for `release/**`: block force pushes and
+   deletion, with an empty bypass list.
+7. **Immutable releases** (*Settings > General > Releases*): on, so a
+   published Release's tag and files can't be changed or replaced.
 
-Then, under *Settings > Rules > Rulesets*, add a tag ruleset for `v*` that
-only administrators can bypass, so not everyone with write access can
-create a release tag. And under *Settings > General > Releases*, turn on
-**immutable releases**: once published, a Release's tag and package can't
-be changed or replaced.
+**With a sole maintainer**, GitHub doesn't let you approve your own pull
+requests, and nobody else can approve your releases. So leave the main
+ruleset's required approvals at 0, and *Prevent self-review* off. That
+still stops a mistake, a stray tag, an edited workflow that was never merged
+and a replaced package. It does not stop someone who takes over the
+maintainer's account, so protect that account with a passkey or hardware
+security key. When a second maintainer joins, require one approval and code
+owner review (`.github/CODEOWNERS`) on `main`, add them as a reviewer on
+`release`, and turn on *Prevent self-review*.
 
-Release tags must be **signed** by a key in `.github/release-signers` on
-`main` (git's `allowed_signers` format). The workflow reads that file from
-`main`, not from the tag's commit, and refuses a tag that is unsigned,
-lightweight, or signed by any other key. To sign with an SSH key, once:
-
-```sh
-git config gpg.format ssh
-git config user.signingkey ~/.ssh/id_ed25519.pub
-git config gpg.ssh.allowedSignersFile .github/release-signers  # so git tag -v checks it locally
-```
-
-Add or remove a release signer only in a reviewed commit to `main`.
-
-Its secrets:
+The `release` environment's secrets:
 
 | Secret | Value |
 |---|---|
@@ -2526,20 +2648,21 @@ makes the default for the job, and installs the provisioning profile. It
 stores the API key in that keychain as the `hkdfguard-notary` notarytool
 profile, runs `build-release.sh` with
 `HKDFGUARD_APP_PROFILE=hkdfguard_app_profile`, and deletes the keychain,
-key and profile whether or not the build succeeded. Run it by hand from `main`
-first: that run does everything except publish, so you can test the
-signing setup without making a release. The package it builds is signed and
+key and profile whether or not the build succeeded.
+
+Run it without a version first (`gh workflow run release.yml --ref main`):
+that dry run does everything except publish, so you can test the signing
+setup without making a release. The package it builds is signed and
 notarized like a release, so it never leaves the runner: the run uploads
 only `DRY-RUN-report-<commit>`, what `pkgutil`, `spctl` and `stapler` say
-about it, its checksum and its file list. The workflow refuses a manual run
-from a commit that is not on `main`.
+about it, its checksum and its file list. A dry run doesn't test the release
+app or the tag rulesets.
 
-The work is split in two jobs. `build` is the only one with the signing
-secrets, and its token can only read the repository; it imports the
-certificates with `-x`, so their private keys can sign but never be
-exported. `publish` has no secret: it takes the package from `build`,
-checks it against the checksum `build` computed, records a signed
-provenance attestation for it, and creates the Release.
+`build` is the only job with the signing secrets, and its token can only
+read the repository; it imports the certificates with `-x`, so their private
+keys can sign but never be exported. The jobs after it have no secret. Each
+takes the package by its artifact's id and checks it against the checksum
+`build` computed.
 
 ## Publishing a release
 
@@ -2547,7 +2670,7 @@ The only distribution is a signed, notarized **installer package** attached
 to a tagged GitHub Release. There are no zips, no NuGet package, and no
 install scripts: a Mac gets the library by installing the package, and
 nothing else puts it in place. Every machine trusts exactly one signed
-artifact, built by `release.yml` from a `vX.Y.Z` tag on `main`. The signing
+artifact, built by `release.yml` from `main`. The signing
 keys live only in the protected `release` environment (see
 [Setting up `release.yml`](#setting-up-releaseyml)).
 
@@ -2557,60 +2680,84 @@ build scripts on `main`, can ship code that every installed Mac trusts.
 Keep its reviewers to the people who hold the Developer ID certificates,
 and require reviews on `main`.
 
-To release, make sure `MARKETING_VERSION` in the Xcode project is the new
-version, run the full suite on real hardware (see
-[Continuous integration](#continuous-integration)), then push a signed tag:
+To release:
+
+1. In a pull request to `main`, set `MARKETING_VERSION` and
+   `DYLIB_CURRENT_VERSION` to the new version in every target of the Xcode
+   project. Merge it once CI passes.
+2. Run the full suite on real hardware, from that commit (see
+   [Continuous integration](#continuous-integration)).
+3. Start the workflow, on GitHub (*Actions > Release > Run workflow*) or
+   with:
+
+   ```sh
+   gh workflow run release.yml --ref main -f version=0.9.5
+   ```
+
+4. Approve the `release` environment when asked. Check the version and
+   commit first: once it is approved, the package is signed, notarized and
+   published without asking again.
+
+Never create the `v<version>` tag or the `release/<version>` branch by hand.
+The workflow refuses a version other than the project's, or one that already
+has a tag. After the build it attests the package's provenance, then creates
+the signed tag and the `release/<version>` branch, both on the released
+commit and in one push, so there is never one without the other. Last, it
+publishes the Release: the package, its SHA-256 in the release notes, and
+`release-record.json`, which names the commit, the tag, the branch, the
+package's SHA-256 and who approved the run.
+
+The `release/<version>` branch marks what was released, and is a place to
+prepare a fix for it. Releases themselves are only ever cut from `main`, so
+bring the fix there to publish it.
+
+Anyone can check where a package came from:
 
 ```sh
-git tag -s v0.9.4 -m v0.9.4   # must equal v<MARKETING_VERSION>
-git push origin v0.9.4
+gh attestation verify hkdfguard-native-macos-0.9.5-osx-arm64.pkg \
+  --repo runsecure/hkdfguard-native-mac \
+  --signer-workflow runsecure/hkdfguard-native-mac/.github/workflows/release.yml \
+  --source-ref refs/heads/main
 ```
 
-The workflow checks that the tag matches `MARKETING_VERSION`, is on `main`
-and is signed by a key in `main`'s `.github/release-signers`. After a
-reviewer approves, it builds, notarizes and publishes the Release, with the
-package's SHA-256 in the release notes and a build provenance attestation
-anyone can check:
+Keep the last two options: with `--repo` alone, an attestation made by any
+workflow on any branch of the repository passes. Add `--source-digest
+<commit>` to pin the commit the version's tag points at. Versions up to
+0.9.4 were released from their tag: use `--source-ref refs/tags/v<version>`
+for those. A package built by hand has no attestation.
+
+The tag is signed by the release workflow's own identity, through Sigstore.
+GitHub may label it "Unverified", because it doesn't check Sigstore
+signatures. Check it with [gitsign](https://github.com/sigstore/gitsign):
 
 ```sh
-gh attestation verify hkdfguard-native-macos-0.9.4-osx-arm64.pkg --repo runsecure/hkdfguard-native-mac
+gitsign verify-tag v0.9.5 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/runsecure/hkdfguard-native-mac/.github/workflows/release.yml@refs/heads/main
 ```
 
-It names the workflow run, commit and tag that built the package. A
-package built by hand (below) has no attestation.
+### If a release fails
 
-To build and publish one by hand instead (the workflow runs the same
-steps):
+Use *Re-run failed jobs* on the same run, within 7 days: that keeps the
+package already signed and approved, which GitHub stores for 7 days. A new
+run for the same version is refused once its tag exists.
 
-```sh
-VERSION=v0.9.4   # must equal MARKETING_VERSION in the Xcode project
+| Failed in | What exists | What to do |
+|---|---|---|
+| Check the version, tests, build | Nothing public | Re-run the failed jobs, or fix `main` and start a new run. |
+| Attest and tag, before the tag | Nothing published | The same. If GitHub refuses the tag because `main`'s workflows have changed since the run started, start a new run. |
+| Attest and tag, after the tag | The tag and the branch | Re-run the failed jobs. The tag and branch are checked and kept, never replaced. |
+| Publish the Release | The tag and the branch | Re-run the failed jobs. |
 
-HKDFGUARD_RELEASE=1 \
-HKDFGUARD_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-HKDFGUARD_NOTARY_PROFILE=hkdfguard-notary \
-./build-dist.sh
+If a tagged version can't be completed, leave its tag and release a new
+version.
 
-HKDFGUARD_NOTARY_PROFILE=hkdfguard-notary ./build-pkg.sh
-PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
+### Building one by hand
 
-# The checksum goes in the release notes -- outside the asset, so replacing
-# the package cannot also replace the value it is checked against.
-{
-  echo "Install with the checks in the README's \"Installing\" section."
-  echo
-  echo "SHA-256 (verify with \`shasum -a 256 -c\`):"
-  echo '```'
-  cat "dist/$PKG.sha256"
-  echo '```'
-} > dist/release-notes.md
-
-git tag -s "$VERSION" -m "$VERSION"   # signed, as release.yml requires
-git push origin "$VERSION"
-
-gh release create "$VERSION" "dist/$PKG" \
-  --title "$VERSION" \
-  --notes-file dist/release-notes.md
-```
+`build-release.sh` runs the same build on a developer's Mac, with the
+certificates in its login keychain, and can install the result there
+(`--install`). Such a package is for testing: only the workflow can create a
+release's tag.
 
 `build-pkg.sh` refuses anything but a `HKDFGUARD_RELEASE=1` build. The
 package carries a Developer ID Installer signature and a stapled
@@ -2618,10 +2765,7 @@ notarization ticket, but nothing forces a machine to check them: Finder
 and MDM tools do, while `sudo installer -pkg` installs an unsigned or
 re-signed package without a word. That is why the
 [install commands](#installing) check the checksum, the signing Team and
-Gatekeeper's verdict themselves, and stop on any failure. Confirm the tag
-before pushing it or running `gh release create` — a release, unlike a
-local build, is visible and hard to fully retract once someone has pulled
-it.
+Gatekeeper's verdict themselves, and stop on any failure.
 
 ### The installer package: `build-pkg.sh`
 
@@ -2693,7 +2837,7 @@ package first, and install only if every check passes:
 
 ```sh
 set -e
-VERSION=v0.9.4
+VERSION=v0.9.5
 TEAM_ID=MFW3T8R8J3                        # the Team that signs this project's releases
 EXPECTED=<the SHA-256 from the release notes>
 PKG="hkdfguard-native-macos-${VERSION#v}-osx-arm64.pkg"
@@ -2727,7 +2871,7 @@ The package's `postinstall` script creates
 payload: a payload containing `/usr/local/bin` would let Installer reset the
 owner and mode of a folder that already exists (Homebrew on Intel Macs owns
 it). The script creates `/usr/local` and `/usr/local/bin` only if missing
-(`root:wheel 0755`), never changes an existing folder, never overwrites a
+(`root:wheel 0755`) and only in a folder that root alone can write, never changes an existing folder, never overwrites a
 real file at that path, and never fails the install. It creates the symlink
 **only when `/usr/local/bin` is a real folder owned by root and writable by
 root alone**: anyone else who could write that folder could repoint the
@@ -3238,6 +3382,12 @@ Thirteen Swift Testing suites. The four largest:
   needs a policy that pins a signer, and the policy is root's: that
   walk-through is run by hand, as in
   [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope).
+- **Secrets** (`HkdfGuardSecretTests.swift`): wrapped secrets of every edge
+  length, their binding to name, service and kind, and the two file
+  functions; then sealed secrets (`docs/specs/secret-delivery-v1.md`) against
+  the Linux repository's vectors, with the refusal order, the replay state of
+  each secret, the policy setting and the audit records. The CLI suite covers
+  `protect` with plaintext secrets and with input that is not a sealed one.
 
 Smaller suites cover the audit records (`HkdfGuardAuditTests`), process
 hardening (`HkdfGuardHardenProcessTests`), the setup gate
@@ -3348,7 +3498,7 @@ codes, audit events and policy settings. It differs where macOS does:
 - **User scope only.** Linux delivers to machine services; here a
   machine-scoped service named in a delivery setting invalidates the policy.
 - **No sealing commands.** `seal-dek`, `signer-key` and `attach-signature`
-  are Linux's and Windows's; a Mac receives.
+  are not here, nor is `hkdfguard-pipeline`; a Mac receives.
 - **Fixed locations, one lock.** The state folder is under the user's
   Library folder, with one lock per user where Linux has two.
 - **No build feature.** Delivery is always compiled in, and needs macOS 26

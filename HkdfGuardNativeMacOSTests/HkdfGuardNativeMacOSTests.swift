@@ -1629,12 +1629,6 @@ struct HkdfGuardCrossPlatformABITests {
     static let linuxOnlyFunctions: Set<String> = [
         "hkdfguard_security_model", "hkdfguard_key_file_principal_trusted",
     ]
-    /// Linux's secret wrapping, not implemented here yet. It is on a Linux feature branch
-    /// and not yet on its main, so the Linux header may or may not declare it; when it
-    /// does, these are the only other functions allowed to be Linux-only.
-    static let linuxOnlyIfPresentFunctions: Set<String> = [
-        "hkdfguard_wrap_secret", "hkdfguard_unwrap_secret", "hkdfguard_open_secret_file",
-    ]
 
     static func read(_ url: URL) throws -> String {
         try String(contentsOf: url, encoding: .utf8)
@@ -1729,8 +1723,8 @@ struct HkdfGuardCrossPlatformABITests {
         let mac = Self.functions(in: try Self.read(Self.macHeader))
         #expect(linux.count >= 8, "parsed too few functions from the Linux header: \(linux.sorted())")
 
-        let missing = linux.subtracting(mac).subtracting(Self.linuxOnlyIfPresentFunctions)
-        #expect(missing == Self.linuxOnlyFunctions, "Linux-only functions are \(missing.sorted()); the headers document \(Self.linuxOnlyFunctions.sorted()), plus optionally \(Self.linuxOnlyIfPresentFunctions.sorted())")
+        let missing = linux.subtracting(mac)
+        #expect(missing == Self.linuxOnlyFunctions, "Linux-only functions are \(missing.sorted()); the headers document \(Self.linuxOnlyFunctions.sorted())")
         let extra = mac.subtracting(linux)
         #expect(extra == Self.macOnlyFunctions, "macOS-only functions are \(extra.sorted()); the headers document \(Self.macOnlyFunctions.sorted())")
     }
@@ -1944,7 +1938,8 @@ struct HkdfGuardAuditTests {
         let rc = out.withUnsafeMutableBufferPointer { hkdfguard_open_file(pathPtr: file.path, outPtr: $0.baseAddress, outLen: &outLen) }
         #expect(rc == -37)
         let record = Self.last(file.lastPathComponent)
-        #expect(record.hasPrefix("[error] event=2006 op=hkdfguard_open_file result=FILE_PLAINTEXT_KEY(-37) path=\"\(file.path)\" "), "\(record)")
+        #expect(record.hasPrefix("[error] event=2006 op=hkdfguard_open_file result=FILE_PLAINTEXT_KEY(-37) uid="), "\(record)")
+        #expect(record.contains(" path=\"\(file.path)\" msg="), "after who called, so a long path can't push that out of the record: \(record)")
     }
 
     @Test func otherOpenFileFailuresAreNotAudited() {

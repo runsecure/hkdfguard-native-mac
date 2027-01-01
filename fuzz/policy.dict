@@ -17,6 +17,7 @@
 "DeliveryMaxEnvelopeLifetimeSeconds"
 "DeliveryClockSkewSeconds"
 "DeliveryRequireSigned"
+"DeliveryRequireSignedSecrets"
 "DeliveryPinnedSigners"
 "RunnerGroup"
 "ML-KEM-1024"

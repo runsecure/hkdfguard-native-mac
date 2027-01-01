@@ -2,9 +2,11 @@
 //  HkdfGuardDelivery.swift
 //  HkdfGuardNativeMacOS
 //
-//  Signed, ML-KEM-encrypted DEK delivery (docs/specs/dek-delivery-v1.md):
-//  a service's delivery keys, opening an envelope and wrapping its DEK, and
-//  the Swift-only entry points the command-line tool reaches them through.
+//  Signed, ML-KEM-encrypted delivery of DEKs (docs/specs/dek-delivery-v1.md)
+//  and secrets (docs/specs/secret-delivery-v1.md): a service's delivery keys,
+//  opening an envelope or a sealed secret and wrapping what it holds, and the
+//  Swift-only entry points the command-line tool reaches them through. A Mac
+//  receives both, and seals neither.
 //
 //  None of this is part of the C ABI. hkdfguard.h declares no function for
 //  it, and the entry points at the end of this file are exported under names
@@ -54,13 +56,13 @@ private func hexText<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Elem
 /// Step 0 for every delivery operation: the policy is valid, the service is
 /// user-scoped, and this Mac can open envelopes. The caller holds a policy
 /// snapshot.
-private func deliveryPreflight(service: String) -> Result<(policy: DeliveryPolicy, algorithms: DeliveryAlgorithms), DeliveryFailure> {
+private func deliveryPreflight(service: String, _ kind: DeliveryKind = .dek) -> Result<(policy: DeliveryPolicy, algorithms: DeliveryAlgorithms), DeliveryFailure> {
     // `kekScope` logs why an invalid policy is invalid; the policy read just
     // after it is the same snapshot, and is nil for exactly that policy.
     if case .machine = kekScope(service: service) {
         return .failure(DeliveryFailure(
             .deliveryUnsupported,
-            "service \"\(service)\" is machine-scoped (the policy's MachineServices lists it), and envelope delivery is for user-scoped services only; deliver its DEK with --dek-stdin or --dek-file"))
+            "service \"\(service)\" is machine-scoped (the policy's MachineServices lists it), and envelope delivery is for user-scoped services only; deliver its \(kind == .dek ? "DEK with --dek-stdin or --dek-file" : "secret with --secret-stdin or --secret-file")"))
     }
     guard let policy = currentDeliveryPolicy() else {
         return .failure(DeliveryFailure(.policyInvalid, "the hkdfguard policy can't be used"))
@@ -68,7 +70,7 @@ private func deliveryPreflight(service: String) -> Result<(policy: DeliveryPolic
     guard let algorithms = deliveryAlgorithms() else {
         return .failure(DeliveryFailure(
             .deliveryUnsupported,
-            "this macOS cannot open DEK envelopes: ML-KEM and ML-DSA need macOS 26 or later"))
+            "this macOS cannot open \(kind == .dek ? "DEK envelopes" : "sealed secrets"): ML-KEM and ML-DSA need macOS 26 or later"))
     }
     return .success((policy, algorithms))
 }
@@ -400,11 +402,31 @@ func deliveryKeyShow(service: String, previous: Bool) -> Result<[UInt8], Deliver
     }
 }
 
-/// Removes everything delivery keeps for a service: both delivery keys and
-/// the replay state. For `hkdfguard retire`, after the KEK is gone. The
-/// first failure is returned, and the rest is still attempted.
+/// Removes everything delivery keeps for a service: both delivery keys and the
+/// replay state of its DEKs and of each of its secrets. For `hkdfguard
+/// retire`, after the KEK is gone. The first failure is returned, and the rest
+/// is still attempted.
+///
+/// The delivery lock is held for all of it (spec §5.4), so a delivery in
+/// flight is recorded or abandoned first, and what it recorded goes too. If
+/// the lock can't be had, that is the failure returned, and the keys are
+/// removed all the same: with the KEK gone they open nothing, and there is no
+/// KEK left for a second `retire` to come back for them with.
 func deliveryRemoveService(service: String) -> DeliveryFailure? {
     var first: DeliveryFailure?
+    var folder: DeliveryStateFolder?
+    // The state folder is only opened, and so made, when it is already there:
+    // making a delivery key makes it, so without it there is no delivery to
+    // wait for and no state to remove.
+    var info = stat()
+    if let path = deliveryStateFolderPath(), lstat(path, &info) == 0 {
+        switch openDeliveryStateFolder() {
+        case .failure(let failure): first = DeliveryFailure(failure)
+        case .success(let opened): folder = opened
+        }
+    }
+    defer { withExtendedLifetime(folder) {} }
+
     let store = currentDeliveryKeyStore()
     for slot in DeliveryKeySlot.allCases {
         switch store.remove(service: service, slot: slot) {
@@ -416,46 +438,38 @@ func deliveryRemoveService(service: String) -> DeliveryFailure? {
             first = first ?? DeliveryFailure(.keychainWriteFailed, "removing the service's delivery key (keychain account \(slot.account)) from the keychain failed")
         }
     }
-    // The state folder is only opened, and so made, when it is already
-    // there: a user who never received an envelope has none.
-    var info = stat()
-    guard let path = deliveryStateFolderPath(), lstat(path, &info) == 0 else {
-        return first
-    }
-    switch openDeliveryStateFolder() {
-    case .failure(let failure):
+    if let failure = folder?.removeState(service: service) {
         first = first ?? DeliveryFailure(failure)
-    case .success(let folder):
-        if let failure = folder.removeState(service: service) {
-            first = first ?? DeliveryFailure(failure)
-        }
     }
     return first
 }
 
-/// Whether the command-line tool may wrap a plaintext DEK for `service`.
-/// When the policy's `DeliveryRequireSigned` covers it, the refusal is
-/// audited (event 2013) and returned. The C functions never ask.
-func deliveryPlaintextRefusal(service: String) -> DeliveryFailure? {
+/// Whether the command-line tool may wrap a plaintext DEK for `service`, or
+/// with `secretName` a plaintext secret. When the policy's
+/// `DeliveryRequireSigned`, or `DeliveryRequireSignedSecrets`, covers it, the
+/// refusal is audited (event 2013) and returned. The C functions never ask.
+func deliveryPlaintextRefusal(service: String, secretName: String? = nil) -> DeliveryFailure? {
     withPolicySnapshot { () -> DeliveryFailure? in
         guard let policy = currentDeliveryPolicy() else {
             return DeliveryFailure(.policyInvalid, "the hkdfguard policy can't be used")
         }
-        guard policy.requiresSigned(service) else {
+        guard policy.requiresSigned(service, secretName == nil ? .dek : .secret) else {
             return nil
         }
-        auditPlaintextDeliveryRefused(service: service)
+        auditPlaintextDeliveryRefused(service: service, secretName: secretName)
         return DeliveryFailure(
             .signedDeliveryRequired,
-            "the policy's DeliveryRequireSigned covers service \"\(service)\": its DEK must arrive in a signed envelope (--dek-envelope-stdin or --dek-envelope-file). The DEK was not read")
+            secretName == nil
+                ? "the policy's DeliveryRequireSigned covers service \"\(service)\": its DEK must arrive in a signed envelope (--dek-envelope-stdin or --dek-envelope-file). The DEK was not read"
+                : "the policy's DeliveryRequireSignedSecrets covers service \"\(service)\": its secrets must arrive sealed and signed (--secret-envelope-stdin or --secret-envelope-file). The secret was not read")
     }
 }
 
 // MARK: - Opening an envelope (spec §7.1)
 
-/// An envelope whose DEK has been wrapped and whose key file is not written
-/// yet. It holds the delivery lock: committing it records the envelope, and
-/// letting it go records nothing.
+/// An envelope whose DEK, or a sealed secret whose secret, has been wrapped
+/// and whose key file is not written yet. It holds the delivery lock:
+/// committing it records the envelope, and letting it go records nothing.
 final class PendingDelivery: @unchecked Sendable {
     // @unchecked: immutable once made; the folder it holds is only ever released.
     let service: String
@@ -463,34 +477,43 @@ final class PendingDelivery: @unchecked Sendable {
     /// The wrapped payload: public bytes.
     let payload: Data
     fileprivate let folder: DeliveryStateFolder
-    fileprivate let state: ReplayState
+    /// The replay state that records this envelope: the one step 7 checked
+    /// would fit, computed with the clock as it was read then. Committing
+    /// writes exactly this and reads no clock again, so a clock that steps
+    /// back meanwhile can't make a delivered envelope impossible to record.
+    fileprivate let nextState: ReplayState
 
-    fileprivate init(service: String, envelope: DeliveryEnvelope, payload: Data, folder: DeliveryStateFolder, state: ReplayState) {
+    fileprivate init(service: String, envelope: DeliveryEnvelope, payload: Data, folder: DeliveryStateFolder, nextState: ReplayState) {
         self.service = service
         self.envelope = envelope
         self.payload = payload
         self.folder = folder
-        self.state = state
+        self.nextState = nextState
     }
 }
 
 /// Whether `status` is one of the envelope reasons event 2012 reports.
 private func isEnvelopeReason(_ status: HKDFGuardStatus) -> Bool {
-    (HKDFGuardStatus.envelopeAuthFailed.rawValue...HKDFGuardStatus.deliveryUnsupported.rawValue).contains(status.rawValue)
+    status == .envelopeWrongSecret
+        || (HKDFGuardStatus.envelopeAuthFailed.rawValue...HKDFGuardStatus.deliveryUnsupported.rawValue).contains(status.rawValue)
 }
 
 /// Steps 0 to 9 of spec §7.1: checks the envelope, decrypts its DEK with the
 /// service's delivery key, and wraps the DEK under the service's KEK. One
 /// audit record is written for a refusal. `service` is normalized.
-func deliveryWrapEnvelope(service: String, envelopeBytes: [UInt8]) -> Result<PendingDelivery, DeliveryFailure> {
+///
+/// With `secretName`, a valid one, the bytes are a sealed secret for it and
+/// the steps those of docs/specs/secret-delivery-v1.md §7.1: the same, with
+/// the name checked beside the service and a replay state of its own.
+func deliveryWrapEnvelope(service: String, secretName: String? = nil, envelopeBytes: [UInt8]) -> Result<PendingDelivery, DeliveryFailure> {
     withPolicySnapshot { () -> Result<PendingDelivery, DeliveryFailure> in
         var parsed: DeliveryEnvelope?
-        let result = wrapEnvelopeUnderPolicy(service: service, envelopeBytes: envelopeBytes, parsed: &parsed)
+        let result = wrapEnvelopeUnderPolicy(service: service, secretName: secretName, envelopeBytes: envelopeBytes, parsed: &parsed)
         if case .failure(let failure) = result {
             if isEnvelopeReason(failure.status) {
-                auditEnvelopeRefused(service: service, reason: failure.status, envelope: parsed)
+                auditEnvelopeRefused(service: service, secretName: secretName, reason: failure.status, envelope: parsed)
             } else {
-                auditOperationFailed(.wrapEnvelope, service: service, code: failure.status.rawValue)
+                auditOperationFailed(secretName == nil ? .wrapEnvelope : .protectEnvelope, service: service, code: failure.status.rawValue)
             }
         }
         return result
@@ -498,31 +521,40 @@ func deliveryWrapEnvelope(service: String, envelopeBytes: [UInt8]) -> Result<Pen
 }
 
 private func wrapEnvelopeUnderPolicy(
-    service: String, envelopeBytes: [UInt8], parsed: inout DeliveryEnvelope?
+    service: String, secretName: String?, envelopeBytes: [UInt8], parsed: inout DeliveryEnvelope?
 ) -> Result<PendingDelivery, DeliveryFailure> {
+    let kind: DeliveryKind = secretName == nil ? .dek : .secret
+    let (noun, content) = (kind.noun, kind.content)
     // Step 0.
     let policy: DeliveryPolicy
     let algorithms: DeliveryAlgorithms
-    switch deliveryPreflight(service: service) {
+    switch deliveryPreflight(service: service, kind) {
     case .failure(let failure): return .failure(failure)
     case .success(let ready): (policy, algorithms) = ready
     }
 
     // Step 1: structure.
     let envelope: DeliveryEnvelope
-    switch parseDeliveryEnvelope(envelopeBytes) {
+    switch parseDelivery(envelopeBytes, as: kind) {
     case .malformed(let why):
-        return .failure(DeliveryFailure(.envelopeMalformed, "the input is not a DEK envelope: \(why)"))
+        return .failure(DeliveryFailure(.envelopeMalformed, "the input is not a \(kind == .dek ? "DEK envelope" : noun): \(why)"))
     case .envelope(let value):
         envelope = value
     }
     parsed = envelope
 
-    // Step 2: service.
+    // Step 2: service, and secret name. Both are public, and not signed for
+    // until step 5: a mismatch is named early because it is the likely mistake.
     guard envelope.service == service else {
         return .failure(DeliveryFailure(
             .envelopeWrongService,
-            "the envelope was sealed for service \"\(envelope.service)\", not \"\(service)\""))
+            "the \(noun) was sealed for service \"\(envelope.service)\", not \"\(service)\""))
+    }
+
+    if let secretName, let sealedUnder = envelope.secretName, sealedUnder != secretName {
+        return .failure(DeliveryFailure(
+            .envelopeWrongSecret,
+            "the sealed secret was sealed under the name \"\(sealedUnder)\", not \"\(secretName)\""))
     }
 
     // Step 3: the lock, then the delivery key. Only the public halves are
@@ -546,12 +578,12 @@ private func wrapEnvelopeUnderPolicy(
     guard !candidates.isEmpty else {
         return .failure(DeliveryFailure(
             .deliveryKeyNotFound,
-            "service \"\(service)\" has no delivery key on this Mac; create one with delivery-key create, and seal the envelope to it"))
+            "service \"\(service)\" has no delivery key on this Mac; create one with delivery-key create, and seal the \(noun) to it"))
     }
     guard var deliveryKey = candidates.first(where: { $0.keyID == envelope.deliveryKeyID }) else {
         return .failure(DeliveryFailure(
             .envelopeWrongDeliveryKey,
-            "the envelope was sealed to delivery key \(hexText(envelope.deliveryKeyID)), which is neither this service's current delivery key nor its previous one"))
+            "the \(noun) was sealed to delivery key \(hexText(envelope.deliveryKeyID)), which is neither this service's current delivery key nor its previous one"))
     }
     defer { deliveryKey.zeroBlob() }
 
@@ -560,48 +592,44 @@ private func wrapEnvelopeUnderPolicy(
     guard let pinned = policy.pinnedSigners[service], pinned.contains(signer) else {
         return .failure(DeliveryFailure(
             .envelopeSignerUntrusted,
-            "the envelope's signer (\(hexText(envelope.signerFingerprint))) is not pinned for service \"\(service)\" in the policy's DeliveryPinnedSigners"))
+            "the \(noun)'s signer (\(hexText(envelope.signerFingerprint))) is not pinned for service \"\(service)\" in the policy's DeliveryPinnedSigners"))
     }
 
     // Step 5: the signature, pure ML-DSA-87 with an empty context, over M.
     guard algorithms.signatureIsValid(envelope) else {
-        return .failure(DeliveryFailure(.envelopeSignatureInvalid, "the envelope's signature does not verify"))
+        return .failure(DeliveryFailure(.envelopeSignatureInvalid, "the \(noun)'s signature does not verify"))
     }
 
     // Step 6: time.
     let now = deliveryNow()
     let skew = UInt64(policy.clockSkewSeconds)
-    let lifetime = UInt64(policy.maxEnvelopeLifetimeSeconds)
-    guard envelope.createdAt <= now &+ skew else {
-        return .failure(DeliveryFailure(
-            .envelopeExpired,
-            "the envelope is not yet valid: it was created at \(envelope.createdAt), more than \(skew) seconds (DeliveryClockSkewSeconds) after this Mac's clock (\(now))"))
-    }
-    guard now < envelope.expiresAt else {
-        return .failure(DeliveryFailure(
-            .envelopeExpired,
-            "the envelope has expired: it expired at \(envelope.expiresAt), and this Mac's clock is \(now)"))
-    }
-    guard envelope.expiresAt - envelope.createdAt <= lifetime else {
-        return .failure(DeliveryFailure(
-            .envelopeExpired,
-            "the envelope's lifetime is \(envelope.expiresAt - envelope.createdAt) seconds, longer than the policy allows (DeliveryMaxEnvelopeLifetimeSeconds \(lifetime))"))
+    if let problem = deliveryTimeProblem(
+        noun, createdAt: envelope.createdAt, expiresAt: envelope.expiresAt,
+        now: now, skew: skew, maxAge: UInt64(policy.maxEnvelopeLifetimeSeconds)) {
+        return .failure(DeliveryFailure(.envelopeExpired, problem))
     }
 
-    // Step 7: replay.
+    // Step 7: replay, in the DEKs' state or this secret's own.
+    let whose = secretName.map { "this service's secret \"\($0)\"" } ?? "this service"
     let state: ReplayState
-    switch folder.readState(service: service) {
+    switch folder.readState(service: service, secret: secretName) {
     case .failure(let failure): return .failure(DeliveryFailure(failure))
     case .success(let read): state = read
     }
-    guard state.floor <= now &+ skew else {
+    // Neither the floor nor any entry may be further ahead than an envelope
+    // could have been when it was accepted. One entry dated years ahead
+    // would otherwise refuse every later envelope until that date, as older
+    // than the latest accepted.
+    let latest = state.entries.reduce(state.floor) { max($0, $1.createdAt) }
+    guard latest <= saturatingTime(now, plus: skew) else {
         return .failure(DeliveryFailure(
             .fileMalformed,
-            "the service's replay state in \(folder.path) says an envelope created at \(state.floor) was accepted, which is ahead of this Mac's clock (\(now)): check the clock and, if it is right, delete \(service).state there"))
+            "\(whose)'s replay state in \(folder.path) says one created at \(latest) was accepted, which is ahead of this Mac's clock (\(now)): check the clock and, if it is right, delete \(DeliveryStateFolder.stateName(service, secret: secretName)) there"))
     }
-    if case .replayed(let why) = state.verdict(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: now) {
-        return .failure(DeliveryFailure(.envelopeReplayed, "the envelope was refused as a replay: \(why)"))
+    if case .replayed(let why) = state.verdict(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: now, whose: whose) {
+        return .failure(DeliveryFailure(.envelopeReplayed, "the \(noun) was refused as a replay: \(why)"))
     }
+    let nextState = state.recording(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: now)
 
     // Step 8: decrypt. From here on the Secure Enclave is used.
     #if DEBUG || HKDFGUARD_FUZZING
@@ -626,17 +654,28 @@ private func wrapEnvelopeUnderPolicy(
             "the service's delivery key item names one encapsulation key and holds the private half of another; it was left untouched"))
     }
     guard let page = DeliveryDekPage.make() else {
-        return .failure(DeliveryFailure(.memoryProtectionFailed, "the memory that holds the DEK could not be mapped or locked into RAM"))
+        return .failure(DeliveryFailure(.memoryProtectionFailed, "the memory that holds the \(content) could not be mapped or locked into RAM"))
     }
     defer { page.wipe() }
-    if let failure = decryptEnvelopeDek(envelope, key: loaded, into: page) {
+    let payloadKind = secretName.map { PayloadKind.secret(name: $0) } ?? .dek
+    let plaintext = page.content(payloadKind)
+    if let failure = decryptEnvelopeContent(envelope, key: loaded, into: plaintext) {
         return .failure(failure)
     }
     #if DEBUG || HKDFGUARD_FUZZING
-    DeliveryTestSeams.observeDek?(UnsafeRawPointer(page.base), hkdfguardDekLength)
+    DeliveryTestSeams.observeDek?(UnsafeRawPointer(page.base), plaintext.count)
     #endif
+    // Signed by a pinned signer, so whatever sealed a bad block is not a
+    // version of the tool: refused without saying what was in it.
+    guard kind == .dek || secretInBlock(UnsafeRawBufferPointer(plaintext)) != nil else {
+        return .failure(DeliveryFailure(
+            .envelopeMalformed,
+            "what the sealed secret holds is not a padded secret, so whatever sealed it is not a version of the hkdfguard tool"))
+    }
 
-    // Step 9: wrap, with the code and the policy checks hkdfguard_wrap_dek uses.
+    // Step 9: wrap, with the code and the policy checks hkdfguard_wrap_dek
+    // and hkdfguard_wrap_secret use. The secret's block is encrypted from the
+    // page it was decrypted into, and copied nowhere.
     #if DEBUG || HKDFGUARD_FUZZING
     DeliveryTestSeams.counters?.noteKekUse()
     #endif
@@ -656,26 +695,27 @@ private func wrapEnvelopeUnderPolicy(
     // A first wrap (spec aead-sessions-v1 §17.1): the DEK's age starts now.
     // The envelope's created_at is the sender's claim, and is not used.
     guard let createdAt = firstWrapTime() else {
-        return .failure(DeliveryFailure(.unexpectedOutputLength, "this Mac's clock is not set (it reads before 2026-01-01), so the DEK's creation time would be wrong"))
+        return .failure(DeliveryFailure(.unexpectedOutputLength, "this Mac's clock is not set (it reads before 2026-01-01), so the \(content)'s creation time would be wrong"))
     }
-    let (sealStatus, maybePayload) = sealDek(UnsafeRawBufferPointer(page.dek), kek: kek, service: service, createdAt: createdAt)
+    let (sealStatus, maybePayload) = sealDek(UnsafeRawBufferPointer(plaintext), kind: payloadKind, kek: kek, service: service, createdAt: createdAt)
     page.wipe()
     guard let payload = maybePayload else {
         return .failure(DeliveryFailure(
             HKDFGuardStatus(rawValue: sealStatus) ?? .unexpectedOutputLength,
-            "wrapping the DEK under the service's KEK failed"))
+            "wrapping the \(content) under the service's KEK failed"))
     }
-    return .success(PendingDelivery(service: service, envelope: envelope, payload: payload, folder: folder, state: state))
+    return .success(PendingDelivery(service: service, envelope: envelope, payload: payload, folder: folder, nextState: nextState))
 }
 
 /// Step 8's cryptography: decapsulates the envelope's ciphertext, derives
-/// `K` from the shared secret, and decrypts the DEK into `page`.
+/// `K` from the shared secret, and decrypts the DEK, or the secret's padded
+/// block, into `page`, which is exactly as long.
 ///
 /// The shared secret, `K` and the cipher's key schedule are CryptoKit's, and
 /// are released when this returns; CryptoKit offers no way to wipe them. Its
-/// copy of the DEK -- `AES.GCM.open`'s result -- is wiped here, in the one
+/// copy of the plaintext -- `AES.GCM.open`'s result -- is wiped here, in the one
 /// variable it is ever bound to.
-private func decryptEnvelopeDek(_ envelope: DeliveryEnvelope, key: LoadedDeliveryKey, into page: DeliveryDekPage) -> DeliveryFailure? {
+private func decryptEnvelopeContent(_ envelope: DeliveryEnvelope, key: LoadedDeliveryKey, into page: UnsafeMutableRawBufferPointer) -> DeliveryFailure? {
     #if DEBUG || HKDFGUARD_FUZZING
     DeliveryTestSeams.counters?.noteDecapsulation()
     #endif
@@ -686,8 +726,8 @@ private func decryptEnvelopeDek(_ envelope: DeliveryEnvelope, key: LoadedDeliver
         return DeliveryFailure(.encryptionFailed, "the Secure Enclave refused to decapsulate with the service's delivery key")
     }
     let derived = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: envelope.kdfInput, using: sharedSecret))
-    let ciphertext = envelope.encryptedDek.prefix(hkdfguardDekLength)
-    let tag = envelope.encryptedDek.suffix(deliveryEncryptedDekLength - hkdfguardDekLength)
+    let ciphertext = envelope.encryptedContent.prefix(page.count)
+    let tag = envelope.encryptedContent.dropFirst(page.count)
     // ML-KEM rejects implicitly: a damaged ciphertext gives another secret,
     // so it shows up here, as a tag that does not verify.
     var plaintext: Data
@@ -697,24 +737,25 @@ private func decryptEnvelopeDek(_ envelope: DeliveryEnvelope, key: LoadedDeliver
     } catch {
         return DeliveryFailure(
             .envelopeAuthFailed,
-            "the envelope's DEK failed authentication after decapsulation: the envelope was damaged, or was not sealed to this delivery key")
+            "the \(envelope.kind.noun)'s \(envelope.kind.content) failed authentication after decapsulation: it was damaged, or was not sealed to this delivery key")
     }
     defer { secureZero(&plaintext) } // in place: `plaintext` is the only reference to these bytes
-    // As long as the ciphertext, which the parser made 32 bytes; the copy is
-    // bounds-checked against the page's 32.
-    page.dek.copyBytes(from: plaintext)
+    // As long as the ciphertext, which the parser made the content's length.
+    guard plaintext.count == page.count else {
+        return DeliveryFailure(.unexpectedOutputLength, "what was decrypted has an unexpected length")
+    }
+    page.copyBytes(from: plaintext)
     return nil
 }
 
 /// Step 11: the key file is written, so the envelope is recorded -- from now
-/// on it is refused as a replay -- and event 1015 is written. The lock is
-/// released when `pending` goes.
+/// on it is refused as a replay -- and event 1015, or 1017 for a sealed
+/// secret, is written. The lock is released when `pending` goes.
 func deliveryCommit(_ pending: PendingDelivery) -> DeliveryFailure? {
     let envelope = pending.envelope
-    let recorded = pending.state.recording(createdAt: envelope.createdAt, envelopeID: envelope.envelopeID, now: deliveryNow())
-    // Step 7 refused the envelope if recording it would not fit.
-    if let failure = pending.folder.writeState(recorded, service: pending.service) {
-        auditOperationFailed(.wrapEnvelope, service: pending.service, code: failure.status.rawValue)
+    // Step 7 refused the envelope if this state would not fit.
+    if let failure = pending.folder.writeState(pending.nextState, service: pending.service, secret: envelope.secretName) {
+        auditDeliveryNotRecorded(service: pending.service, envelope: envelope, payload: pending.payload, code: failure.status.rawValue)
         return DeliveryFailure(failure)
     }
     auditEnvelopeWrapped(service: pending.service, envelope: envelope, payload: pending.payload)
@@ -761,6 +802,7 @@ private func deliveryService(_ servicePtr: UnsafePointer<CChar>?) -> String? {
 }
 
 private let invalidServiceFailure = DeliveryFailure(.invalidServiceIdentifier, "the service name is not a valid service name")
+private let invalidSecretNameFailure = DeliveryFailure(.invalidInputLength, "the secret name is not a valid secret name")
 
 /// 0 when the tool may wrap a plaintext DEK for `service`;
 /// SIGNED_DELIVERY_REQUIRED (event 2013 written) when the policy forbids it.
@@ -770,6 +812,22 @@ public func hkdfguardDeliveryPlaintextAllowed(_ servicePtr: UnsafePointer<CChar>
         return deliveryReport(invalidServiceFailure)
     }
     if let failure = deliveryPlaintextRefusal(service: service) {
+        return deliveryReport(failure)
+    }
+    return deliverySucceeded()
+}
+
+/// The same for `protect` and a plaintext secret named `secretName`, by the
+/// policy's `DeliveryRequireSignedSecrets`.
+@_silgen_name("hkdfguard.delivery.plaintext_secret_allowed")
+public func hkdfguardDeliveryPlaintextSecretAllowed(_ servicePtr: UnsafePointer<CChar>?, _ secretNamePtr: UnsafePointer<CChar>?) -> Int32 {
+    guard let service = deliveryService(servicePtr) else {
+        return deliveryReport(invalidServiceFailure)
+    }
+    guard let name = secretName(from: secretNamePtr) else {
+        return deliveryReport(invalidSecretNameFailure)
+    }
+    if let failure = deliveryPlaintextRefusal(service: service, secretName: name) {
         return deliveryReport(failure)
     }
     return deliverySucceeded()
@@ -890,9 +948,36 @@ public func hkdfguardDeliveryWrapEnvelope(
     _ outPayload: UnsafeMutablePointer<UInt8>?, _ payloadCapacity: Int32,
     _ outPayloadLength: UnsafeMutablePointer<Int32>?, _ outHandle: UnsafeMutablePointer<Int64>?
 ) -> Int32 {
+    wrapDelivery(servicePtr, .dek, envelope, envelopeLength, outPayload, payloadCapacity, outPayloadLength, outHandle)
+}
+
+/// The same for the `sealedLength` bytes at `sealed`, a secret sealed for
+/// `service` under `secretName` (docs/specs/secret-delivery-v1.md §7.1): the
+/// wrapped payload is 359 bytes, and the plaintext secret never leaves this
+/// library.
+@_silgen_name("hkdfguard.delivery.wrap_sealed_secret")
+public func hkdfguardDeliveryWrapSealedSecret(
+    _ servicePtr: UnsafePointer<CChar>?, _ secretNamePtr: UnsafePointer<CChar>?,
+    _ sealed: UnsafePointer<UInt8>?, _ sealedLength: Int32,
+    _ outPayload: UnsafeMutablePointer<UInt8>?, _ payloadCapacity: Int32,
+    _ outPayloadLength: UnsafeMutablePointer<Int32>?, _ outHandle: UnsafeMutablePointer<Int64>?
+) -> Int32 {
+    guard let name = secretName(from: secretNamePtr) else {
+        outHandle?.pointee = 0
+        outPayloadLength?.pointee = 0
+        return deliveryReport(invalidSecretNameFailure)
+    }
+    return wrapDelivery(servicePtr, .secret(name: name), sealed, sealedLength, outPayload, payloadCapacity, outPayloadLength, outHandle)
+}
+
+private func wrapDelivery(
+    _ servicePtr: UnsafePointer<CChar>?, _ kind: PayloadKind, _ envelope: UnsafePointer<UInt8>?, _ envelopeLength: Int32,
+    _ outPayload: UnsafeMutablePointer<UInt8>?, _ payloadCapacity: Int32,
+    _ outPayloadLength: UnsafeMutablePointer<Int32>?, _ outHandle: UnsafeMutablePointer<Int64>?
+) -> Int32 {
     outHandle?.pointee = 0
     outPayloadLength?.pointee = 0
-    guard let outPayload, let outPayloadLength, let outHandle, Int(payloadCapacity) >= hkdfguardWrappedLength,
+    guard let outPayload, let outPayloadLength, let outHandle, Int(payloadCapacity) >= kind.wrappedLength,
           envelopeLength >= 0 else {
         return deliveryReport(DeliveryFailure(.invalidInputLength, "no room for the wrapped payload"))
     }
@@ -901,16 +986,22 @@ public func hkdfguardDeliveryWrapEnvelope(
     }
     // Copied once, bounded: nothing longer than an envelope is read, and what
     // is checked is what gets opened whatever the caller does to its buffer.
-    let bounded = min(Int(envelopeLength), deliveryEnvelopeMaxLength + 1)
+    let secretName: String?
+    let maxLength: Int
+    switch kind {
+    case .dek: (secretName, maxLength) = (nil, deliveryEnvelopeMaxLength)
+    case .secret(let name): (secretName, maxLength) = (name, sealedSecretMaxLength)
+    }
+    let bounded = min(Int(envelopeLength), maxLength + 1)
     let bytes = envelope.map { Array(UnsafeBufferPointer(start: $0, count: bounded)) } ?? []
-    switch deliveryWrapEnvelope(service: service, envelopeBytes: bytes) {
+    switch deliveryWrapEnvelope(service: service, secretName: secretName, envelopeBytes: bytes) {
     case .failure(let failure):
         return deliveryReport(failure)
     case .success(let pending):
         // No handle without the payload: the delivery is then let go.
-        let copied = copyOut(pending.payload, to: outPayload, count: hkdfguardWrappedLength)
+        let copied = copyOut(pending.payload, to: outPayload, count: kind.wrappedLength)
         if copied {
-            outPayloadLength.pointee = Int32(hkdfguardWrappedLength)
+            outPayloadLength.pointee = Int32(kind.wrappedLength)
             outHandle.pointee = pendingDeliveries.withLock { table -> Int64 in
                 let handle = table.next
                 table.next += 1
@@ -923,7 +1014,7 @@ public func hkdfguardDeliveryWrapEnvelope(
 }
 
 /// Step 11 of spec §7.1: the key file is written. Records the envelope,
-/// writes event 1015, and releases the delivery lock.
+/// writes event 1015 or 1017, and releases the delivery lock.
 @_silgen_name("hkdfguard.delivery.commit")
 public func hkdfguardDeliveryCommit(_ handle: Int64) -> Int32 {
     guard let pending = pendingDeliveries.withLock({ $0.open.removeValue(forKey: handle) }) else {

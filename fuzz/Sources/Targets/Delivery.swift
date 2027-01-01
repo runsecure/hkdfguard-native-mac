@@ -1,9 +1,10 @@
 //
-//  Delivery.swift -- fuzz targets `envelope`, `delivery_key_file` and
-//  `delivery_state_file`
+//  Delivery.swift -- fuzz targets `envelope`, `sealed_secret`,
+//  `delivery_key_file` and `delivery_state_file`
 //
-//  Signed, ML-KEM-encrypted DEK delivery (docs/specs/dek-delivery-v1.md):
-//  what `hkdfguard wrap --dek-envelope-*` hands the library, and the two
+//  Signed, ML-KEM-encrypted delivery (docs/specs/dek-delivery-v1.md,
+//  docs/specs/secret-delivery-v1.md): what `hkdfguard wrap --dek-envelope-*`
+//  and `hkdfguard protect --secret-envelope-*` hand the library, and the two
 //  forms delivery stores. (Linux's targets of the same names.) The delivery
 //  key is a software key in memory and the KEK is the fuzz build's own, so
 //  no keychain and no Secure Enclave is involved; the parser, the check
@@ -18,6 +19,7 @@
 //    parses re-encodes to the same bytes; the accepted envelope gives a
 //    payload that opens to the DEK that was sealed, and is a replay from then
 //    on.
+//  - `sealed_secret`: the same, for a secret sealed under a name.
 //  - `delivery_key_file`, `delivery_state_file`: decode and encode agree,
 //    and nothing oversized or truncated decodes; the replay state never
 //    accepts an envelope twice, never lowers its floor, and never grows past
@@ -31,9 +33,12 @@ import CryptoKit
 
 private let envelopeNow: UInt64 = 1_800_000_000
 private let envelopeDek: [UInt8] = (0..<32).map { UInt8(0xC0 ^ $0) }
+private let sealedSecretName = "vault.password"
+private let sealedSecretText: [UInt8] = Array("correct horse battery staple".utf8)
 
-/// The delivery world of this process: a software delivery key and a pinned
-/// signer for `SERVICE`, and one envelope sealed to them.
+/// A delivery world: a software delivery key and a pinned signer for
+/// `SERVICE`, and one envelope sealed to them -- or, with a `secretName`, one
+/// sealed secret.
 private struct EnvelopeWorld: @unchecked Sendable {
     // @unchecked: made once, read only.
     let store: MemoryDeliveryKeyStore
@@ -41,14 +46,19 @@ private struct EnvelopeWorld: @unchecked Sendable {
     let stateFolder: String
     let policy: PolicyLoad
     let genuine: [UInt8]
-    let envelopeID: [UInt8] = Array(1...16)
+    let secretName: String?
+
+    var statePath: String { stateFolder + "/" + DeliveryStateFolder.stateName(SERVICE, secret: secretName) }
 }
 
 private func littleEndianBytes(_ value: UInt64, _ count: Int) -> [UInt8] {
     (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
 }
 
-private let envelopeWorld: EnvelopeWorld = {
+private let envelopeWorld = makeWorld(secretName: nil)
+private let sealedSecretWorld = makeWorld(secretName: sealedSecretName)
+
+private func makeWorld(secretName: String?) -> EnvelopeWorld {
     setup()
     let support = fuzzDirectory + "/delivery-support"
     do {
@@ -73,27 +83,30 @@ private let envelopeWorld: EnvelopeWorld = {
 
     // Sealed from the specification's layout, not with the library's encoder.
     let envelopeID: [UInt8] = Array(1...16)
-    var bytes: [UInt8] = Array("HKDE".utf8) + [0x01, 0x01]
+    var bytes: [UInt8] = Array((secretName == nil ? "HKDE" : "HKSE").utf8) + [0x01, 0x01]
     bytes += littleEndianBytes(UInt64(SERVICE.utf8.count), 2) + Array(SERVICE.utf8)
+    if let secretName { bytes += [UInt8(secretName.utf8.count)] + Array(secretName.utf8) }
     bytes += Array(SHA256.hash(data: ek)) + [UInt8](signer.publicKey.rawRepresentation) + envelopeID
     bytes += littleEndianBytes(envelopeNow - 10, 8) + littleEndianBytes(envelopeNow + 600, 8)
     bytes += [UInt8](encapsulated.encapsulated)
-    var kdfInput: [UInt8] = [0, 0, 0, 1] + Array("hkdfguard-delivery-v1".utf8) + [0]
+    var kdfInput: [UInt8] = [0, 0, 0, 1] + Array((secretName == nil ? "hkdfguard-delivery-v1" : "hkdfguard-sealed-secret-v1").utf8) + [0]
     kdfInput += Array(SHA256.hash(data: bytes)) + [0, 0, 1, 0]
     let key = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: kdfInput, using: encapsulated.sharedSecret))
     let nonce: [UInt8] = Array(0x51...0x5C)
     bytes += nonce
+    let content = secretName == nil ? envelopeDek
+        : littleEndianBytes(UInt64(sealedSecretText.count), 2) + sealedSecretText + [UInt8](repeating: 0, count: 256 - sealedSecretText.count)
     guard let gcmNonce = try? AES.GCM.Nonce(data: nonce),
-          let box = try? AES.GCM.seal(envelopeDek, using: key, nonce: gcmNonce, authenticating: bytes) else {
+          let box = try? AES.GCM.seal(content, using: key, nonce: gcmNonce, authenticating: bytes) else {
         finding("envelope setup: the DEK could not be sealed")
     }
     bytes += [UInt8](box.ciphertext) + [UInt8](box.tag)
-    guard let signature = try? signer.signature(for: Data(Array("hkdfguard-dek-delivery-v1".utf8) + [0] + bytes)) else {
+    guard let signature = try? signer.signature(for: Data(Array((secretName == nil ? "hkdfguard-dek-delivery-v1" : "hkdfguard-secret-delivery-v1").utf8) + [0] + bytes)) else {
         finding("envelope setup: the envelope could not be signed")
     }
     bytes += [UInt8](signature)
-    return EnvelopeWorld(store: store, stateFolder: support + "/HkdfGuard/delivery", policy: policy, genuine: bytes)
-}()
+    return EnvelopeWorld(store: store, stateFolder: support + "/HkdfGuard/delivery", policy: policy, genuine: bytes, secretName: secretName)
+}
 
 private func inEnvelopeWorld<T>(_ world: EnvelopeWorld, _ body: () -> T) -> T {
     MachineScopeTestOverrides.$policy.withValue(world.policy) {
@@ -108,43 +121,58 @@ private func inEnvelopeWorld<T>(_ world: EnvelopeWorld, _ body: () -> T) -> T {
 }
 
 /// What the parser accepts is one spelling of one envelope.
-private func checkEnvelopeParse(_ bytes: [UInt8]) {
-    guard case .envelope(let envelope) = parseDeliveryEnvelope(bytes) else { return }
+private func checkEnvelopeParse(_ bytes: [UInt8], as kind: DeliveryKind) {
+    guard case .envelope(let envelope) = parseDelivery(bytes, as: kind) else { return }
+    if case .envelope = parseDelivery(bytes, as: kind == .dek ? .secret : .dek) {
+        finding("one input is both a DEK's envelope and a sealed secret")
+    }
     let serviceLength = envelope.service.utf8.count
-    check(bytes.count == deliveryEnvelopeFixedLength + serviceLength && (1...deliveryMaxServiceLength).contains(serviceLength),
-          "parseDeliveryEnvelope accepted \(bytes.count) bytes for a \(serviceLength)-byte service name")
+    check((envelope.secretName == nil) == (kind == .dek) && envelope.secretName.map { isValidSecretName($0.utf8) } != false,
+          "an envelope parsed with the secret name \(String(describing: envelope.secretName))")
+    let fixedLength = envelope.secretName.map { sealedSecretFixedLength + $0.utf8.count } ?? deliveryEnvelopeFixedLength
+    check(bytes.count == fixedLength + serviceLength && (1...deliveryMaxServiceLength).contains(serviceLength),
+          "parseDelivery accepted \(bytes.count) bytes for a \(serviceLength)-byte service name")
     check(serviceNameIsValid(Array(envelope.service.utf8)) && Array(envelope.service.utf8) == asciiLowercased(Array(envelope.service.utf8)),
-          "parseDeliveryEnvelope accepted the service name \(String(reflecting: envelope.service))")
+          "parseDelivery accepted the service name \(String(reflecting: envelope.service))")
     check(envelope.createdAt < envelope.expiresAt && envelope.expiresAt <= UInt64(Int64.max),
-          "parseDeliveryEnvelope accepted the times \(envelope.createdAt) and \(envelope.expiresAt)")
+          "parseDelivery accepted the times \(envelope.createdAt) and \(envelope.expiresAt)")
     check(envelope.bytes == bytes, "a parsed envelope does not hold the bytes it was parsed from")
-    let encoded = encodeDeliveryEnvelope(
-        service: envelope.service, deliveryKeyID: envelope.deliveryKeyID, signerPublicKey: envelope.signerPublicKey,
+    let encoded = encodeDelivery(
+        service: envelope.service, secretName: envelope.secretName, deliveryKeyID: envelope.deliveryKeyID, signerPublicKey: envelope.signerPublicKey,
         envelopeID: envelope.envelopeID, createdAt: envelope.createdAt, expiresAt: envelope.expiresAt,
-        kemCiphertext: envelope.kemCiphertext, nonce: envelope.nonce, encryptedDek: envelope.encryptedDek,
+        kemCiphertext: envelope.kemCiphertext, nonce: envelope.nonce, encryptedContent: envelope.encryptedContent,
         signature: envelope.signature)
     check(encoded == bytes, "an envelope re-encodes to other bytes: the format has two spellings")
     check(envelope.header.count + deliveryNonceLength == envelope.associatedData.count
-          && envelope.signedMessage.count == 26 + bytes.count - deliverySignatureLength && envelope.kdfInput.count == 62,
+          && envelope.signedMessage.count == (kind == .dek ? 26 : 29) + bytes.count - deliverySignatureLength
+          && envelope.kdfInput.count == (kind == .dek ? 62 : 67),
           "an envelope's derived inputs have the wrong lengths")
 }
 
-private func deliverInWorld(_ world: EnvelopeWorld, _ bytes: [UInt8], service: String = SERVICE) {
+private func deliverInWorld(_ world: EnvelopeWorld, _ bytes: [UInt8], service: String = SERVICE, secretName other: String? = nil) {
+    let secretName = other ?? world.secretName
+    let isGenuine = bytes == world.genuine && service == SERVICE && secretName == world.secretName
     let decapsulations = world.counters.decapsulations
     let kekUses = world.counters.kekUses
-    let result = inEnvelopeWorld(world) { deliveryWrapEnvelope(service: service, envelopeBytes: bytes) }
+    let result = inEnvelopeWorld(world) { deliveryWrapEnvelope(service: service, secretName: secretName, envelopeBytes: bytes) }
     switch result {
     case .failure(let failure):
         check(failure.status != .success, "a refusal with the status OK")
-        check(bytes != world.genuine || service != SERVICE, "the genuine envelope was refused: \(failure.status) (\(failure.detail))")
+        check(!isGenuine, "the genuine envelope was refused: \(failure.status) (\(failure.detail))")
         // An input that is not the genuine envelope fails a check before step 8.
         check(world.counters.decapsulations == decapsulations && world.counters.kekUses == kekUses,
               "a refused envelope reached the delivery key or the KEK: \(failure.status)")
     case .success(let pending):
-        check(bytes == world.genuine && service == SERVICE, "an envelope the harness did not seal was accepted")
-        check(pending.payload.count == WRAPPED_LEN, "an accepted envelope gave a \(pending.payload.count)-byte payload")
-        let opened = unwrap(.fuzz, [UInt8](pending.payload), .full)
-        check(opened.rc == OK && opened.written == envelopeDek, "the payload from an envelope does not open to the DEK that was sealed")
+        check(isGenuine, "an envelope the harness did not seal was accepted")
+        if let secretName {
+            check(pending.payload.count == secretWrappedLength, "a sealed secret gave a \(pending.payload.count)-byte payload")
+            let opened = unwrapSecret([UInt8](pending.payload), name: secretName)
+            check(opened.status == OK && opened.secret == sealedSecretText, "the payload from a sealed secret does not open to the secret that was sealed")
+        } else {
+            check(pending.payload.count == WRAPPED_LEN, "an accepted envelope gave a \(pending.payload.count)-byte payload")
+            let opened = unwrap(.fuzz, [UInt8](pending.payload), .full)
+            check(opened.rc == OK && opened.written == envelopeDek, "the payload from an envelope does not open to the DEK that was sealed")
+        }
         // Recorded: from now on it is a replay, until the target removes the state.
         inEnvelopeWorld(world) {
             check(deliveryCommit(pending) == nil, "an accepted envelope could not be recorded")
@@ -152,15 +180,16 @@ private func deliverInWorld(_ world: EnvelopeWorld, _ bytes: [UInt8], service: S
     }
 }
 
-let envelopeTarget = FuzzTarget(name: "envelope", run: { data in
-    let world = envelopeWorld
+/// One input of `envelope`, or of `sealed_secret`.
+private func runDelivery(_ world: EnvelopeWorld, _ data: [UInt8]) {
+    let kind: DeliveryKind = world.secretName == nil ? .dek : .secret
     var input = FuzzInput(data)
     switch input.choice(4) {
     case 0:
         // Arbitrary bytes: campaigns cap an input below an envelope's size, so
         // this exercises the length and prefix rules.
         let bytes = input.rest()
-        checkEnvelopeParse(bytes)
+        checkEnvelopeParse(bytes, as: kind)
         deliverInWorld(world, bytes)
 
     case 1:
@@ -171,13 +200,13 @@ let envelopeTarget = FuzzTarget(name: "envelope", run: { data in
         }
         if input.bool() { bytes = Array(bytes.prefix(Int(input.u16()))) }
         bytes += input.blob(max: 64)
-        checkEnvelopeParse(bytes)
+        checkEnvelopeParse(bytes, as: kind)
         deliverInWorld(world, bytes)
 
     case 2:
         // The genuine envelope's fields, rearranged by the encoder: another
         // service, other times, another delivery key ID, under the same signature.
-        guard case .envelope(let genuine) = parseDeliveryEnvelope(world.genuine) else {
+        guard case .envelope(let genuine) = parseDelivery(world.genuine, as: kind) else {
             finding("the genuine envelope does not parse")
         }
         let service = String(decoding: input.blob(max: 140), as: UTF8.self)
@@ -185,32 +214,36 @@ let envelopeTarget = FuzzTarget(name: "envelope", run: { data in
         let expiresAt = input.bool() ? genuine.expiresAt : createdAt &+ UInt64(input.u16())
         let keyID = input.bool() ? genuine.deliveryKeyID : input.fixed(deliveryKeyIDLength)
         let envelopeID = input.bool() ? genuine.envelopeID : input.fixed(deliveryEnvelopeIDLength)
-        guard let bytes = encodeDeliveryEnvelope(
-            service: input.bool() ? genuine.service : service, deliveryKeyID: keyID, signerPublicKey: genuine.signerPublicKey,
+        guard let bytes = encodeDelivery(
+            service: input.bool() ? genuine.service : service, secretName: genuine.secretName, deliveryKeyID: keyID, signerPublicKey: genuine.signerPublicKey,
             envelopeID: envelopeID, createdAt: createdAt, expiresAt: expiresAt, kemCiphertext: genuine.kemCiphertext,
-            nonce: genuine.nonce, encryptedDek: genuine.encryptedDek, signature: genuine.signature) else { return }
-        checkEnvelopeParse(bytes)
+            nonce: genuine.nonce, encryptedContent: genuine.encryptedContent, signature: genuine.signature) else { return }
+        checkEnvelopeParse(bytes, as: kind)
         deliverInWorld(world, bytes)
 
     default:
         // The genuine envelope, asked for under another name: accepted only as
         // SERVICE in its one spelling here (the entry points normalize).
         let service = input.bool() ? SERVICE : String(decoding: input.blob(max: 140), as: UTF8.self)
-        deliverInWorld(world, world.genuine, service: service)
+        var name = world.secretName
+        if name != nil, input.bool() { name = String(decoding: input.blob(max: 70), as: UTF8.self) }
+        deliverInWorld(world, world.genuine, service: service, secretName: name)
         // Accepting it recorded it: the same envelope is now a replay.
-        if service == SERVICE {
-            let again = inEnvelopeWorld(world) { deliveryWrapEnvelope(service: SERVICE, envelopeBytes: world.genuine) }
+        if service == SERVICE && name == world.secretName {
+            let again = inEnvelopeWorld(world) { deliveryWrapEnvelope(service: SERVICE, secretName: name, envelopeBytes: world.genuine) }
             if case .failure(let failure) = again {
                 check(failure.status == .envelopeReplayed, "a delivered envelope was refused as \(failure.status), not as a replay")
             } else {
                 finding("a delivered envelope was accepted again")
             }
         }
-        _ = unlink(world.stateFolder + "/" + SERVICE + ".state")
+        _ = unlink(world.statePath)
     }
     // Whatever happened, nothing is left recorded for the next input.
-    _ = unlink(world.stateFolder + "/" + SERVICE + ".state")
-}, seeds: {
+    _ = unlink(world.statePath)
+}
+
+let envelopeTarget = FuzzTarget(name: "envelope", run: { runDelivery(envelopeWorld, $0) }, seeds: {
     var seeds: [NamedSeed] = []
     let magic = Array("HKDE".utf8)
     seeds.append(NamedSeed("empty") { $0.choice(0) })
@@ -239,6 +272,35 @@ let envelopeTarget = FuzzTarget(name: "envelope", run: { data in
     seeds.append(NamedSeed("genuine-delivered-and-replayed") { $0.choice(3).bool(true) })
     seeds.append(NamedSeed("genuine-for-another-service") { $0.choice(3).bool(false).blob(Array("com.hkdfguard.other".utf8)) })
     seeds.append(NamedSeed("genuine-for-the-upper-case-name") { $0.choice(3).bool(false).blob(Array(SERVICE_UPPER.utf8)) })
+    return seeds
+})
+
+// MARK: - sealed_secret
+
+let sealedSecretTarget = FuzzTarget(name: "sealed_secret", run: { runDelivery(sealedSecretWorld, $0) }, seeds: {
+    var seeds: [NamedSeed] = []
+    let magic = Array("HKSE".utf8)
+    let length = sealedSecretFixedLength + SERVICE.utf8.count + sealedSecretName.utf8.count
+    let nameLengthAt = 8 + SERVICE.utf8.count
+    let fieldsAt = nameLengthAt + 1 + sealedSecretName.utf8.count
+    seeds.append(NamedSeed("empty") { $0.choice(0) })
+    seeds.append(NamedSeed("magic-only") { $0.choice(0).rest(magic) })
+    seeds.append(NamedSeed("dek-envelope-magic") { $0.choice(0).rest(Array("HKDE".utf8) + [1, 1, 1, 0, 0x61]) })
+    seeds.append(NamedSeed("genuine-untouched") { $0.choice(1).choice(0).bool(false).blob([]) })
+    seeds.append(NamedSeed("genuine-one-byte-short") { $0.choice(1).choice(0).bool(true).u16(UInt16(length - 1)).blob([]) })
+    seeds.append(NamedSeed("genuine-one-byte-long") { $0.choice(1).choice(0).bool(false).blob([0]) })
+    for (name, offset) in [("magic", 0), ("version", 4), ("suite", 5), ("service-len", 6), ("service", 8),
+                           ("name-len", nameLengthAt), ("name", nameLengthAt + 1), ("key-id", fieldsAt), ("signer", fieldsAt + 32),
+                           ("envelope-id", fieldsAt + 2624), ("created-at", fieldsAt + 2640), ("expires-at", fieldsAt + 2648),
+                           ("kem-ciphertext", fieldsAt + 2656), ("nonce", fieldsAt + 4224), ("encrypted-secret", fieldsAt + 4236),
+                           ("tag", fieldsAt + 4494), ("signature", fieldsAt + 4510), ("last-byte", length - 1)] {
+        seeds.append(NamedSeed("genuine-flipped-\(name)") { $0.choice(1).choice(1).u16(UInt16(offset)).u8(1).bool(false).blob([]) })
+    }
+    seeds.append(NamedSeed("reencoded-same") { $0.choice(2).blob([]).bool(true).bool(true).bool(true).bool(true).bool(true) })
+    seeds.append(NamedSeed("reencoded-other-service") { $0.choice(2).blob(Array("com.hkdfguard.other".utf8)).bool(true).bool(true).bool(true).bool(true).bool(false) })
+    seeds.append(NamedSeed("genuine-delivered-and-replayed") { $0.choice(3).bool(true).bool(false) })
+    seeds.append(NamedSeed("genuine-for-another-service") { $0.choice(3).bool(false).blob(Array("com.hkdfguard.other".utf8)).bool(false) })
+    seeds.append(NamedSeed("genuine-under-another-name") { $0.choice(3).bool(true).bool(true).blob(Array("vault.passwor".utf8)) })
     return seeds
 })
 
